@@ -1312,8 +1312,34 @@ fn chat_url(acc: &Value) -> String {
     format!("{}/v2/chat/completions", upstream_endpoint(acc))
 }
 
-fn models_url(acc: &Value) -> String {
-    format!("{}/v2/enterprises/personal/models", upstream_endpoint(acc))
+/// 当前官方客户端的**模型目录主源**（2026-12 两域实测均 200，鉴权后下发完整清单）。
+///
+/// 同类项目（misakano7545/workbuddy2api-panel）已把目录探测迁到 `/v3/config`；
+/// 旧的 `/v2/enterprises/personal/models` 在国际域 `www.workbuddy.ai` 上已经 **404**，
+/// 国内域也退成企业端点，继续只打这一条路就是「获取不到模型」的直接原因。
+fn v3_config_url(acc: &Value) -> String {
+    format!("{}/v3/config", upstream_endpoint(acc))
+}
+
+/// 企业端点候选（`/v3/config` 拉不到时兜底，两路都试，取并集）。
+///
+/// 国内：`/console/enterprises/personal/models` 是当前路径，`/v2` 仍可能 401；
+/// 国际：`/v2/enterprises/personal/models` 仍然有效，`/console` 会 302。
+fn enterprise_model_paths(edition: Edition) -> &'static [&'static str] {
+    match edition {
+        Edition::Domestic => &[
+            "/console/enterprises/personal/models",
+            "/v2/enterprises/personal/models",
+        ],
+        Edition::International => &[
+            "/v2/enterprises/personal/models",
+            "/console/enterprises/personal/models",
+        ],
+    }
+}
+
+fn enterprise_models_url(acc: &Value, path: &str) -> String {
+    format!("{}{}", upstream_endpoint(acc), path)
 }
 
 /// 位掩码：某个模型出现在**哪几档**的模型列表里。
@@ -1485,6 +1511,38 @@ fn chat_headers(acc: &Value) -> HashMap<String, String> {
     h.insert("X-B3-TraceId".into(), conv_req);
     h.insert("X-B3-SpanId".into(), msg[..16].to_string());
     h.insert("X-B3-Sampled".into(), "1".into());
+    h
+}
+
+/// `/v3/config` 的请求头**不能**直接复用 [`chat_headers`]：
+/// 真机这条链路由 RPC 层发起，不带 `X-Requested-With` / `X-CodeBuddy-Request`，
+/// `X-Product` 用的是 `SaaS` 而不是 `WorkBuddy`，且必带随机 `X-Request-ID`。
+/// 口径来自同类项目对两域真机抓包的逐头对照（2026-10-30）。
+fn v3_config_headers(acc: &Value) -> HashMap<String, String> {
+    let mut h = HashMap::new();
+    let endpoint = upstream_endpoint(acc);
+    h.insert("Accept".into(), "application/json, text/plain, */*".into());
+    h.insert("Origin".into(), endpoint.into());
+    h.insert("Referer".into(), format!("{endpoint}/"));
+    h.insert(
+        "User-Agent".into(),
+        format!(
+            "WorkBuddy/{DEFAULT_CLIENT_VERSION} WorkBuddy/{DEFAULT_CLIENT_VERSION} CLI/{DEFAULT_CLI_VERSION}"
+        ),
+    );
+    h.insert("X-Product".into(), "SaaS".into());
+    h.insert("X-Request-ID".into(), hex_id());
+    h.insert("Accept-Language".into(), "zh-CN".into());
+    let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
+    if !at.is_empty() {
+        h.insert("Authorization".into(), format!("Bearer {at}"));
+    }
+    if let Some(uid) = acc.get("uid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        h.insert("X-User-Id".into(), uid.to_string());
+    }
+    if let Some(domain) = acc.get("domain").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        h.insert("X-Domain".into(), domain.to_string());
+    }
     h
 }
 
@@ -2031,15 +2089,110 @@ async fn healthz(State(st): State<AppState>) -> impl IntoResponse {
 
 /// 去重后追加到模型 id 列表。
 fn push_unique(ids: &mut Vec<String>, id: &str) {
+    let id = id.trim();
     if !id.is_empty() && !ids.iter().any(|x| x == id) {
         ids.push(id.to_string());
     }
 }
 
-/// 上游模型列表的兜底（拉不到时给一组可用的，免得客户端因为空列表直接报错）。
-/// 从上游响应里抠出模型 id。
-/// 上游结构：`{ code, msg, data: { agents: [ { name, models: [...] } ] } }`，
-/// 也可能直接是 `{ data: [...] }` 或裸数组，这里都兜住。
+/// 从模型目录条目里取 id。上游各端点字段不统一：`id` / `modelId` / `model` / `name` 都出现过。
+fn model_entry_id(m: &Value) -> String {
+    for key in ["id", "modelId", "model", "name"] {
+        if let Some(s) = m.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 一条模型目录条目附带的**真实**能力字段；上游没给的键一律留空，不猜。
+#[derive(Clone, Debug, Default)]
+struct ModelMeta {
+    name: Option<String>,
+    context_length: Option<u64>,
+    max_output_tokens: Option<u64>,
+    supports_images: Option<bool>,
+    supports_tool_call: Option<bool>,
+    supports_reasoning: Option<bool>,
+    /// 上游条目自己声明「这不是对话模型」（补全 / 生图 / 短输出）。
+    non_chat: bool,
+}
+
+fn model_entry_meta(m: &Value) -> ModelMeta {
+    let name = m
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    let context_length = m
+        .get("maxInputTokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            m.get("contextWindow")
+                .and_then(|c| c.get("defaultLength"))
+                .and_then(Value::as_u64)
+        });
+    let max_output_tokens = m.get("maxOutputTokens").and_then(Value::as_u64);
+    let supports_images = m.get("supportsImages").and_then(Value::as_bool);
+    let supports_tool_call = m.get("supportsToolCall").and_then(Value::as_bool);
+    let supports_reasoning = m
+        .get("supportsReasoning")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            m.get("reasoning")
+                .and_then(|r| r.get("supportedEfforts"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .map(|_| true)
+        });
+    let non_chat = m
+        .get("maxOutputTokens")
+        .and_then(Value::as_u64)
+        .map(|n| n > 0 && n <= 256)
+        .unwrap_or(false)
+        || m.get("tags")
+            .and_then(Value::as_array)
+            .map(|tags| {
+                tags.iter().any(|t| {
+                    matches!(
+                        t.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+                        "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video"
+                    )
+                })
+            })
+            .unwrap_or(false);
+    ModelMeta {
+        name,
+        context_length,
+        max_output_tokens,
+        supports_images,
+        supports_tool_call,
+        supports_reasoning,
+        non_chat,
+    }
+}
+
+/// id 本身就说明不是「可选模型」的条目：客户端自动模式开关、补全 / 专用模型。
+/// 口径对齐同类项目 upstream 包：`auto` / `auto-chat` 是模式开关，不是菜单项；
+/// `nes-*` / `completion-*` / `codewise-*` 直发对话会被 11102。
+fn is_non_chat_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower == "auto"
+        || lower == "auto-chat"
+        || ["nes-", "completion-", "codewise-"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
+fn meta_says_non_chat(meta: &HashMap<String, ModelMeta>, id: &str) -> bool {
+    meta.get(id).map(|m| m.non_chat).unwrap_or(false)
+}
+
+/// 企业端点响应解析（原始 id，不过滤）：
+/// `{ code, data: { agents: [ { name, models: [...] } ] } }`，
+/// `/v3/config` 同款 `{ data: { models: [ {id} ] } }`，以及 `{ data: [...] }` / 裸数组。
 fn parse_model_ids_raw(v: &Value) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     if let Some(agents) = v.pointer("/data/agents").and_then(Value::as_array) {
@@ -2054,20 +2207,95 @@ fn parse_model_ids_raw(v: &Value) -> Vec<String> {
         }
     }
     if ids.is_empty() {
+        if let Some(models) = v.pointer("/data/models").and_then(Value::as_array) {
+            for m in models {
+                push_unique(&mut ids, &model_entry_id(m));
+            }
+        }
+    }
+    if ids.is_empty() {
         let items = match v.get("data").cloned() {
             Some(Value::Array(arr)) => arr,
             _ => v.as_array().cloned().unwrap_or_default(),
         };
         for m in items {
-            let id = m
-                .get("id")
-                .or_else(|| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            push_unique(&mut ids, id);
+            push_unique(&mut ids, &model_entry_id(&m));
         }
     }
     ids
+}
+
+/// `/v3/config` 是**全量目录 + 客户端菜单可见性**两份数据：
+/// - `data.models[]`：平台目录（带能力字段），比菜单大得多；
+/// - `data.agents[].models[]`：官方客户端真正显示的菜单项。
+///
+/// 有菜单就按菜单口径输出（同一样本实测平台目录 58 条、菜单 17 条，全列会给下游
+/// 一堆点名就 11102 的条目）；没菜单（老版本 / 私有化）才退回全量目录。
+/// 返回 `(ids, 能力表)`，能力表覆盖全部目录条目，供 `/v1/models` 透出字段。
+fn parse_v3_config_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>) {
+    let mut meta: HashMap<String, ModelMeta> = HashMap::new();
+    let mut catalog: Vec<String> = Vec::new();
+    if let Some(models) = v.pointer("/data/models").and_then(Value::as_array) {
+        for m in models {
+            let id = model_entry_id(m);
+            if id.is_empty() {
+                continue;
+            }
+            let disabled = m.get("disabled").and_then(Value::as_bool) == Some(true);
+            let mut entry = model_entry_meta(m);
+            let non_chat = is_non_chat_model(&id) || entry.non_chat || disabled;
+            if disabled {
+                entry.non_chat = true;
+            }
+            // 被剔除的条目也留一份 meta：客户端可见名单里常混着同款 id，
+            // 过滤时要能认出来（不能因为目录里剔了就从可见名单漏进 `/v1/models`）。
+            meta.insert(id.clone(), entry);
+            if non_chat {
+                continue;
+            }
+            push_unique(&mut catalog, &id);
+        }
+    }
+
+    let mut visible: Vec<String> = Vec::new();
+    if let Some(agents) = v.pointer("/data/agents").and_then(Value::as_array) {
+        for a in agents {
+            // 客户端默认 agent 名为 cli；上游偶尔下发多个，全部并进来由调用方过滤。
+            if let Some(models) = a.get("models").and_then(Value::as_array) {
+                for m in models {
+                    if let Some(s) = m.as_str() {
+                        let id = s.trim();
+                        if id.is_empty() || is_non_chat_model(id) || meta_says_non_chat(&meta, id) {
+                            continue;
+                        }
+                        push_unique(&mut visible, id);
+                    }
+                }
+            }
+        }
+    }
+
+    let ids = if visible.is_empty() { catalog } else { visible };
+    (ids, meta)
+}
+
+/// 企业端点：目录条目可能带能力字段，但 id 清单主要在 `agents[].models`。
+/// 与 `/v3/config` 一样先剔掉非对话条目。
+fn parse_enterprise_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>) {
+    let mut meta: HashMap<String, ModelMeta> = HashMap::new();
+    if let Some(models) = v.pointer("/data/models").and_then(Value::as_array) {
+        for m in models {
+            let id = model_entry_id(m);
+            if !id.is_empty() {
+                meta.insert(id, model_entry_meta(m));
+            }
+        }
+    }
+    let ids = parse_model_ids_raw(v)
+        .into_iter()
+        .filter(|id| !is_non_chat_model(id) && !meta_says_non_chat(&meta, id))
+        .collect();
+    (ids, meta)
 }
 
 fn cut_text(s: &str, max: usize) -> String {
@@ -2083,19 +2311,120 @@ fn cut_text(s: &str, max: usize) -> String {
 ///
 /// 分开入口之后这里不再合并两档：客户端连的是国内版端口，就不该在列表里看到
 /// 国际版专有的模型（否则它挑一个发过来，只会换来一个看不懂的 400）。
-async fn list_models(State(st): State<AppState>) -> Response {
+/// 一次目录探测的完整结果：id 清单 + 上游真实能力字段 + 来源说明。
+#[derive(Clone, Debug)]
+struct EditionModels {
+    ids: Vec<String>,
+    meta: HashMap<String, ModelMeta>,
+    source: String,
+    source_url: String,
+}
+
+/// 目录缓存：客户端每次启动都会打 `/v1/models`，没必要每次都惊动上游。
+/// 参考同类项目的做法：成功缓存一段时间，上游暂时失败时仍可给客户端**过期但可用**的列表。
+#[derive(Clone)]
+struct CachedModels {
+    fetched: Instant,
+    data: EditionModels,
+}
+
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const MODEL_CACHE_STALE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn model_cache() -> &'static Mutex<HashMap<Edition, CachedModels>> {
+    static CACHE: OnceLock<Mutex<HashMap<Edition, CachedModels>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_models(edition: Edition) -> Option<EditionModels> {
+    let cache = model_cache().lock().ok()?;
+    cache.get(&edition).and_then(|c| {
+        if c.fetched.elapsed() <= MODEL_CACHE_TTL {
+            Some(c.data.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn stale_models(edition: Edition) -> Option<EditionModels> {
+    let cache = model_cache().lock().ok()?;
+    cache.get(&edition).and_then(|c| {
+        if c.fetched.elapsed() <= MODEL_CACHE_STALE {
+            Some(c.data.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn store_models_cache(edition: Edition, data: &EditionModels) {
+    if let Ok(mut cache) = model_cache().lock() {
+        cache.insert(
+            edition,
+            CachedModels {
+                fetched: Instant::now(),
+                data: data.clone(),
+            },
+        );
+    }
+}
+
+/// 合并两路目录：主路在前，副路只补缺；能力字段同 id 时保留先到的那份。
+fn merge_model_catalog(mut primary: EditionModels, other: EditionModels) -> EditionModels {
+    for (id, meta) in other.meta {
+        primary.meta.entry(id).or_insert(meta);
+    }
+    for id in other.ids {
+        push_unique(&mut primary.ids, &id);
+    }
+    if !other.source.is_empty() {
+        primary.source = format!("{} + {}", primary.source, other.source);
+    }
+    primary
+}
+
+/// OpenAI `/v1/models` 的一条。只透出上游**真的下发**的字段，不编造上下文长度。
+fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
+    let mut item = json!({
+        "id": id,
+        "object": "model",
+        "owned_by": owner_tag(edition),
+    });
+    if let Some(m) = meta {
+        if let Some(name) = &m.name {
+            item["name"] = json!(name);
+        }
+        if let Some(n) = m.context_length {
+            item["context_length"] = json!(n);
+        }
+        if let Some(n) = m.max_output_tokens {
+            item["max_output_tokens"] = json!(n);
+        }
+        if let Some(v) = m.supports_images {
+            item["supports_images"] = json!(v);
+        }
+        if let Some(v) = m.supports_tool_call {
+            item["supports_tool_call"] = json!(v);
+        }
+        if let Some(v) = m.supports_reasoning {
+            item["supports_reasoning"] = json!(v);
+        }
+    }
+    item
+}
+
+async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    // 和 `/v1/chat/completions` 同一把钥匙：配了 key 就不该让人匿名枚举模型。
+    if !check_auth(&headers, &st.endpoint.api_key) {
+        return unauthorized();
+    }
     match fetch_edition_models(&st.cfg, st.edition).await {
-        Ok((ids, _, _)) => {
-            let all = merge_extra_models(ids, &st.endpoint.extra_models);
+        Ok(catalog) => {
+            let all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
             let data: Vec<Value> = all
                 .iter()
-                .map(|id| {
-                    json!({
-                        "id": id,
-                        "object": "model",
-                        "owned_by": owner_tag(st.edition),
-                    })
-                })
+                .map(|id| model_json(id, st.edition, catalog.meta.get(id)))
                 .collect();
             Json(json!({"object": "list", "data": data})).into_response()
         }
@@ -2159,42 +2488,145 @@ async fn pick_account_of(cfg: &ProxyConfig, edition: Option<Edition>) -> Option<
     }
 }
 
-/// 拉某一档的模型列表（用**该档自己的账号**）。
+/// 读取模型目录的通用 GET（含状态码/JSON 校验），给两路探测共用。
+async fn get_model_json(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HashMap<String, String>,
+) -> Result<Value, String> {
+    let mut req = client.get(url);
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求上游失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("上游返回 {status}：{}", cut_text(&text, 160)));
+    }
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|_e| format!("上游返回不是 JSON：{}", cut_text(&text, 120)))?;
+    if let Some(code) = v.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
+            return Err(format!("上游 code={code}：{}", cut_text(msg, 120)));
+        }
+    }
+    Ok(v)
+}
+
+/// 主路：`/v3/config`（当前官方客户端的模型目录源）。
+async fn fetch_v3_catalog(client: &reqwest::Client, acc: &Value) -> Result<EditionModels, String> {
+    let url = v3_config_url(acc);
+    let v = get_model_json(client, &url, v3_config_headers(acc)).await?;
+    let (ids, meta) = parse_v3_config_models(&v);
+    if ids.is_empty() {
+        return Err("v3/config 没有下发可用模型（可能是未鉴权的精简配置）".into());
+    }
+    Ok(EditionModels {
+        ids,
+        meta,
+        source: "v3/config".into(),
+        source_url: url,
+    })
+}
+
+/// 兜底路：企业端点。国内 `/console`、国际 `/v2` 优先，两路都试并取并集。
+async fn fetch_enterprise_catalog(
+    client: &reqwest::Client,
+    acc: &Value,
+    edition: Edition,
+) -> Result<EditionModels, String> {
+    let mut out: Option<EditionModels> = None;
+    let mut errors: Vec<String> = Vec::new();
+    for path in enterprise_model_paths(edition) {
+        let url = enterprise_models_url(acc, path);
+        match get_model_json(client, &url, chat_headers(acc)).await {
+            Ok(v) => {
+                let (ids, meta) = parse_enterprise_models(&v);
+                if ids.is_empty() {
+                    errors.push(format!("{path} 没有返回模型"));
+                    continue;
+                }
+                let got = EditionModels {
+                    ids,
+                    meta,
+                    source: format!("企业端点 {path}"),
+                    source_url: url,
+                };
+                out = Some(match out {
+                    Some(prev) => merge_model_catalog(prev, got),
+                    None => got,
+                });
+            }
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+    }
+    out.ok_or_else(|| errors.join("；"))
+}
+
+/// 拉某一档的模型目录（用**该档自己的账号**）。
 ///
-/// 返回 `(ids, 来源说明, 来源 URL)`；成功时顺手把「模型 → 版本」写进路由表，
-/// 之后 `/v1/chat/completions` 就能按 model 挑对版本。
-async fn fetch_edition_models(
+/// 两路并发、互为兜底：`/v3/config`（主）+ 企业端点（补缺）。任何一路成功就用，
+/// 两路全失败时退回 24 小时内的缓存，而不是让客户端的 `/v1/models` 直接 502。
+/// 成功时顺手把「模型 → 版本」写进路由表，供 `/v1/chat/completions` 判版本。
+async fn fetch_edition_models_uncached(
     cfg: &ProxyConfig,
     edition: Edition,
-) -> Result<(Vec<String>, String, String), String> {
+) -> Result<EditionModels, String> {
     let acc = pick_account_of(cfg, Some(edition)).await.ok_or_else(|| {
         format!(
             "没有可用的{}账号（需要重新登录、不在参与名单里，或账号库里就是没有这一档）",
             edition.label()
         )
     })?;
-    let url = models_url(&acc);
     let client = cfg
         .apply_upstream_proxy(reqwest::Client::builder().timeout(Duration::from_secs(20)))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.get(&url);
-    for (k, v) in chat_headers(&acc) {
-        req = req.header(k, v);
+
+    let (v3, enterprise) = tokio::join!(
+        fetch_v3_catalog(&client, &acc),
+        fetch_enterprise_catalog(&client, &acc, edition)
+    );
+    let catalog = match (v3, enterprise) {
+        (Ok(v), Ok(e)) => merge_model_catalog(v, e),
+        (Ok(v), Err(_)) => v,
+        (Err(_), Ok(e)) => e,
+        (Err(v3_err), Err(ent_err)) => {
+            return Err(format!("v3/config: {v3_err}；企业端点: {ent_err}"));
+        }
+    };
+    if catalog.ids.is_empty() {
+        return Err("上游目录为空".into());
     }
-    let resp = req.send().await.map_err(|e| format!("请求上游失败：{e}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("上游返回 {status}：{}", cut_text(&text, 160)));
+    remember_model_routes(edition, &catalog.ids);
+    Ok(catalog)
+}
+
+async fn fetch_edition_models(
+    cfg: &ProxyConfig,
+    edition: Edition,
+) -> Result<EditionModels, String> {
+    if let Some(cached) = cached_models(edition) {
+        return Ok(cached);
     }
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("上游返回不是 JSON：{e}"))?;
-    let ids = parse_model_ids_raw(&v);
-    if ids.is_empty() {
-        return Err("上游没有返回任何模型".to_string());
+    match fetch_edition_models_uncached(cfg, edition).await {
+        Ok(catalog) => {
+            store_models_cache(edition, &catalog);
+            Ok(catalog)
+        }
+        Err(err) => match stale_models(edition) {
+            Some(catalog) => {
+                eprintln!("[反代] {}模型目录刷新失败，暂用缓存：{err}", edition.label());
+                Ok(catalog)
+            }
+            None => Err(err),
+        },
     }
-    remember_model_routes(edition, &ids);
-    Ok((ids, "上游".to_string(), url))
 }
 
 /// 「获取模型ID」：按版本分别拉。
@@ -2217,10 +2649,22 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
         None => Edition::ALL.to_vec(),
     };
 
-    // 两档并行拉，别串行等。
+    // 两档并行拉，别串行等。「获取模型ID」是用户主动点的，绕过 15 分钟缓存真拉一次；
+    // 但上游暂时挂了仍退回 24 小时内的缓存，免得按钮白点。
     let results = futures::future::join_all(
         list.iter()
-            .map(|e| fetch_edition_models(&cfg, *e))
+            .map(|e| {
+                let cfg = cfg.clone();
+                async move {
+                    match fetch_edition_models_uncached(&cfg, *e).await {
+                        Ok(catalog) => {
+                            store_models_cache(*e, &catalog);
+                            Ok(catalog)
+                        }
+                        Err(err) => stale_models(*e).ok_or(err),
+                    }
+                }
+            })
             .collect::<Vec<_>>(),
     )
     .await;
@@ -2232,22 +2676,29 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
 
     for (e, res) in list.iter().zip(results) {
         match res {
-            Ok((ids, source, url)) => {
+            Ok(catalog) => {
                 // 和 `GET /v1/models` 保持同一口径：并上本入口声明的 `extra_models`。
                 // 少了这一步，界面上「获取模型ID」显示的集合会和客户端实际拿到的不一致
                 // （上游那个列表不完整，见 `Endpoint::extra_models`）。
-                let ids = merge_extra_models(ids, &cfg.endpoint(*e).extra_models);
+                let ids = merge_extra_models(catalog.ids, &cfg.endpoint(*e).extra_models);
+                let mut meta = json!({});
+                for id in &ids {
+                    if let Some(m) = catalog.meta.get(id) {
+                        meta[id.as_str()] = model_json(id, *e, Some(m));
+                    }
+                }
                 if flat_models.is_empty() {
                     flat_models = ids.clone();
-                    flat_source = source.clone();
-                    flat_url = url.clone();
+                    flat_source = catalog.source.clone();
+                    flat_url = catalog.source_url.clone();
                 }
                 editions.push(json!({
                     "edition": e.key(),
                     "label": e.label(),
                     "models": ids,
-                    "source": source,
-                    "sourceUrl": url,
+                    "modelsMeta": meta,
+                    "source": catalog.source,
+                    "sourceUrl": catalog.source_url,
                     "error": Value::Null,
                 }));
             }
@@ -2255,6 +2706,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
                 "edition": e.key(),
                 "label": e.label(),
                 "models": [],
+                "modelsMeta": {},
                 "source": "",
                 "sourceUrl": "",
                 "error": err,
@@ -4946,5 +5398,116 @@ mod tests {
     fn parse_model_ids_raw_returns_empty_when_nothing() {
         assert!(parse_model_ids_raw(&json!({})).is_empty());
         assert!(parse_model_ids_raw(&json!({"data": {"agents": []}})).is_empty());
+    }
+
+    /// `/v3/config` 鉴权后的真机形状：`data.models` 是带能力字段的全量目录，
+    /// `data.agents[].models` 才是客户端菜单。菜单优先，且不能把 auto / 生图带进来。
+    #[test]
+    fn parse_v3_config_prefers_menu_and_keeps_capabilities() {
+        let v = json!({
+            "code": 0,
+            "data": {
+                "models": [
+                    {"id": "glm-5.3", "name": "GLM 5.3", "maxInputTokens": 131072,
+                     "maxOutputTokens": 8192, "supportsToolCall": true, "supportsReasoning": true},
+                    {"id": "glm-5.3-x", "maxOutputTokens": 4096},
+                    {"id": "auto"},
+                    {"id": "image-x", "tags": ["text-to-image"]},
+                    {"id": "disabled-one", "disabled": true}
+                ],
+                "agents": [
+                    {"name": "cli", "models": ["glm-5.3", "glm-5.3-x", "auto", "image-x", "disabled-one"]}
+                ]
+            }
+        });
+        let (ids, meta) = parse_v3_config_models(&v);
+        assert_eq!(ids, vec!["glm-5.3", "glm-5.3-x"]);
+        assert_eq!(meta["glm-5.3"].name.as_deref(), Some("GLM 5.3"));
+        assert_eq!(meta["glm-5.3"].context_length, Some(131072));
+        assert_eq!(meta["glm-5.3"].max_output_tokens, Some(8192));
+        assert_eq!(meta["glm-5.3"].supports_tool_call, Some(true));
+        assert_eq!(meta["glm-5.3"].supports_reasoning, Some(true));
+        assert!(meta_says_non_chat(&meta, "image-x"));
+        assert!(meta_says_non_chat(&meta, "disabled-one"));
+    }
+
+    /// 上游没下发 `agents`（老版本 / 未鉴权的精简配置）时退回全量目录；
+    /// 连目录也没有就必须空，不能编造模型。
+    #[test]
+    fn parse_v3_config_falls_back_to_catalog() {
+        let v = json!({
+            "data": {"models": [{"modelId": "hy3"}, {"model": "kimi-k3"}]}
+        });
+        let (ids, _) = parse_v3_config_models(&v);
+        assert_eq!(ids, vec!["hy3", "kimi-k3"]);
+        let (empty, _) = parse_v3_config_models(&json!({"code": 0, "data": {"models": null}}));
+        assert!(empty.is_empty());
+    }
+
+    /// 企业端点：`/console` 与 `/v2` 的 `agents[].models[]` + 带字段的 `data.models[]`。
+    #[test]
+    fn parse_enterprise_models_reads_both_shapes() {
+        let v = json!({
+            "code": 0,
+            "data": {
+                "models": [
+                    {"id": "deepseek-v4.1-flash", "maxOutputTokens": 16384, "supportsImages": false},
+                    {"id": "completion-only", "maxOutputTokens": 128}
+                ],
+                "agents": [
+                    {"name": "cli", "models": ["deepseek-v4.1-flash", "completion-only", "auto-chat"]}
+                ]
+            }
+        });
+        let (ids, meta) = parse_enterprise_models(&v);
+        assert_eq!(ids, vec!["deepseek-v4.1-flash"]);
+        assert_eq!(meta["deepseek-v4.1-flash"].max_output_tokens, Some(16384));
+        assert_eq!(meta["deepseek-v4.1-flash"].supports_images, Some(false));
+    }
+
+    /// 两路目录合并：主路在前，副路只补缺，能力字段不丢。
+    #[test]
+    fn merge_model_catalogs_keeps_order_and_meta() {
+        let mut meta = HashMap::new();
+        meta.insert("a".into(), ModelMeta { context_length: Some(1), ..Default::default() });
+        let primary = EditionModels {
+            ids: vec!["a".into()],
+            meta,
+            source: "v3/config".into(),
+            source_url: "https://example.test/v3/config".into(),
+        };
+        let mut meta2 = HashMap::new();
+        meta2.insert("b".into(), ModelMeta { context_length: Some(2), ..Default::default() });
+        let other = EditionModels {
+            ids: vec!["a".into(), "b".into()],
+            meta: meta2,
+            source: "企业端点 /v2/enterprises/personal/models".into(),
+            source_url: "https://example.test/v2/enterprises/personal/models".into(),
+        };
+        let merged = merge_model_catalog(primary, other);
+        assert_eq!(merged.ids, vec!["a", "b"]);
+        assert_eq!(merged.meta["a"].context_length, Some(1));
+        assert_eq!(merged.meta["b"].context_length, Some(2));
+        assert!(merged.source.contains("v3/config"));
+        assert!(merged.source.contains("企业端点"));
+    }
+
+    /// `/v1/models` 只透出上游真的下发的字段，没给能力的一律不写。
+    #[test]
+    fn model_json_omits_missing_capabilities() {
+        let bare = model_json("glm-5.3", Edition::Domestic, None);
+        assert_eq!(bare["id"], "glm-5.3");
+        assert_eq!(bare["owned_by"], "workbuddy-cn");
+        assert!(bare.get("context_length").is_none());
+        let meta = ModelMeta {
+            context_length: Some(8192),
+            supports_tool_call: Some(false),
+            ..Default::default()
+        };
+        let rich = model_json("hy3", Edition::International, Some(&meta));
+        assert_eq!(rich["context_length"], 8192);
+        assert_eq!(rich["supports_tool_call"], false);
+        assert_eq!(rich["owned_by"], "workbuddy-intl");
+        assert!(rich.get("max_output_tokens").is_none());
     }
 }

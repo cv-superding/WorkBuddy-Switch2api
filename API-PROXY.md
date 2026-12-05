@@ -47,11 +47,34 @@ api_key  = （没设置就随便填，例如 sk-anything）
 
 1. **反代开着** → 直接 GET 本机 `http://127.0.0.1:7863/v1/models`（有 api_key 会带上）。
    同一份数据、不额外占号、不消耗积分。
-2. **反代没开** → 从账号库里挑一个可用账号（必要时先刷新 token）直连上游
-   `/v2/enterprises/personal/models`，把 `data.agents[].models[]` 拆出来。
+2. **反代没开** → 从账号库里挑一个可用账号（必要时先刷新 token）直连上游。
 
-弹窗底部会写清数据来源（`本机反代` / `上游`）。拉不到时退回一组内置 ID，不会给空列表。
-列表外的 ID 也能直接发（上游支持即可）。
+### 上游目录探测（v1.6.31 起）
+
+旧的 `/v2/enterprises/personal/models` 在**国际域 `www.workbuddy.ai` 上已返回 404**，国内域也
+不再是当前路径 —— 这就是「获取不到模型」的根因。现在按同类项目的口径改成**两路并发、互为兜底**：
+
+| 路 | 路径 | 用途 |
+|---|---|---|
+| 主 | `GET /v3/config` | 当前官方客户端目录源；鉴权后下发 `data.models`（全量目录 + 能力字段）与 `data.agents`（客户端菜单） |
+| 兜底 | 国内 `/console/enterprises/personal/models`、国际 `/v2/enterprises/personal/models` | 企业端点；两路都试、取并集，补 `/v3/config` 缺失的模型 |
+
+细节：
+
+- **菜单优先**：有 `data.agents[].models` 时按官方客户端菜单口径输出（平台目录比菜单大得多，
+  全列会给出一堆点名就 11102 的条目）；老版本没下发 `agents` 才退回全量目录。
+- **过滤非对话条目**：`auto` / `auto-chat` 是模式开关，`nes-*` / `completion-*` / `codewise-*`
+  与生图生视频条目直发对话会被 11102，都不进列表；`disabled: true` 的条目也剔除。
+- **能力字段透出**：`/v1/models` 每条可带上游真实下发的 `name` / `context_length` /
+  `max_output_tokens` / `supports_images` / `supports_tool_call` / `supports_reasoning`；
+  上游没给的键一律不写，不编造。
+- **缓存**：成功目录缓存 15 分钟（`/v1/models` 每次启动都会打，不必每次惊动上游）；
+  上游暂时失败时退回 24 小时内的旧目录，而不是让客户端直接 502。「获取模型ID」按钮
+  会绕过 15 分钟缓存真拉一次。
+
+弹窗底部会写清数据来源（如 `v3/config + 企业端点 /v2/...`）与来源 URL，每档失败原因分别列在
+`editions[].error`。**不设内置兜底列表**：拉不到就明确报错，免得客户端拿着假 ID 去撞 11102。
+列表外的 ID 也能直接发（上游支持即可），或填进「额外放行模型」。
 
 ## 国内版 / 国际版是两套上游（v1.0.6）
 
@@ -577,7 +600,7 @@ requires_openai_auth = true  # 取 ~/.codex/auth.json 的 OPENAI_API_KEY 当 Bea
 
 - 只做了 `/v1/chat/completions`，没有 embeddings / images / audio
 - 工具调用（function calling）会透传给上游，但没有做额外的 schema 校验
-- `/v1/models` 是从上游 `data.agents[].models[]` 里提取的，拉不到时回退到一个内置列表
+- `/v1/models` 来自上游 `/v3/config` + 企业端点，按客户端菜单口径过滤；拉不到不会伪造内置列表，只会明确报错（有 24 小时内的缓存时先用缓存）
 - 上游只认 text / image_url，其它内容块会被降级成文本（见上）
 
 - 🔴 **上游的模型列表不完整 —— 版本防火墙会因此误拦**（2026-10-11 实测）。
