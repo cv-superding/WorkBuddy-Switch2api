@@ -193,8 +193,45 @@ function EndpointSection({
           placeholder="如 deepseek-v4.1-flash"
         />
       </div>
+
+      <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
+        <div className="min-w-0 flex-1">
+          <Label htmlFor={`proxy-alias-${edition}`} className="text-[13px] leading-4">
+            模型别名
+          </Label>
+          <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
+            客户端写死的名字 → 上游真实 ID，逗号分隔（如
+            gpt-4o=deepseek-v4.1-flash）。命中后先改名再放行，别名会出现在 /v1/models
+          </p>
+        </div>
+        <Input
+          id={`proxy-alias-${edition}`}
+          value={formatAliases(endpoint.aliases)}
+          onChange={(e) => onChange({ ...endpoint, aliases: parseAliases(e.target.value) })}
+          className="h-8 w-full sm:w-56"
+          placeholder="gpt-4o=deepseek-v4.1-flash"
+        />
+      </div>
     </>
   );
+}
+
+/** `a=b, c=d` → {a:b, c:d}；等号 / 冒号都能写，空值忽略。 */
+function parseAliases(s: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of s.split(/[,，\n]+/)) {
+    const parts = pair.split(/[=:：]/, 2);
+    const from = parts[0]?.trim();
+    const to = parts[1]?.trim();
+    if (from && to) out[from] = to;
+  }
+  return out;
+}
+
+function formatAliases(aliases?: Record<string, string>): string {
+  return Object.entries(aliases ?? {})
+    .map(([from, to]) => `${from}=${to}`)
+    .join(", ");
 }
 
 /** 把输入框里的一串模型名拆成数组：逗号 / 顿号 / 空白 / 换行都算分隔符。 */

@@ -216,6 +216,12 @@ export interface ProxyEndpoint {
    * 填进来的模型会并入本入口 `GET /v1/models`，并**跳过版本校验**。
    */
   extra_models: string[];
+  /**
+   * 客户端模型别名：`客户端写的名字 → 上游真实模型 ID`。
+   * 请求进来会先改名再走版本防火墙 / 选号 / 出站；别名也会列进 `/v1/models`（带 `alias_of`）。
+   * 老配置里没有这个字段，后端按空 map 处理。
+   */
+  aliases?: Record<string, string>;
 }
 
 /** 反代配置：国内版与国际版各一个独立入口，互不影响。 */

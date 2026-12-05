@@ -508,6 +508,17 @@ pub struct Endpoint {
     /// ② **跳过版本防火墙**（用户显式声明优先于自动推断）。
     #[serde(default)]
     pub extra_models: Vec<String>,
+    /// **客户端模型别名**：`客户端写的名字 → 上游真实模型 ID`。
+    ///
+    /// Cursor / Claude Code / 一些 IDE 插件会把 `model` 写死（如 `gpt-4o`、
+    /// `claude-4.6-sonnet-medium`），而上游只认自己的 ID。这里做一层入口内的
+    /// 改写：请求进来先把 `model` 换成目标 ID，再走版本防火墙 / 选号 / 出站；
+    /// 别名本身也会列进 `GET /v1/models`，客户端下拉里直接能看到。
+    ///
+    /// 同类项目（Buddy2api / workbuddy2api-panel）是硬编码一张别名表；我们改成
+    /// 每个入口可配，跟着上游模型更新即可，不用发版。
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
 }
 
 impl Default for Endpoint {
@@ -518,6 +529,7 @@ impl Default for Endpoint {
             api_key: String::new(),
             accounts: Vec::new(),
             extra_models: Vec::new(),
+            aliases: HashMap::new(),
         }
     }
 }
@@ -2421,10 +2433,17 @@ async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response
     }
     match fetch_edition_models(&st.cfg, st.edition).await {
         Ok(catalog) => {
-            let all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
+            let mut all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
+            // 别名也列进目录：客户端下拉里能直接选到它写死的那个名字。
+            for alias in st.endpoint.aliases.keys() {
+                let alias = alias.trim();
+                if !alias.is_empty() && !all.iter().any(|x| x == alias) {
+                    all.push(alias.to_string());
+                }
+            }
             let data: Vec<Value> = all
                 .iter()
-                .map(|id| model_json(id, st.edition, catalog.meta.get(id)))
+                .map(|id| model_list_item(id, st.edition, &catalog.meta, &st.endpoint.aliases))
                 .collect();
             Json(json!({"object": "list", "data": data})).into_response()
         }
@@ -2452,6 +2471,32 @@ fn merge_extra_models(mut upstream: Vec<String>, extra: &[String]) -> Vec<String
         }
     }
     upstream
+}
+
+/// 客户端模型别名 → 上游真实 ID。精确匹配（模型名大小写敏感），空目标视为没配。
+fn resolve_model_alias(aliases: &HashMap<String, String>, model: &str) -> String {
+    aliases
+        .get(model.trim())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model)
+        .to_string()
+}
+
+/// `/v1/models` 与「获取模型ID」共用的一条：别名沿用目标模型的能力字段，
+/// 同时用 `alias_of` 标出它不是上游真名。
+fn model_list_item(
+    id: &str,
+    edition: Edition,
+    meta: &HashMap<String, ModelMeta>,
+    aliases: &HashMap<String, String>,
+) -> Value {
+    let target = resolve_model_alias(aliases, id);
+    let mut item = model_json(id, edition, meta.get(&target));
+    if target != id {
+        item["alias_of"] = json!(target);
+    }
+    item
 }
 
 // ---------------------------------------------------------------- 取模型列表（桌面端按钮用）
@@ -2680,12 +2725,16 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
                 // 和 `GET /v1/models` 保持同一口径：并上本入口声明的 `extra_models`。
                 // 少了这一步，界面上「获取模型ID」显示的集合会和客户端实际拿到的不一致
                 // （上游那个列表不完整，见 `Endpoint::extra_models`）。
-                let ids = merge_extra_models(catalog.ids, &cfg.endpoint(*e).extra_models);
+                let endpoint_cfg = cfg.endpoint(*e);
+                let mut ids = merge_extra_models(catalog.ids, &endpoint_cfg.extra_models);
+                for alias in endpoint_cfg.aliases.keys() {
+                    if !alias.trim().is_empty() && !ids.iter().any(|x| x == alias) {
+                        ids.push(alias.trim().to_string());
+                    }
+                }
                 let mut meta = json!({});
                 for id in &ids {
-                    if let Some(m) = catalog.meta.get(id) {
-                        meta[id.as_str()] = model_json(id, *e, Some(m));
-                    }
+                    meta[id.as_str()] = model_list_item(id, *e, &catalog.meta, &endpoint_cfg.aliases);
                 }
                 if flat_models.is_empty() {
                     flat_models = ids.clone();
@@ -2697,6 +2746,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
                     "label": e.label(),
                     "models": ids,
                     "modelsMeta": meta,
+                    "aliases": json!(endpoint_cfg.aliases),
                     "source": catalog.source,
                     "sourceUrl": catalog.source_url,
                     "error": Value::Null,
@@ -3343,7 +3393,7 @@ async fn sse_pump<S>(
 async fn chat_completions(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(incoming): Json<Value>,
+    Json(mut incoming): Json<Value>,
 ) -> Response {
     if !check_auth(&headers, &st.endpoint.api_key) {
         return unauthorized();
@@ -3352,11 +3402,21 @@ async fn chat_completions(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let model = incoming
+    // 🔴 别名必须先于版本防火墙 / 选号 / 出站改写：后续所有判断都认上游真实 ID。
+    // 用法：客户端写 `gpt-4o`，入口配 `gpt-4o → deepseek-v4.1-flash`，
+    // 到上游时就是真名；用量也记在真名上，便于按模型统计。
+    let mut model = incoming
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("deepseek-v4-flash")
         .to_string();
+    let resolved = resolve_model_alias(&st.endpoint.aliases, &model);
+    if resolved != model {
+        model = resolved;
+        if let Some(obj) = incoming.as_object_mut() {
+            obj.insert("model".into(), json!(&model));
+        }
+    }
 
     // 🔴 版本防火墙：本入口只服务一个版本。模型名能**唯一确定**属于另一版时，直接拦下并
     // 说清楚该连哪个端口 —— 放它过去只会拿错版本的号去打上游，换回来一句
@@ -5509,5 +5569,41 @@ mod tests {
         assert_eq!(rich["supports_tool_call"], false);
         assert_eq!(rich["owned_by"], "workbuddy-intl");
         assert!(rich.get("max_output_tokens").is_none());
+    }
+
+    /// 别名是精确匹配：大小写不同、没配、空目标都原样透传，避免把客户端模型名悄悄改掉。
+    #[test]
+    fn model_alias_resolution_is_exact() {
+        let mut aliases = HashMap::new();
+        aliases.insert("gpt-4o".into(), " deepseek-v4.1-flash ".into());
+        aliases.insert("empty".into(), "  ".into());
+        assert_eq!(resolve_model_alias(&aliases, "gpt-4o"), "deepseek-v4.1-flash");
+        assert_eq!(resolve_model_alias(&aliases, "GPT-4O"), "GPT-4O");
+        assert_eq!(resolve_model_alias(&aliases, "empty"), "empty");
+        assert_eq!(resolve_model_alias(&aliases, "hy3"), "hy3");
+    }
+
+    /// 别名在目录里单列一条，能力字段跟目标模型走，`alias_of` 标明真名。
+    #[test]
+    fn model_list_item_marks_alias() {
+        let mut aliases = HashMap::new();
+        aliases.insert("gpt-4o".into(), "deepseek-v4.1-flash".into());
+        let mut meta = HashMap::new();
+        meta.insert(
+            "deepseek-v4.1-flash".into(),
+            ModelMeta {
+                context_length: Some(65536),
+                ..Default::default()
+            },
+        );
+        let item = model_list_item("gpt-4o", Edition::Domestic, &meta, &aliases);
+        assert_eq!(item["id"], "gpt-4o");
+        assert_eq!(item["alias_of"], "deepseek-v4.1-flash");
+        assert_eq!(item["context_length"], 65536);
+        assert_eq!(item["owned_by"], "workbuddy-cn");
+
+        let plain = model_list_item("hy3", Edition::Domestic, &meta, &aliases);
+        assert!(plain.get("alias_of").is_none());
+        assert!(plain.get("context_length").is_none());
     }
 }
