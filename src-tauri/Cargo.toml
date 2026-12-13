@@ -5,7 +5,6 @@ description = "wb-switch —— WorkBuddy / CodeBuddy 多账号切换 + OpenAI �
 authors = ["cv-superding"]
 edition = "2021"
 repository = "https://github.com/cv-superding/WorkBuddy-Switch2api"
-homepage = "https://github.com/cv-superding/WorkBuddy-Switch2api"
 license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

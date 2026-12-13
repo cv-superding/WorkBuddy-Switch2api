@@ -283,11 +283,10 @@ pub fn write_account_to_auth_file_for(edition: Edition, acc: &Value) -> Result<(
     // 2. 以前追加到末尾。客户端恢复时更认第一条，目标排最后容易被当成非当前账号。
     let target_uid = get_str(acc, "uid").unwrap_or_default();
     let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    // `iter()` 给的是 `&&Value`：先 clone 一层拿 `&Value`，再 clone 出拥有所有权的对象。
+    // find 返回 `Option<&Value>`，一次 cloned() 就拿到 `Option<Value>`。
     let existing_target = all
         .iter()
         .find(|a| same_account(*a, &target_uid))
-        .cloned()
         .cloned();
     let mut merged = existing_target.unwrap_or_else(|| json!({}));
     if let Some(obj) = merged.as_object_mut() {
