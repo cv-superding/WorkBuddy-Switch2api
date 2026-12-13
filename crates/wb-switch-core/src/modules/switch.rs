@@ -18,7 +18,7 @@ use crate::modules::account;
 use crate::modules::auth_file;
 use crate::modules::client_ctl;
 use crate::modules::edition::{edition_of, Edition};
-use crate::modules::process::{close_workbuddy, launch_workbuddy};
+use crate::modules::process::{close_workbuddy, is_workbuddy_running, launch_workbuddy};
 use crate::modules::session;
 
 /// 切换进度回调（宿主注入，如 Tauri `app.emit` 或 HTTP 进度缓存）。
@@ -76,7 +76,20 @@ pub fn switch_account_in_edition(
         ));
     }
 
-    let backup = auth_file::backup_auth_file_for(edition);
+    // 凭据硬校验：没有 token，或 refresh token 也已过期，切过去客户端必然刷不回登录态，
+    // 而旧流程照样报「切换完成」，用户看到的就是「切了但没生效」。
+    if account::secret_value(&acc, "access_token").is_none() {
+        return Err("该账号没有可用凭据（token 为空），请重新导入或重新登录".to_string());
+    }
+    if let Some(rt_exp) = acc.get("refreshExpiresAt").and_then(|v| v.as_i64()) {
+        let now = crate::modules::config::now_ms();
+        if rt_exp > 0 && rt_exp < now {
+            let days = (now - rt_exp) as f64 / 86_400_000.0;
+            return Err(format!(
+                "该账号 refresh token 已过期 {days:.1} 天，切过去会显示未登录；请先在客户端重新登录该账号并重新采集"
+            ));
+        }
+    }
 
     let mut copy_report: Option<Value> = None;
     let mut session_report: Option<Value> = None;
@@ -116,10 +129,22 @@ pub fn switch_account_in_edition(
                 progress("该版本没有可用的会话库，已跳过会话共享");
             }
         }
-    } else if edition == Edition::International && client_ctl::is_running(edition) {
-        // 不重启就没法安全改认证文件，国际版先要求用户手动退出
-        return Err("WorkBuddyAI 正在运行，请先完全退出后再切换".to_string());
+    } else if client_ctl::is_running(edition)
+        || (edition == Edition::Domestic && is_workbuddy_running())
+    {
+        // 不重启就没法安全改认证文件：两个版本一致要求先手动退出，
+        // 否则客户端退出时会用内存里的旧登录态把刚写的文件覆盖回去（看起来切了其实没切）。
+        let name = if edition == Edition::Domestic {
+            "WorkBuddy 正在运行，请先完全退出后再切换（或勾选重启）"
+        } else {
+            "WorkBuddyAI 正在运行，请先完全退出后再切换"
+        };
+        return Err(name.to_string());
     }
+
+    // 备份放在**客户端关闭之后**：客户端运行时会持续写认证文件，运行中复制到的
+    // 可能是半写状态，回滚不可靠。
+    let backup = auth_file::backup_auth_file_for(edition);
 
     progress("正在写入认证文件…");
     auth_file::write_account_to_auth_file_for(edition, &acc)?;

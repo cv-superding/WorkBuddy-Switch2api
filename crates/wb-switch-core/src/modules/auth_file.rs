@@ -218,8 +218,26 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         setdefault(&mut obj, "refreshExpiresIn", json!(0));
     }
     setdefault(&mut obj, "notBeforePolicy", json!(0));
-    setdefault(&mut obj, "sessionState", json!(""));
+    // 🔴 上一个账号的 `sessionState` 不能带进新账号：它由 `auth_raw` 的 `extend` 铺底
+    // 带进来，客户端拿它关联登录态/会话，跨账号残留会让新账号看起来没登进去。
+    obj.insert("sessionState".to_string(), json!(""));
     Value::Object(obj)
+}
+
+/// 列表里的一条是否就是目标账号（按 uid 或 id，任一对上即算）。
+///
+/// `target_uid` 为空时一律返回 false —— 老账号库没有 uid 时宁可不去重，
+/// 也不能把整份列表按空串清空（旧实现的 `primary != ""` 缺陷）。
+fn same_account(a: &Value, target_uid: &str) -> bool {
+    if target_uid.trim().is_empty() {
+        return false;
+    }
+    ["uid", "id"].iter().any(|k| {
+        a.get(*k)
+            .and_then(|v| v.as_str())
+            .map(|s| s == target_uid)
+            .unwrap_or(false)
+    })
 }
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
@@ -256,23 +274,29 @@ pub fn write_account_to_auth_file_for(edition: Edition, acc: &Value) -> Result<(
     let account_obj = build_account_obj(acc);
     let auth_obj = build_auth_obj(acc);
 
-    // 把目标账号并入 allAccounts（去重：按 uid 或 id）
+    // 把目标账号并入 allAccounts（去重：按 uid 或 id），并**置首位**。
+    //
+    // 🔴 两条旧行为的修正：
+    // 1. 以前一律 `push(account_obj)`，用 `build_account_obj` 重建 —— 账号卡会丢
+    //    客户端原有的 `avatarUrl` / `isPro` / `expireTime` 等字段，界面显示成空号。
+    //    现在先取出列表里那条、以它为底，只覆盖我们确知的字段。
+    // 2. 以前追加到末尾。客户端恢复时更认第一条，目标排最后容易被当成非当前账号。
     let target_uid = get_str(acc, "uid").unwrap_or_default();
     let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    all.retain(|a| {
-        let primary = a
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                a.get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        primary != target_uid
-    });
-    all.push(account_obj.clone());
+    // `iter()` 给的是 `&&Value`：先 clone 一层拿 `&Value`，再 clone 出拥有所有权的对象。
+    let existing_target = all
+        .iter()
+        .find(|a| same_account(*a, &target_uid))
+        .cloned()
+        .cloned();
+    let mut merged = existing_target.unwrap_or_else(|| json!({}));
+    if let Some(obj) = merged.as_object_mut() {
+        for (k, v) in account_obj.as_object().into_iter().flatten() {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    all.retain(|a| !same_account(a, &target_uid));
+    all.insert(0, merged);
     eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
 
     let session = json!({
@@ -293,16 +317,19 @@ pub fn write_account_to_auth_file_for(edition: Edition, acc: &Value) -> Result<(
         return Err(e.to_string());
     }
 
-    // 写后校验
+    // 写后校验：**按 JSON 值比较**，不能按字符串比。
+    //
+    // 🔴 旧实现用 `as_str()` / `get_str()`：加密信封（`{$wbEncrypted, envelope}`）是对象，
+    // 两边都取到 `""` ⇒ `"" == ""` 永远成立，写空、写错账号都检测不出来（假绿）。
     let written: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let written_token = written
         .get("auth")
         .and_then(|a| a.get("accessToken"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let expect_token = get_str(acc, "access_token").unwrap_or_default();
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+    let expect_token = secret_value(acc, "access_token").unwrap_or_else(|| json!(""));
     if written_token != expect_token {
         return Err("认证文件写后校验失败，未写入目标账号".to_string());
     }
@@ -597,5 +624,45 @@ mod tests {
         let empty = build_auth_obj(&json!({ "id": "a3", "uid": "u-none" }));
         assert_eq!(empty["accessToken"], "");
         assert_eq!(empty["refreshToken"], "");
+    }
+    /// 空 uid 不能把整份 allAccounts 清空（旧实现的 `primary != ""` 缺陷）。
+    #[test]
+    fn same_account_ignores_empty_target() {
+        assert!(!same_account(&json!({ "uid": "" }), ""));
+        assert!(!same_account(&json!({ "uid": "u1" }), " "));
+        assert!(same_account(&json!({ "uid": "u1" }), "u1"));
+        assert!(same_account(&json!({ "id": "u2" }), "u2"));
+        assert!(!same_account(&json!({ "uid": "u3" }), "u4"));
+    }
+
+    /// 会员 / 头像这类字段不能在切换时被重建丢掉。
+    #[test]
+    fn merged_account_keeps_existing_profile_fields() {
+        let existing = json!({
+            "uid": "u1", "avatarUrl": "https://x/a.png", "isPro": true, "uid_extra": 1,
+        });
+        let rebuilt = build_account_obj(&json!({ "uid": "u1", "nickname": "N" }));
+        let mut merged = existing.clone();
+        if let Some(obj) = merged.as_object_mut() {
+            for (k, v) in rebuilt.as_object().into_iter().flatten() {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        assert_eq!(merged["avatarUrl"], "https://x/a.png");
+        assert_eq!(merged["isPro"], true);
+        assert_eq!(merged["nickname"], "N");
+    }
+
+    /// 上一个账号的 sessionState 不得残留到新账号。
+    #[test]
+    fn build_auth_obj_clears_session_state() {
+        let auth = build_auth_obj(&json!({
+            "id": "a4",
+            "uid": "u4",
+            "access_token": "A",
+            "auth_raw": { "auth": { "accessToken": "OLD", "sessionState": "old-session" } },
+        }));
+        assert_eq!(auth["accessToken"], "A");
+        assert_eq!(auth["sessionState"], "");
     }
 }
