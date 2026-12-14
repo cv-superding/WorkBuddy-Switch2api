@@ -332,6 +332,15 @@ pub fn write_account_to_auth_file_for(edition: Edition, acc: &Value) -> Result<(
     if written_token != expect_token {
         return Err("认证文件写后校验失败，未写入目标账号".to_string());
     }
+
+    // 兼容双写：5.13.1 迁移是「复制」，旧路径那份仍然在。客户端回退到旧版本时只读旧路径，
+    // 所以能写就一起写一份。失败只记日志 —— 主路径已经写好，不影响本次切换。
+    let legacy = edition.legacy_auth_file_path();
+    if legacy != path && legacy.exists() {
+        if let Err(e) = atomic_write(&legacy, &content) {
+            eprintln!("[auth] 旧路径双写失败（不影响切换）: {e}");
+        }
+    }
     Ok(())
 }
 

@@ -169,7 +169,26 @@ impl Edition {
     }
 
     /// 官方认证文件完整路径。
+    ///
+    /// 🔴 **5.13.1 起客户端把认证文件迁到数据目录下的 `auth/`**（issue #8）：
+    ///
+    /// ```text
+    /// 旧：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
+    /// 新：~/.workbuddy/auth/workbuddy-desktop.info   （迁移时写 .migrated 标记，result=copied）
+    /// ```
+    ///
+    /// 迁移是「复制」，旧路径那份**还在**，但客户端只读新路径 ⇒ 继续写旧路径等于没写，
+    /// 切换静默失效。所以：新路径存在就一律用它；不存在（老客户端 / 未迁移）才回落旧路径。
     pub fn auth_file_path(self) -> PathBuf {
+        let migrated = self.data_dir().join("auth").join(self.auth_file_name());
+        if migrated.exists() {
+            return migrated;
+        }
+        self.legacy_auth_file_path()
+    }
+
+    /// 5.13.1 之前的认证文件路径（迁移后客户端不再读，仅用于兼容性双写与回滚）。
+    pub fn legacy_auth_file_path(self) -> PathBuf {
         let home = super::config::home_dir();
         #[cfg(target_os = "macos")]
         let dir = home.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth");
