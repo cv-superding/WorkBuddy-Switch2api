@@ -24,6 +24,7 @@ import { demoModeEnabled, pagesDemoHostingEnabled } from "@/lib/demo-mode";
 import { useCreditAutoRefresh } from "@/lib/use-credit-auto-refresh";
 import { useWorkbuddyStatusRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { useAccountsStore } from "@/stores/accounts";
+import { t, useLang } from "@/lib/i18n";
 
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
@@ -67,13 +68,13 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
                     type="button"
                     size="icon"
                     className="size-5 rounded-full p-0"
-                    aria-label="更新"
+                    aria-label={t("app.update")}
                     onClick={() => setDialogOpen(true)}
                   >
                     <ArrowUp className="size-3" strokeWidth={2.5} aria-hidden="true" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent side="top">更新</TooltipContent>
+                <TooltipContent side="top">{t("app.update")}</TooltipContent>
               </Tooltip>
             )}
           </div>
@@ -89,22 +90,28 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
 }
 
 /** 路由 → 页面名，用于错误边界显示「哪个页面崩了」。 */
-const PAGE_LABELS: Record<string, string | undefined> = {
-  "/": "账号管理",
-  "/token-stats": "Token 统计",
-  "/credit-stats": "积分统计",
-  "/api-proxy": "API 反代",
-  "/api-proxy/domestic": "国内版 API 反代",
-  "/api-proxy/international": "国际版 API 反代",
-  "/cache-move": "缓存迁移",
-  "/update-guard": "更新防护",
-  "/settings": "设置",
+const PAGE_LABEL_KEYS: Record<string, string> = {
+  "/": "nav.accounts",
+  "/token-stats": "nav.tokenStats",
+  "/credit-stats": "nav.creditStats",
+  "/api-proxy": "nav.proxyDomestic",
+  "/api-proxy/domestic": "nav.proxyDomestic",
+  "/api-proxy/international": "nav.proxyInternational",
+  "/cache-move": "nav.cacheMove",
+  "/update-guard": "nav.updateGuard",
+  "/settings": "nav.settings",
 };
+
+function pageLabelOf(path: string): string | undefined {
+  const key = PAGE_LABEL_KEYS[path];
+  return key ? t(key) : undefined;
+}
 
 function Layout() {
   const running = useAccountsStore((s) => s.status?.running);
   const { pathname } = useLocation();
-  const pageLabel = PAGE_LABELS[pathname];
+  const pageLabel = pageLabelOf(pathname);
+  useLang(); // 语言切换时整棵树重渲染
   const hasUnifiedTitleBar =
     api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
   useCreditAutoRefresh();
@@ -139,12 +146,12 @@ function Layout() {
             </div>
             {demoModeEnabled && (
               <Badge variant="secondary" className="mt-1 h-5 border-0 px-1.5 text-[10px] text-sidebar-foreground/60 shadow-none">
-                演示模式
+                {t("app.demoMode")}
               </Badge>
             )}
           </div>
         </div>
-        <nav className="flex min-h-0 flex-1 flex-col gap-0.5" aria-label="主导航">
+        <nav className="flex min-h-0 flex-1 flex-col gap-0.5" aria-label={t("app.mainNav")}>
           <NavLink
             to="/"
             end
@@ -158,9 +165,9 @@ function Layout() {
             }
           >
             <User className="size-4" />
-            账号管理
+            {t("nav.accounts")}
           </NavLink>
-          <NavLink to="/token-stats" className={({ isActive }) => cn("flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors", isActive ? "bg-foreground/[0.06] font-medium text-foreground" : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground")}><MessagesSquare className="size-4" />Token 统计</NavLink>
+          <NavLink to="/token-stats" className={({ isActive }) => cn("flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors", isActive ? "bg-foreground/[0.06] font-medium text-foreground" : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground")}><MessagesSquare className="size-4" />{t("nav.tokenStats")}</NavLink>
           <NavLink
             to="/credit-stats"
             className={({ isActive }) =>
@@ -173,7 +180,7 @@ function Layout() {
             }
           >
             <Sparkles className="size-4" />
-            积分统计
+            {t("nav.creditStats")}
           </NavLink>
           <NavLink
             to="/api-proxy/domestic"
@@ -187,7 +194,7 @@ function Layout() {
             }
           >
             <Network className="size-4" />
-            国内版 API 反代
+            {t("nav.proxyDomestic")}
           </NavLink>
           <NavLink
             to="/api-proxy/international"
@@ -201,7 +208,7 @@ function Layout() {
             }
           >
             <Globe className="size-4" />
-            国际版 API 反代
+            {t("nav.proxyInternational")}
           </NavLink>
           <NavLink
             to="/transfer"
@@ -215,7 +222,7 @@ function Layout() {
             }
           >
             <ArrowLeftRight className="size-4" />
-            迁移
+            {t("nav.transfer")}
           </NavLink>
           <NavLink
             to="/cache-move"
@@ -229,7 +236,7 @@ function Layout() {
             }
           >
             <HardDrive className="size-4" />
-            缓存迁移
+            {t("nav.cacheMove")}
           </NavLink>
           <NavLink
             to="/update-guard"
@@ -243,7 +250,7 @@ function Layout() {
             }
           >
             <ShieldCheck className="size-4" />
-            更新防护
+            {t("nav.updateGuard")}
           </NavLink>
           <NavLink
             to="/settings"
@@ -257,7 +264,7 @@ function Layout() {
             }
           >
             <Settings className="size-4" />
-            设置
+            {t("nav.settings")}
           </NavLink>
         </nav>
         {api.isWebui() && !demoModeEnabled ? null : <UpdateCenter running={running} />}

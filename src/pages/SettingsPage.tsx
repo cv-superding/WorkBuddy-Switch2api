@@ -24,6 +24,7 @@ import { cn } from "@/lib/utils";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
+import { LANGS, setLang, t, useLang, type Lang } from "@/lib/i18n";
 
 interface SettingsGroupProps {
   id: string;
@@ -112,11 +113,11 @@ function formatTime(ts: number): string {
 function logLabel(result: string): { text: string; tone: "success" | "warning" | "error" } {
   switch (result) {
     case "success":
-      return { text: "签到成功", tone: "success" };
+      return { text: t("settings.checkin.ok"), tone: "success" };
     case "already":
-      return { text: "已签到", tone: "warning" };
+      return { text: t("settings.checkin.already"), tone: "warning" };
     default:
-      return { text: "失败", tone: "error" };
+      return { text: t("settings.checkin.failed"), tone: "error" };
   }
 }
 
@@ -149,7 +150,7 @@ function AutoCheckinCard() {
     try {
       const saved = await api.saveAutoCheckinConfig(cfg);
       setCfg(saved);
-      setMsg({ type: "ok", text: "配置已保存" });
+      setMsg({ type: "ok", text: t("settings.saved") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -163,7 +164,7 @@ function AutoCheckinCard() {
     try {
       const res = await api.checkinAll();
       if (res.status === "skipped" && res.reason === "already_running") {
-        setMsg({ type: "err", text: "签到任务正在进行，请稍后再试" });
+        setMsg({ type: "err", text: t("settings.checkin.running") });
         return;
       }
       const ok = res.accounts.filter((a) => a.result === "success").length;
@@ -175,7 +176,7 @@ function AutoCheckinCard() {
         .join("；");
       setMsg({
         type: err > 0 ? "err" : "ok",
-        text: `签到完成：成功 ${ok}，已签 ${already}，失败 ${err}${detail ? `。${detail}` : ""}`,
+        text: `${t("settings.checkin.done", { ok, already, failed: err })}${detail ? ` · ${detail}` : ""}`,
       });
       void load();
     } catch (e) {
@@ -193,14 +194,14 @@ function AutoCheckinCard() {
   return (
     <SettingsGroup
       id="settings-auto-checkin"
-      title="自动签到"
+      title={t("settings.checkin.title")}
     >
       <CardContent className="space-y-0 p-0">
         {cfg ? (
           <>
             <SettingsFieldRow
-              label="启用自动签到"
-              description="启动时立即核验服务端状态，未签到账号会自动补签"
+              label={t("settings.checkin.enable")}
+              description={t("settings.checkin.enableDesc")}
               htmlFor="ac-enabled"
               operational
             >
@@ -212,8 +213,8 @@ function AutoCheckinCard() {
             </SettingsFieldRow>
 
             <SettingsFieldRow
-              label="保活阈值"
-              description="天；0 表示每天无条件刷新"
+              label={t("settings.checkin.keepAlive")}
+              description={t("settings.checkin.keepAliveDesc")}
               htmlFor="ac-keep"
               operational
             >
@@ -227,7 +228,7 @@ function AutoCheckinCard() {
                 onChange={(e) => setNum("keepalive_days", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="惰性刷新" description="小时" htmlFor="ac-lazy" operational>
+            <SettingsFieldRow label={t("settings.checkin.lazy")} description={t("settings.checkin.hours")} htmlFor="ac-lazy" operational>
               <Input
                 id="ac-lazy"
                 className="w-full sm:w-48"
@@ -241,15 +242,15 @@ function AutoCheckinCard() {
 
             <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
               <DemoAction><Button size="sm" onClick={save} disabled={saving}>
-                {saving ? <Loader2 className="animate-spin" /> : <Save />}保存配置
+                {saving ? <Loader2 className="animate-spin" /> : <Save />}{t("settings.checkin.saveConfig")}
               </Button></DemoAction>
               <DemoAction><Button size="sm" variant="outline" onClick={checkinAllNow} disabled={busy}>
-                {busy ? <Loader2 className="animate-spin" /> : <CircleCheck />}全部立即签到
+                {busy ? <Loader2 className="animate-spin" /> : <CircleCheck />}{t("settings.checkin.checkAll")}
               </Button></DemoAction>
             </div>
           </>
         ) : (
-          <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">加载配置中…</p>
+          <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">{t("settings.checkin.loading")}</p>
         )}
 
         {msg && (
@@ -262,9 +263,9 @@ function AutoCheckinCard() {
         )}
 
         <div className="px-4 py-3 sm:px-5">
-          <p className="mb-2 text-[13px] font-medium">签到日志（最近 30 天）</p>
+          <p className="mb-2 text-[13px] font-medium">{t("settings.checkin.logTitle")}</p>
           {logs.length === 0 ? (
-            <p className="py-3 text-center text-sm text-muted-foreground">暂无签到记录</p>
+            <p className="py-3 text-center text-sm text-muted-foreground">{t("settings.checkin.logEmpty")}</p>
           ) : (
             <div className="max-h-64 overflow-y-auto pr-1">
               {[...logs].reverse().map((l, i) => {
@@ -338,7 +339,7 @@ function AutoRotateCard() {
     try {
       const saved = await api.saveAutoRotateConfig(cfg);
       setCfg(saved);
-      setMsg({ type: "ok", text: "配置已保存" });
+      setMsg({ type: "ok", text: t("settings.saved") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -355,10 +356,10 @@ function AutoRotateCard() {
         type: res.status === "error" ? "err" : "ok",
         text:
           res.status === "switched"
-            ? `已切换到 ${res.to ?? "目标账号"}`
+            ? t("settings.rotate.switchedTo", { name: res.to ?? t("settings.rotate.target") })
             : res.status === "disabled"
-              ? "自动轮换未启用（请在下方开启后重试）"
-              : (res.reason ?? `检查完成：${res.status}`),
+              ? t("settings.rotate.disabledHint")
+              : (res.reason ?? t("settings.rotate.checked", { status: res.status })),
       });
       void load();
     } catch (e) {
@@ -376,13 +377,13 @@ function AutoRotateCard() {
   function actionLabel(action: string): { text: string; tone: "success" | "warning" | "error" } {
     switch (action) {
       case "switched":
-        return { text: "已切换", tone: "success" };
+        return { text: t("settings.rotate.switched"), tone: "success" };
       case "skipped":
-        return { text: "未切换", tone: "warning" };
+        return { text: t("settings.rotate.notSwitched"), tone: "warning" };
       case "disabled":
-        return { text: "未启用", tone: "warning" };
+        return { text: t("settings.rotate.notEnabled"), tone: "warning" };
       case "error":
-        return { text: "出错", tone: "error" };
+        return { text: t("settings.rotate.error"), tone: "error" };
       default:
         return { text: action, tone: "warning" };
     }
@@ -391,19 +392,19 @@ function AutoRotateCard() {
   return (
     <SettingsGroup
       id="settings-auto-rotate"
-      title="CodeBuddy CLI 自动轮换"
+      title={t("settings.rotate.title")}
     >
       <CardContent className="space-y-0 p-0">
         {status && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/60 bg-muted/25 px-4 py-3 text-xs text-muted-foreground sm:px-5">
             <span>
-              当前 CLI 账号：
-              <b className="text-foreground">{status.activeAccountName ?? "未配置"}</b>
+              {t("settings.rotate.currentCli")}
+              <b className="text-foreground">{status.activeAccountName ?? t("settings.rotate.noConfig")}</b>
             </span>
-            {status.lastCheckAt && <span>上次检查 {formatTime(status.lastCheckAt)}</span>}
-            {status.lastSwitchAt && <span>上次切换 {formatTime(status.lastSwitchAt)}</span>}
+            {status.lastCheckAt && <span>{t("settings.rotate.lastCheck", { time: formatTime(status.lastCheckAt) })}</span>}
+            {status.lastSwitchAt && <span>{t("settings.rotate.lastSwitch", { time: formatTime(status.lastSwitchAt) })}</span>}
             {!status.cliConfigured && (
-              <span className="text-destructive">未接入 CodeBuddy CLI（请先到账号页安装 helper）</span>
+              <span className="text-destructive">{t("settings.rotate.notConnected")}</span>
             )}
           </div>
         )}
@@ -411,8 +412,8 @@ function AutoRotateCard() {
         {cfg ? (
           <>
             <SettingsFieldRow
-              label="启用自动轮换"
-              description="开启后按下方间隔自动检查并切换 CodeBuddy CLI 账号"
+              label={t("settings.rotate.enable")}
+              description={t("settings.rotate.enableDesc")}
               htmlFor="ar-enabled"
               operational
             >
@@ -423,7 +424,7 @@ function AutoRotateCard() {
               />
             </SettingsFieldRow>
 
-            <SettingsFieldRow label="检查间隔" description="分钟" htmlFor="ar-interval" operational>
+            <SettingsFieldRow label={t("settings.rotate.interval")} description={t("settings.rotate.minutes")} htmlFor="ar-interval" operational>
               <Input
                 id="ar-interval"
                 className="w-full sm:w-48"
@@ -434,7 +435,7 @@ function AutoRotateCard() {
                 onChange={(e) => setNum("check_interval_minutes", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="切换冷却" description="分钟" htmlFor="ar-cooldown" operational>
+            <SettingsFieldRow label={t("settings.rotate.cooldown")} description={t("settings.rotate.minutes")} htmlFor="ar-cooldown" operational>
               <Input
                 id="ar-cooldown"
                 className="w-full sm:w-48"
@@ -445,7 +446,7 @@ function AutoRotateCard() {
                 onChange={(e) => setNum("cooldown_minutes", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="到期差异阈值" description="小时" htmlFor="ar-gap" operational>
+            <SettingsFieldRow label={t("settings.rotate.expiryDiff")} description={t("settings.checkin.hours")} htmlFor="ar-gap" operational>
               <Input
                 id="ar-gap"
                 className="w-full sm:w-48"
@@ -456,7 +457,7 @@ function AutoRotateCard() {
                 onChange={(e) => setNum("min_gap_hours", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="到期紧迫阈值" description="小时" htmlFor="ar-urgency" operational>
+            <SettingsFieldRow label={t("settings.rotate.expiryUrgent")} description={t("settings.checkin.hours")} htmlFor="ar-urgency" operational>
               <Input
                 id="ar-urgency"
                 className="w-full sm:w-48"
@@ -467,7 +468,7 @@ function AutoRotateCard() {
                 onChange={(e) => setNum("min_urgency_hours", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="活跃保护" description="分钟" htmlFor="ar-guard" operational>
+            <SettingsFieldRow label={t("settings.rotate.activeGuard")} description={t("settings.rotate.minutes")} htmlFor="ar-guard" operational>
               <Input
                 id="ar-guard"
                 className="w-full sm:w-48"
@@ -478,7 +479,7 @@ function AutoRotateCard() {
                 onChange={(e) => setNum("active_guard_minutes", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label="最小剩余积分" description="低于此值时不切换" htmlFor="ar-min" operational>
+            <SettingsFieldRow label={t("settings.rotate.minCredit")} description={t("settings.rotate.minCreditDesc")} htmlFor="ar-min" operational>
               <Input
                 id="ar-min"
                 className="w-full sm:w-48"
@@ -489,20 +490,20 @@ function AutoRotateCard() {
               />
             </SettingsFieldRow>
             <p className="border-b border-border/60 px-4 py-3 text-[13px] leading-5 text-muted-foreground sm:px-5">
-              切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且最近「活跃保护」分钟内 CLI 无对话、目标剩余积分不低于「最小剩余积分」。
+              {t("settings.rotate.timingHint")}
             </p>
 
             <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
               <DemoAction><Button size="sm" onClick={save} disabled={saving}>
-                {saving ? <Loader2 className="animate-spin" /> : <Save />}保存配置
+                {saving ? <Loader2 className="animate-spin" /> : <Save />}{t("settings.checkin.saveConfig")}
               </Button></DemoAction>
               <DemoAction><Button size="sm" variant="outline" onClick={runNow} disabled={busy}>
-                {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}立即检查一次
+                {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t("settings.rotate.checkNow")}
               </Button></DemoAction>
             </div>
           </>
         ) : (
-          <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">加载配置中…</p>
+          <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">{t("settings.checkin.loading")}</p>
         )}
 
         {msg && (
@@ -515,9 +516,9 @@ function AutoRotateCard() {
         )}
 
         <div className="px-4 py-3 sm:px-5">
-          <p className="mb-2 text-[13px] font-medium">轮换日志（最近 200 条）</p>
+          <p className="mb-2 text-[13px] font-medium">{t("settings.rotate.logTitle")}</p>
           {logs.length === 0 ? (
-            <p className="py-3 text-center text-sm text-muted-foreground">暂无轮换记录</p>
+            <p className="py-3 text-center text-sm text-muted-foreground">{t("settings.rotate.logEmpty")}</p>
           ) : (
             <div className="max-h-64 overflow-y-auto pr-1">
               {logs.map((l, i) => {
@@ -574,7 +575,7 @@ function PermissionCheckCard() {
       setResult({
         ok: res.ok,
         text: res.ok
-          ? res.message ?? "认证目录可写，权限正常"
+          ? res.message ?? t("settings.permission.ok")
           : `${res.error}（${res.dir ?? ""}）`,
       });
     } catch (e) {
@@ -587,32 +588,32 @@ function PermissionCheckCard() {
   return (
     <SettingsGroup
       id="settings-permission"
-      title="权限检测"
+      title={t("settings.permission.title")}
     >
       <CardContent className="space-y-0 p-0">
         <div className="break-all border-b border-border/60 bg-muted/25 px-4 py-3 font-mono text-[11px] leading-5 text-muted-foreground sm:px-5">
-          {authFile || "认证文件路径未获取"}
+          {authFile || t("settings.permission.noPath")}
         </div>
         <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
           <DemoAction><Button size="sm" onClick={runCheck} disabled={checking}>
-            {checking ? "检测中…" : "检测权限"}
+            {checking ? t("settings.permission.checking") : t("settings.permission.check")}
           </Button></DemoAction>
           <DemoAction><Button
             size="sm"
             variant="outline"
             onClick={() => void api.openPermissionSettings("all_files")}
           >
-            打开完全磁盘访问
+            {t("settings.permission.openFullDisk")}
           </Button></DemoAction>
           <DemoAction><Button
             size="sm"
             variant="outline"
             onClick={() => void api.openPermissionSettings("app_management")}
           >
-            打开 App 管理
+            {t("settings.permission.openAppMgmt")}
           </Button></DemoAction>
           <DemoAction><Button size="sm" variant="outline" onClick={() => void api.revealAppInFinder()}>
-            在 Finder 中显示
+            {t("settings.permission.revealInFinder")}
           </Button></DemoAction>
         </div>
 
@@ -623,15 +624,12 @@ function PermissionCheckCard() {
         )}
         {result && !result.ok && (
           <div className="mx-4 mb-4 border-l-2 border-destructive/50 bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground sm:mx-5">
-            <p className="mb-1 font-medium text-foreground">如何授权（拖拽方式）：</p>
+            <p className="mb-1 font-medium text-foreground">{t("settings.permission.howTo")}</p>
             <ol className="list-decimal space-y-1 pl-4">
-              <li>点上方「打开完全磁盘访问」</li>
-              <li>再点「在 Finder 中显示」打开 workbuddy-switch 所在位置</li>
-              <li>
-                把 <b>workbuddy-switch.app</b> 从 Finder <b>直接拖进</b>完全磁盘访问的列表区域
-                （即使没有提示框，拖入即生效），然后打开它的开关
-              </li>
-              <li>回到本页点「检测权限」，或直接重试切换</li>
+              <li>{t("settings.permission.step1")}</li>
+              <li>{t("settings.permission.step2")}</li>
+              <li>{t("settings.permission.step3")}</li>
+              <li>{t("settings.permission.step4")}</li>
             </ol>
           </div>
         )}
@@ -679,7 +677,7 @@ function UpdateCard() {
       const r = await api.checkUpdate(proxyUrl, true);
       setInfo(r);
       if (!r.ok) {
-        setMsg({ type: "err", text: r.message || r.error || "检查失败" });
+        setMsg({ type: "err", text: r.message || r.error || t("settings.permission.failed") });
       }
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
@@ -697,7 +695,7 @@ function UpdateCard() {
           throw new Error("unsupported proxy protocol");
         }
       } catch {
-        setMsg({ type: "err", text: "代理地址格式不正确，请填写 HTTP/HTTPS 地址，例如 http://127.0.0.1:7897" });
+        setMsg({ type: "err", text: t("settings.update.proxyBad") });
         return;
       }
     }
@@ -708,7 +706,7 @@ function UpdateCard() {
       const saved = await api.saveGithubConfig({ ...githubConfig, proxy: value });
       setGithubConfig(saved);
       setProxyUrl(saved.proxy ?? "");
-      setMsg({ type: "ok", text: value ? "更新代理已保存" : "已关闭更新代理" });
+      setMsg({ type: "ok", text: value ? t("settings.update.proxySaved") : t("settings.update.proxyCleared") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -719,22 +717,22 @@ function UpdateCard() {
   return (
     <SettingsGroup
       id="settings-updates"
-      title="自动更新"
+      title={t("settings.update.title")}
     >
       <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/60 px-4 py-3 text-sm sm:px-5">
-          当前版本：<span className="font-mono">v{version || "?"}</span>
+          {t("settings.update.current")}<span className="font-mono">v{version || "?"}</span>
         </div>
 
         <div className="flex min-w-0 items-center justify-between gap-3 border-b border-border/60 bg-muted/25 px-4 py-3 text-sm sm:px-5">
           <div className="min-w-0 flex-1">
-            <div className="font-medium">公开更新源</div>
+            <div className="font-medium">{t("settings.update.source")}</div>
             <div className="truncate text-xs text-muted-foreground">{GITHUB_REPOSITORY_URL}</div>
           </div>
           <DemoAction><Button
             variant="ghost"
             size="icon"
-            title="打开 GitHub Release"
+            title={t("settings.update.openRelease")}
             onClick={() => void openReleaseUrl(GITHUB_RELEASE_URL)}
           >
             <ExternalLink />
@@ -742,8 +740,8 @@ function UpdateCard() {
         </div>
 
         <SettingsFieldRow
-          label="更新代理地址"
-          description="仅用于 GitHub 更新检查和安装包下载；留空表示关闭显式代理。"
+          label={t("settings.update.proxy")}
+          description={t("settings.update.proxyDesc")}
           htmlFor="update-proxy"
           className="bg-muted/25"
           operational
@@ -753,7 +751,7 @@ function UpdateCard() {
             className="w-full sm:w-80"
             value={proxyUrl}
             onChange={(event) => setProxyUrl(event.target.value)}
-            placeholder="例如 http://127.0.0.1:7897"
+            placeholder={t("settings.update.proxyPlaceholder")}
             spellCheck={false}
             autoComplete="off"
           />
@@ -762,14 +760,14 @@ function UpdateCard() {
         <div className="flex flex-wrap gap-2 border-b border-border/60 bg-muted/25 px-4 py-3 sm:px-5">
           <DemoAction><Button size="sm" variant="outline" onClick={() => void saveProxy()} disabled={proxySaving}>
             {proxySaving ? <Loader2 className="animate-spin" /> : <Save />}
-            保存代理
+            {t("settings.update.saveProxy")}
           </Button></DemoAction>
         </div>
 
         <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
           <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
             {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            检查更新
+            {t("settings.update.checkUpdate")}
           </Button></DemoAction>
         </div>
 
@@ -777,17 +775,17 @@ function UpdateCard() {
           <Alert variant="default" className={cn("!w-auto mx-4 my-4 sm:mx-5", info.hasUpdate && "border-primary/35 bg-primary/[0.06]")}>
             {info.hasUpdate && <ArrowUpCircle className="text-primary" />}
             <AlertDescription className="space-y-2">
-              <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? "发现新版本" : "更新检查完成"}</AlertTitle>
+              <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? t("settings.update.newVersion") : t("settings.update.checked")}</AlertTitle>
               <div className="text-sm">
                 {info.hasUpdate
-                  ? `发现新版本 v${info.latest}（当前 v${info.current}）`
-                  : `已是最新版本 v${info.current}`}
+                  ? t("settings.update.newVersionDetail", { latest: info.latest ?? "?", current: info.current ?? "?" })
+                  : t("settings.update.upToDate", { current: info.current ?? "?" })}
                 {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
               </div>
               {info.hasUpdate && (
                 <DemoAction><Button size="sm" onClick={() => setInstallOpen(true)}>
                   <ArrowUpCircle />
-                  立即升级
+                  {t("settings.update.upgradeNow")}
                 </Button></DemoAction>
               )}
               {info.releaseUrl && (
@@ -797,7 +795,7 @@ function UpdateCard() {
                   className="h-auto p-0"
                   onClick={() => void openReleaseUrl(info.releaseUrl)}
                 >
-                  打开 GitHub Release
+                  {t("settings.update.openRelease")}
                 </Button></DemoAction>
               )}
             </AlertDescription>
@@ -851,7 +849,7 @@ function StartupCard() {
       // 后端回读 OS 权威状态；即使与请求一致，也以回读值显示。
       const authoritative = await api.setLaunchAtLoginEnabled(value);
       setEnabled(authoritative);
-      setMsg({ type: "ok", text: authoritative ? "已开启开机自启" : "已关闭开机自启" });
+      setMsg({ type: "ok", text: authoritative ? t("settings.startup.on") : t("settings.startup.off") });
     } catch (e) {
       // 失败时恢复到最后一次确认的状态，并显示可读错误。
       setEnabled(previous);
@@ -864,13 +862,13 @@ function StartupCard() {
   return (
     <SettingsGroup
       id="settings-startup"
-      title="启动设置"
+      title={t("settings.startup.title")}
     >
       <CardContent className="space-y-0 p-0">
         <SettingsFieldRow
           className="border-b-0"
-          label="开机时静默启动到托盘"
-          description="开关直接反映系统登录项状态；之后可从托盘「打开主界面」恢复"
+          label={t("settings.startup.silent")}
+          description={t("settings.startup.silentDesc")}
           htmlFor="startup-silent"
           operational
         >
@@ -879,7 +877,7 @@ function StartupCard() {
             checked={enabled ?? false}
             disabled={busy || enabled === null}
             onCheckedChange={(v) => void onToggle(v)}
-            aria-label="开机时静默启动到托盘"
+            aria-label={t("settings.startup.silent")}
           />
         </SettingsFieldRow>
 
@@ -896,9 +894,10 @@ function StartupCard() {
   );
 }
 
-/** 外观：主题选择（持久化到 localStorage）。 */
+/** 外观：主题 + 界面语言（都持久化到 localStorage）。 */
 function AppearanceCard() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
+  const lang = useLang();
 
   function onThemeChange(value: string) {
     if (value !== "system" && value !== "light" && value !== "dark") return;
@@ -909,23 +908,40 @@ function AppearanceCard() {
   return (
     <SettingsGroup
       id="settings-appearance"
-      title="外观"
+      title={t("settings.appearance.title")}
     >
       <CardContent className="space-y-0 p-0">
         <SettingsFieldRow
-          className="border-b-0"
-          label="主题"
-          description="选择浅色、深色，或跟随系统外观自动切换"
+          label={t("settings.appearance.theme")}
+          description={t("settings.appearance.themeDesc")}
           htmlFor="appearance-theme"
         >
           <Select value={theme} onValueChange={onThemeChange}>
-            <SelectTrigger id="appearance-theme" size="sm" className="w-full sm:w-40" aria-label="主题">
+            <SelectTrigger id="appearance-theme" size="sm" className="w-full sm:w-40" aria-label={t("settings.appearance.theme")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="system">系统</SelectItem>
-              <SelectItem value="light">浅色</SelectItem>
-              <SelectItem value="dark">深色</SelectItem>
+              <SelectItem value="system">{t("settings.appearance.system")}</SelectItem>
+              <SelectItem value="light">{t("settings.appearance.light")}</SelectItem>
+              <SelectItem value="dark">{t("settings.appearance.dark")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingsFieldRow>
+
+        <SettingsFieldRow
+          className="border-b-0"
+          label={t("settings.appearance.language")}
+          description={t("settings.appearance.languageDesc")}
+          htmlFor="appearance-language"
+        >
+          <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
+            <SelectTrigger id="appearance-language" size="sm" className="w-full sm:w-40" aria-label={t("settings.appearance.language")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {LANGS.map((l) => (
+                <SelectItem key={l.id} value={l.id}>{l.label}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </SettingsFieldRow>
@@ -939,8 +955,8 @@ export default function SettingsPage() {
   return (
     <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <header className="mb-10 sm:mb-12">
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
-        <p className="mt-2 text-sm leading-6 text-muted-foreground">自动签到、权限检测与自动更新配置。</p>
+        <h1 className="text-2xl font-semibold tracking-tight">{t("settings.title")}</h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">{t("settings.subtitle")}</p>
       </header>
 
       <div className="min-w-0 space-y-12">
