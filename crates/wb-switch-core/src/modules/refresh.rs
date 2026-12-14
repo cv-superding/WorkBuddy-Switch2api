@@ -4,15 +4,37 @@
 //! `run_keepalive_cycle`。
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use crate::modules::account::{build_auth_headers, is_envelope, upsert_account};
+use crate::modules::account::{build_auth_headers, is_envelope, load_accounts, upsert_account};
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
 use crate::modules::edition::edition_of;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 每个账号一把刷新锁（进程内单飞）。
+///
+/// 🔴 事故取证：两个账号同时被判 `invalid_grant: refresh token revoked`，
+/// 而库里的 refresh token 却是**刚签发的新值**（JWT 的 `iat` 与标红时间同一秒）。
+/// 这是上游的**重用检测**：同一个 refresh token 被提交两次，第二次被当作重放，
+/// 整个 token 家族连同刚签发的那枚一起吊销 —— 号从此永久失效，只能重新登录。
+///
+/// 触发条件在代码里是常态：反代取号、签到、旅行、积分、保活、手动刷新各自直接调
+/// [`refresh_account_token`]，一次启动就有四条后台链路并发跑全量账号；
+/// 谁的 access token 过期了，就会被同时刷两次。
+fn refresh_lock(uid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(uid.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// 凭据是否为加密信封（`{$wbEncrypted, envelope}`）。
 ///
@@ -40,6 +62,40 @@ fn heal_encrypted_account(acc: &mut Value) -> bool {
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(mut account: Value) -> Value {
+    let uid = account
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // 同账号刷新串行化：并发提交同一个 refresh token 会被上游判成重放，
+    // 吊销整个 token 家族（详见 [`refresh_lock`] 的取证）。
+    let _guard = if uid.is_empty() {
+        None
+    } else {
+        Some(refresh_lock(&uid).lock_owned().await)
+    };
+
+    // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
+    // 拿旧 RT 再提交一次正好命中上游的重用检测 —— 所以这里直接换成磁盘上的最新值。
+    if !uid.is_empty() {
+        if let Some(disk) = load_accounts()
+            .into_iter()
+            .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str()))
+        {
+            let disk_rt = disk
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mine = account
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !disk_rt.is_empty() && disk_rt != mine {
+                account = disk;
+            }
+        }
+    }
+
     let previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
@@ -102,6 +158,22 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
 
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
+        // 先排除「我们手里的 RT 已经被别的链路换掉」这种情况：上游对重复提交的 RT
+        // 会回 `revoked`，但新 RT 可能已经落盘了。此时判红标等于把好号写死。
+        if !uid.is_empty() {
+            if let Some(disk) = load_accounts()
+                .into_iter()
+                .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str()))
+            {
+                let disk_rt = disk
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !disk_rt.is_empty() && disk_rt != rt {
+                    return disk;
+                }
+            }
+        }
         // 走到这里说明**上游真的拒绝了**（401 / refresh token 失效 / 参数不对），
         // 这种才是需要重新登录的，照旧标记。
         account["needs_relogin"] = json!(true);
