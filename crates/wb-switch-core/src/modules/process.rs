@@ -105,7 +105,13 @@ pub(crate) fn is_self_image_name(name: &str) -> bool {
 /// 精确匹配 WorkBuddy / CodeBuddy 映像，禁止子串命中 workbuddy-switch。
 fn is_workbuddy_image_name(name: &str) -> bool {
     let stem = image_stem(image_name_from_path_str(name));
-    stem.eq_ignore_ascii_case("WorkBuddy") || stem.eq_ignore_ascii_case("CodeBuddy")
+    // 🔴 5.13.1 起桌面主进程改名 `WorkBuddy-app.exe`（旧名 `WorkBuddy.exe` 仍是启动器）。
+    // 5.x 前一直没有 `-app` 变体，代码里只认 WorkBuddy/CodeBuddy ⇒ 新版下
+    // 检测不到、也关不掉客户端，切号时「先关客户端」落空，写进去的登录态被活着的客户端盖掉。
+    // 不能用前缀匹配：同目录还有 `WorkBuddyUpdateService.exe`（更新服务），它不该被当客户端杀。
+    ["WorkBuddy", "WorkBuddy-app", "CodeBuddy", "CodeBuddy-app"]
+        .iter()
+        .any(|n| stem.eq_ignore_ascii_case(n))
 }
 
 pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
@@ -167,9 +173,16 @@ fn windows_fallback_exe_candidates(
         let mut wb = parts.to_vec();
         wb.push("WorkBuddy.exe");
         push(windows_path(&wb));
+        // 5.13.1 起主程序可能叫 WorkBuddy-app.exe（启动器仍在，所以放后面兜底）
+        let mut wb_app = parts.to_vec();
+        wb_app.push("WorkBuddy-app.exe");
+        push(windows_path(&wb_app));
         let mut cb = parts.to_vec();
         cb.push("CodeBuddy.exe");
         push(windows_path(&cb));
+        let mut cb_app = parts.to_vec();
+        cb_app.push("CodeBuddy-app.exe");
+        push(windows_path(&cb_app));
     };
 
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
@@ -394,7 +407,9 @@ fn windows_workbuddy_process_rows() -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
     let mut rows = Vec::new();
     rows.extend(windows_tasklist_image_rows("WorkBuddy.exe"));
+    rows.extend(windows_tasklist_image_rows("WorkBuddy-app.exe"));
     rows.extend(windows_tasklist_image_rows("CodeBuddy.exe"));
+    rows.extend(windows_tasklist_image_rows("CodeBuddy-app.exe"));
     filter_windows_workbuddy_rows(&rows)
         .into_iter()
         .filter(|r| r.pid != self_pid)
@@ -440,7 +455,7 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
 
 #[cfg(target_os = "windows")]
 fn windows_running_workbuddy_exe() -> Option<PathBuf> {
-    let script = "Get-Process -Name WorkBuddy,CodeBuddy -ErrorAction SilentlyContinue | \
+    let script = "Get-Process -Name WorkBuddy,WorkBuddy-app,CodeBuddy,CodeBuddy-app -ErrorAction SilentlyContinue | \
          ForEach-Object { $p = ''; try { $p = $_.Path } catch {}; '{0}|{1}|{2}' -f $_.Id, $_.ProcessName, $p }";
     let stdout = ps_output(script, 5)?;
     for row in filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout)) {
@@ -458,7 +473,7 @@ fn windows_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$appNames = @('WorkBuddy.exe','CodeBuddy.exe')
+$appNames = @('WorkBuddy.exe','WorkBuddy-app.exe','CodeBuddy.exe','CodeBuddy-app.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -1148,7 +1163,13 @@ pub fn launch_workbuddy(progress: Option<&dyn Fn(&str)>) -> Result<(), String> {
             {
                 app.clone()
             } else {
-                app.join("WorkBuddy.exe")
+                // 启动器仍是 WorkBuddy.exe；5.13.1 若把它去掉，退到主程序 WorkBuddy-app.exe
+                let launcher = app.join("WorkBuddy.exe");
+                if launcher.exists() {
+                    launcher
+                } else {
+                    app.join("WorkBuddy-app.exe")
+                }
             };
             if !exe.exists() {
                 return Err(format!(
@@ -1201,6 +1222,11 @@ mod tests {
         assert!(!is_workbuddy_image_name("wb-switch"));
         assert!(!is_workbuddy_image_name("WorkBuddy Helper.exe"));
         assert!(!is_workbuddy_image_name("MyWorkBuddy.exe"));
+        // 5.13.1 起桌面主进程改名，旧白名单会让「关客户端」整步落空
+        assert!(is_workbuddy_image_name("WorkBuddy-app.exe"));
+        assert!(is_workbuddy_image_name("CodeBuddy-app.exe"));
+        // 同目录的更新服务不能被当成客户端杀
+        assert!(!is_workbuddy_image_name("WorkBuddyUpdateService.exe"));
         assert!(is_workbuddy_exe_file_name(Path::new("WorkBuddy.exe")));
         assert!(is_workbuddy_exe_file_name(Path::new(
             r"D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
