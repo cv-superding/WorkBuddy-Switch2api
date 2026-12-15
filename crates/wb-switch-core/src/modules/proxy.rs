@@ -3484,6 +3484,147 @@ async fn sse_pump<S>(
     record_usage(&meta, usage.as_ref(), true);
 }
 
+/// Anthropic Messages 兼容入口（`POST /v1/messages`）—— 给 Claude Code 这类只会说
+/// Anthropic 协议的客户端用。
+///
+/// 做法：请求翻译成 OpenAI chat 体后**直接复用 [`chat_completions`]**（鉴权 / 模型别名 /
+/// 版本防火墙 / 选号 / 重试 / 积分保护全部是同一套），再把它的响应翻译回 Anthropic 格式。
+/// 这样加这个入口不会碰主链路的任何逻辑。
+async fn messages_compat(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    // Anthropic 客户端用 `x-api-key: <key>`（不是 Authorization）——映射过去交给共用鉴权。
+    let mut h = headers.clone();
+    if !h.contains_key("authorization") {
+        if let Some(k) = h.get("x-api-key").and_then(|v| v.to_str().ok()) {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", k.trim())) {
+                h.insert("authorization", v);
+            }
+        }
+    }
+    if !check_auth(&h, &st.endpoint) {
+        return unauthorized();
+    }
+
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let model_hint = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let openai = crate::modules::anthropic::anthropic_to_openai(&body);
+
+    let resp = chat_completions(State(st), h, Json(openai)).await;
+    let status = resp.status();
+    if !status.is_success() {
+        // 错误（版本防火墙 / 无可用号 / 上游报错）原样给回去，客户端能直接看到原因
+        return resp;
+    }
+
+    if !want_stream {
+        let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await else {
+            return (StatusCode::BAD_GATEWAY, "anthropic compat: 读取响应失败").into_response();
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            return (StatusCode::BAD_GATEWAY, "anthropic compat: 响应不是 JSON").into_response();
+        };
+        return Json(crate::modules::anthropic::openai_to_anthropic(&v, &model_hint))
+            .into_response();
+    }
+
+    // 流式：把 OpenAI SSE 逐帧翻译成 Anthropic SSE 事件
+    let mut body_stream = Box::pin(resp.into_body().into_data_stream());
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+    let model_for_start = model_hint;
+    tokio::spawn(async move {
+        let mut sse = crate::modules::anthropic::AnthropicSse::new(&model_for_start);
+        let mut buf = String::new();
+        while let Some(chunk) = body_stream.next().await {
+            let chunk = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            e.to_string(),
+                        )))
+                        .await;
+                    return;
+                }
+            };
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find("\n\n") {
+                let ev = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                for line in ev.lines() {
+                    let Some(rest) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let d = rest.trim();
+                    if d.is_empty() || d == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        let out = sse.push(&v);
+                        if !out.is_empty() {
+                            let _ = tx.send(Ok(bytes::Bytes::from(out))).await;
+                        }
+                    }
+                }
+            }
+        }
+        let tail = sse.finish();
+        if !tail.is_empty() {
+            let _ = tx.send(Ok(bytes::Bytes::from(tail))).await;
+        }
+    });
+    let out_stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(axum::body::Body::from_stream(out_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// `POST /v1/messages/count_tokens` —— Claude Code 会拿它估算提示词 token。
+/// 不做真分词：按字符数粗估（英文 4 字符 / token，中文按 1 字符 / token 保守算）。
+async fn messages_count_tokens(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut h = headers.clone();
+    if !h.contains_key("authorization") {
+        if let Some(k) = h.get("x-api-key").and_then(|v| v.to_str().ok()) {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", k.trim())) {
+                h.insert("authorization", v);
+            }
+        }
+    }
+    if !check_auth(&h, &st.endpoint) {
+        return unauthorized();
+    }
+    let openai = crate::modules::anthropic::anthropic_to_openai(&body);
+    let mut chars = 0usize;
+    if let Some(msgs) = openai.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            chars += m
+                .get("content")
+                .map(|c| c.to_string().chars().count())
+                .unwrap_or(0);
+        }
+    }
+    // 英文约 4 字符一个 token；中文 1 字符一个 token。取折中：按字符数 / 3 向上取整。
+    let est = (chars / 3).max(1);
+    Json(json!({ "input_tokens": est })).into_response()
+}
+
 async fn chat_completions(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -4135,6 +4276,8 @@ fn router(st: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages_compat))
+        .route("/v1/messages/count_tokens", post(messages_count_tokens))
         .route("/status", get(proxy_status))
         .route("/usage-stats", get(usage_stats))
         // 必须在 with_state 之前挂：layer 只对「它之前注册的路由」生效。

@@ -1,4 +1,5 @@
 pub mod account;
+pub mod anthropic;
 pub mod auth_file;
 pub mod cache_move;
 pub mod checkin;

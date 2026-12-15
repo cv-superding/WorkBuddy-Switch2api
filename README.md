@@ -208,9 +208,18 @@ api_key = 随便填（未设置鉴权时）
 | 接口 | 说明 |
 | --- | --- |
 | `POST /v1/chat/completions` | 对话补全，支持 `stream: true` 流式 |
+| `POST /v1/messages` | **Anthropic Messages 兼容**（给 Claude Code 用），支持 `stream: true` 与工具调用 |
+| `POST /v1/messages/count_tokens` | token 粗估（Claude Code 会调） |
 | `GET /v1/models` | 可用模型列表（上游列表 + 本入口的「额外放行模型」） |
 | `GET /healthz` | 健康检查与可用账号数 |
 | `GET /usage-stats` | 反代用量统计（JSON） |
+
+**Claude Code / Anthropic 客户端**：同一个端口同时认 Anthropic 协议 —— `POST /v1/messages`，鉴权用 `x-api-key` 或 `Authorization: Bearer` 都行。请求会被翻译成内部的 chat 链路（鉴权 / 模型别名 / 版本防火墙 / 选号 / 积分保护完全一致），响应再翻译回来。模型名用「模型别名」映射成上游真实 ID（如 `claude-sonnet-4-5=deepseek-v4.1-flash`）：
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:7863   # 国内版；国际版 7864
+export ANTHROPIC_AUTH_TOKEN=<你的 API Key>
+```
 
 **账号池**：健康账号轮转使用，失败的号冷却 120 秒后自动回到池子；标记了 `needs_relogin` 的账号不参与。
 **按分组挑号**：关掉「使用全部账号」后可按「反代API / 桌面端 / 未分组」分区勾选，或用「只选反代API 分组」一键把标记过的号全部选入。
