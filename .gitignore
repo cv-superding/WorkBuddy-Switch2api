@@ -55,3 +55,6 @@ build-and-deploy.bat
 # 构建前端时被改名移走的临时 dist（删除拦截器绕行产物，见构建说明）
 dist-*
 dist.bak-*
+
+# 备份 dist 用的目录（误提交过一次）
+dist.release/
