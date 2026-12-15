@@ -237,6 +237,8 @@ export interface ProxyEndpoint {
    * 老配置里没有这个字段，后端按空 map 处理。
    */
   aliases?: Record<string, string>;
+  /** 积分保护阈值：账号剩余积分 ≤ 该值时不派发（0 = 关闭）。余额取本地观察快照。 */
+  min_credits?: number;
 }
 
 /** 反代配置：国内版与国际版各一个独立入口，互不影响。 */

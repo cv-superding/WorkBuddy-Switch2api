@@ -283,6 +283,27 @@ function EndpointSection({
           placeholder="gpt-4o=deepseek-v4.1-flash"
         />
       </div>
+
+      <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
+        <div className="min-w-0 flex-1">
+          <Label htmlFor={`proxy-floor-${edition}`} className="text-[13px] leading-4">
+            积分保护
+          </Label>
+          <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
+            账号剩余积分 ≤ 该值时不再派发请求（0 = 关闭）。余额取「积分统计」最近一次观察值；
+            没有观察记录的账号按「未知」放行
+          </p>
+        </div>
+        <Input
+          id={`proxy-floor-${edition}`}
+          type="number"
+          min={0}
+          value={endpoint.min_credits ?? 0}
+          onChange={(e) => onChange({ ...endpoint, min_credits: Math.max(0, Number(e.target.value) || 0) })}
+          className="h-8 w-full sm:w-56"
+          placeholder="0 = 关闭"
+        />
+      </div>
     </>
   );
 }

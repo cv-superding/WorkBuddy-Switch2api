@@ -8,7 +8,7 @@ use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::modules::account::{account_display_name, load_accounts};
 use crate::modules::config::{
@@ -108,6 +108,48 @@ pub fn load_snapshots() -> Vec<Value> {
     }
     vec![]
 }
+
+
+/// 每个账号**最新一条**观察快照里的剩余积分（uid → remaining）。
+///
+/// 反代的「积分保护」用它做选号下限。快照文件有 5000 条（~900KB），
+/// 不能每次请求都读盘；这里按文件 mtime 做进程内缓存，文件一更新自动失效。
+/// 没有快照的账号不出现在表里（调用方按「未知」处理，通常放行）。
+pub fn remaining_by_account() -> HashMap<String, f64> {
+    let path = credit_usage_snapshots_file();
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let cache: &'static Mutex<(i64, HashMap<String, f64>)> = REMAINING_CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    if let Ok(g) = cache.lock() {
+        if g.0 == mtime && !g.1.is_empty() {
+            return g.1.clone();
+        }
+    }
+    let mut latest: HashMap<String, (i64, f64)> = HashMap::new();
+    for item in load_snapshots() {
+        let Some(id) = item.get("accountId").and_then(Value::as_str) else { continue };
+        if id.is_empty() {
+            continue;
+        }
+        let ts = item.get("ts").and_then(Value::as_i64).unwrap_or(0);
+        let remaining = item.get("remaining").and_then(Value::as_f64).unwrap_or(0.0);
+        let slot = latest.entry(id.to_string()).or_insert((i64::MIN, 0.0));
+        if ts >= slot.0 {
+            *slot = (ts, remaining);
+        }
+    }
+    let map: HashMap<String, f64> = latest.into_iter().map(|(k, (_, v))| (k, v)).collect();
+    if let Ok(mut g) = cache.lock() {
+        *g = (mtime, map.clone());
+    }
+    map
+}
+
+static REMAINING_CACHE: OnceLock<Mutex<(i64, HashMap<String, f64>)>> = OnceLock::new();
 
 fn should_suppress_duplicate(
     snapshots: &[Value],

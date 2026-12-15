@@ -539,6 +539,10 @@ pub struct Endpoint {
     /// 每个入口可配，跟着上游模型更新即可，不用发版。
     #[serde(default)]
     pub aliases: HashMap<String, String>,
+    /// 积分保护阈值：某账号最近一次观察到的剩余积分 ≤ 该值时不派发（0 = 关闭）。
+    /// 余额取「积分统计」的本地观察快照（`credit_usage_snapshots.json`），不实时查上游。
+    #[serde(default)]
+    pub min_credits: f64,
 }
 
 impl Default for Endpoint {
@@ -551,6 +555,7 @@ impl Default for Endpoint {
             accounts: Vec::new(),
             extra_models: Vec::new(),
             aliases: HashMap::new(),
+            min_credits: 0.0,
         }
     }
 }
@@ -864,6 +869,17 @@ struct AccountLease {
     model_cooldowns: HashMap<String, Instant>,
 }
 
+/// 积分保护：`bal` 是 uid → 最近观察到的剩余积分。未知余额（None / 无该 uid）不拦。
+fn below_floor(bal: Option<&HashMap<String, f64>>, uid: &str, floor: f64) -> bool {
+    if floor <= 0.0 {
+        return false;
+    }
+    match bal.and_then(|b| b.get(uid)) {
+        Some(rem) => *rem <= floor,
+        None => false,
+    }
+}
+
 /// 该租约现在是否**健康可用**（只看状态，不含粘性与并发上限）。
 ///
 /// 抽成独立函数是为了让「轮转选号」和「粘性命中」共用同一套判据 ——
@@ -1000,7 +1016,14 @@ impl Pool {
         want: Option<Edition>,
         model: Option<&str>,
         session: Option<&str>,
+        floor: f64,
     ) -> Option<LeaseGuard> {
+        // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
+        let balances = if floor > 0.0 {
+            Some(crate::modules::credit_usage::remaining_by_account())
+        } else {
+            None
+        };
         if self.leases.is_empty() {
             return None;
         }
@@ -1017,7 +1040,10 @@ impl Pool {
                 .ok()
                 .and_then(|m| m.get(key).map(|(uid, until)| (uid.clone(), *until)));
             if let Some((uid, until)) = bound {
-                if until > Instant::now() && self.try_acquire(&uid, want, model) {
+                if until > Instant::now()
+                    && !below_floor(balances.as_ref(), &uid, floor)
+                    && self.try_acquire(&uid, want, model)
+                {
                     if let Ok(mut m) = self.sticky.lock() {
                         m.insert(key.to_string(), (uid.clone(), Instant::now() + STICKY_TTL));
                     }
@@ -1047,6 +1073,9 @@ impl Pool {
                     continue;
                 }
             };
+            if below_floor(balances.as_ref(), &uid, floor) {
+                continue;
+            }
             if !self.try_acquire(&uid, want, model) {
                 continue;
             }
@@ -1301,12 +1330,13 @@ fn session_key(incoming: &Value) -> Option<String> {
 /// `session` 是会话键（见 [`session_key`]），用于会话粘性。
 async fn take_account(
     pool: &Arc<Pool>,
-    _cfg: &ProxyConfig,
+    cfg: &ProxyConfig,
     want: Option<Edition>,
     model: Option<&str>,
     session: Option<&str>,
 ) -> Option<(Value, LeaseGuard)> {
-    let guard = pool.pick(want, model, session)?;
+    let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
+    let guard = pool.pick(want, model, session, floor)?;
     let uid = guard.uid().to_string();
     let mut acc = load_accounts().into_iter().find(|a| {
         a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
@@ -4764,18 +4794,18 @@ mod tests {
             ("u2".to_string(), Edition::Domestic),
         ]));
 
-        let g1 = pool.pick(Some(Edition::Domestic), None, Some("sess-A")).unwrap();
+        let g1 = pool.pick(Some(Edition::Domestic), None, Some("sess-A"), 0.0).unwrap();
         let first = g1.uid().to_string();
         drop(g1);
 
         // 同一会话再来两次：必须还是同一个号（cursor 已经转过也不许变）
         for _ in 0..2 {
-            let g = pool.pick(Some(Edition::Domestic), None, Some("sess-A")).unwrap();
+            let g = pool.pick(Some(Edition::Domestic), None, Some("sess-A"), 0.0).unwrap();
             assert_eq!(g.uid(), first, "同一会话应粘住同一个账号");
         }
 
         // 换一个会话：应分到另一个号（两号都在池里）
-        let gb = pool.pick(Some(Edition::Domestic), None, Some("sess-B")).unwrap();
+        let gb = pool.pick(Some(Edition::Domestic), None, Some("sess-B"), 0.0).unwrap();
         assert_ne!(gb.uid(), first, "不同会话应分散到不同账号");
     }
 
@@ -4786,16 +4816,16 @@ mod tests {
             "u1".to_string(),
             Edition::International,
         )]));
-        let a = pool.pick(Some(Edition::International), None, None);
-        let b = pool.pick(Some(Edition::International), None, None);
+        let a = pool.pick(Some(Edition::International), None, None, 0.0);
+        let b = pool.pick(Some(Edition::International), None, None, 0.0);
         assert!(a.is_some() && b.is_some(), "国际版上限 2，前两个应放行");
         assert!(
-            pool.pick(Some(Edition::International), None, None).is_none(),
+            pool.pick(Some(Edition::International), None, None, 0.0).is_none(),
             "第三个必须被并发上限挡下"
         );
         drop(a);
         assert!(
-            pool.pick(Some(Edition::International), None, None).is_some(),
+            pool.pick(Some(Edition::International), None, None, 0.0).is_some(),
             "归还名额后应恢复"
         );
     }
@@ -5717,5 +5747,17 @@ mod tests {
         let open = ApiKeyEntry::default();
         assert!(model_allowed(Some(&open), "kimi-k3"));
         assert!(model_allowed(None, "kimi-k3"));
+    }
+
+    #[test]
+    fn credit_floor_skips_low_balance_accounts() {
+        let mut bal: HashMap<String, f64> = HashMap::new();
+        bal.insert("u1".to_string(), 48.0);
+        bal.insert("u2".to_string(), 500.0);
+        assert!(below_floor(Some(&bal), "u1", 100.0), "余额低于阈值应跳过");
+        assert!(!below_floor(Some(&bal), "u2", 100.0));
+        assert!(!below_floor(Some(&bal), "u3", 100.0), "未知余额不拦");
+        assert!(!below_floor(Some(&bal), "u1", 0.0), "阈值 0 = 关闭");
+        assert!(!below_floor(None, "u1", 100.0));
     }
 }
