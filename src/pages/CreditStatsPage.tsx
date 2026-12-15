@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
 import { Bar, BarChart, CartesianGrid, Rectangle, XAxis, YAxis } from "recharts";
 import {
@@ -51,10 +52,10 @@ import { useAccountsStore } from "@/stores/accounts";
 type RangeKey = "30d" | "today" | "7d" | "month";
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
-  { key: "30d", label: "近 30 天" },
-  { key: "today", label: "今天" },
-  { key: "7d", label: "近 7 天" },
-  { key: "month", label: "本月" },
+  { key: "30d", label: t("近 30 天") },
+  { key: "today", label: t("今天") },
+  { key: "7d", label: t("近 7 天") },
+  { key: "month", label: t("本月") },
 ];
 
 function dateKey(date: Date): string {
@@ -135,10 +136,10 @@ function AccountFilterMenu({
             {activeFilterAccount
               ? accountLabel(activeFilterAccount)
               : allowAll
-                ? "所有账号"
+                ? t("所有账号")
                 : accounts[0]
                   ? accountLabel(accounts[0])
-                  : "无账号"}
+                  : t("无账号")}
           </span>
         </Button>
       </DropdownMenuTrigger>
@@ -209,13 +210,13 @@ function rangeUsage(
 function checkinLabel(result: string | null | undefined): string {
   switch (result) {
     case "success":
-      return "签到成功";
+      return t("签到成功");
     case "already":
-      return "已签到";
+      return t("已签到");
     case "error":
-      return "签到失败";
+      return t("签到失败");
     default:
-      return "暂无记录";
+      return t("暂无记录");
   }
 }
 */
@@ -237,7 +238,7 @@ function checkinBadgeVariant(
 */
 
 function resourceName(resource: CreditResource): string {
-  return resource.packageName || resource.packageCode || "未命名资源包";
+  return resource.packageName || resource.packageCode || t("未命名资源包");
 }
 
 function StatMetric({
@@ -280,7 +281,7 @@ const MODEL_COLORS = [
   "var(--data-series-lime)",
 ];
 const MAX_MODELS = 5;
-const OTHER_MODEL = "其他";
+const OTHER_MODEL = t("其他");
 
 interface ModelChartPoint {
   date: string;
@@ -435,7 +436,7 @@ function TrendChart({
     <section className="min-w-0 space-y-2.5" aria-labelledby="trend-chart-title">
       <div className="px-1">
         <h2 id="trend-chart-title" className="text-[13px] font-medium leading-5">
-          {officialAvailable ? "官方积分消耗" : "本地观察积分消耗"}
+          {officialAvailable ? t("官方积分消耗") : t("本地观察积分消耗")}
         </h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
@@ -443,17 +444,17 @@ function TrendChart({
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
             <CardDescription className="min-w-0 text-xs">
               {officialAvailable
-                ? `来自 WorkBuddy 官方请求用量 · ${official?.rangeStart} 至 ${official?.rangeEnd}`
-                : "只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。"}
+                ? t("来自 WorkBuddy 官方请求用量 · {p0} 至 {p1}", { p0: (official?.rangeStart), p1: (official?.rangeEnd) })
+                : t("只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。")}
             </CardDescription>
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               <AccountFilterMenu
                 accounts={filterAccounts}
                 accountFilter={effectiveFilter}
                 onAccountFilterChange={setAccountFilter}
-                ariaLabel="按账号筛选趋势"
+                ariaLabel={t("按账号筛选趋势")}
               />
-              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label="趋势范围">
+              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label={t("趋势范围")}>
                 {RANGE_OPTIONS.map((option) => (
                   <button
                     key={option.key}
@@ -476,11 +477,11 @@ function TrendChart({
         <CardContent className="min-w-0 px-4 pt-3 pb-4 sm:px-5">
         {!hasDataSource ? (
           <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-            尚无积分快照。首次成功采集后，统计会从该时刻开始累计。
+            {t("尚无积分快照。首次成功采集后，统计会从该时刻开始累计。")}
           </div>
         ) : chartData.length === 0 ? (
           <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-            当前口径暂无可展示的观察数据。
+            {t("当前口径暂无可展示的观察数据。")}
           </div>
         ) : (
           <>
@@ -501,7 +502,7 @@ function TrendChart({
                     <ChartTooltipContent
                       labelFormatter={(_, payload) => {
                         const item = Array.isArray(payload) ? payload[0] : payload;
-                        return `${formatChartDate(String(item?.payload?.date ?? ""))} 消耗`;
+                        return t("{p0} 消耗", { p0: (formatChartDate(String(item?.payload?.date ?? ""))) });
                       }}
                     />
                   }
@@ -534,15 +535,15 @@ function TrendChart({
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>
                 {hasObservedUsage
-                  ? `当前口径合计 ${formatCredits(rangeUsage(summary, daily, range))} 积分`
+                  ? t("当前口径合计 {p0} 积分", { p0: (formatCredits(rangeUsage(summary, daily, range))) })
                   : officialAvailable
-                    ? "官方已返回明细，当前范围暂无积分消耗"
-                    : "已采集快照，暂未观察到余额下降"}
+                    ? t("官方已返回明细，当前范围暂无积分消耗")
+                    : t("已采集快照，暂未观察到余额下降")}
               </span>
-              <span>{officialAvailable ? `数据更新于 ${formatDateTime(official?.collectedAt ?? stats.generatedAt)}` : `数据覆盖至 ${formatDate(stats.generatedAt)}`}</span>
+              <span>{officialAvailable ? t("数据更新于 {p0}", { p0: (formatDateTime(official?.collectedAt ?? stats.generatedAt)) }) : t("数据覆盖至 {p0}", { p0: (formatDate(stats.generatedAt)) })}</span>
             </div>
             <p className="sr-only">
-              {chartData.map((point) => `${point.date} 消耗 ${formatCredits(point.total)} 积分`).join("；")}
+              {chartData.map((point) => t("{p0} 消耗 {p1} 积分", { p0: (point.date), p1: (formatCredits(point.total)) })).join("；")}
             </p>
           </>
         )}
@@ -569,27 +570,27 @@ function AccountTable({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="account-table-title">
       <div className="px-1">
-        <h2 id="account-table-title" className="text-[13px] font-medium leading-5">账号积分明细</h2>
+        <h2 id="account-table-title" className="text-[13px] font-medium leading-5">{t("账号积分明细")}</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="border-b px-4 py-3 sm:px-5">
           <CardDescription className="text-xs">
-            账号 ID 是统计关联键，名称只用于展示；官方用量优先，点击一行查看积分明细和事件。
+            {t("账号 ID 是统计关联键，名称只用于展示；官方用量优先，点击一行查看积分明细和事件。")}
           </CardDescription>
         </CardHeader>
         {stats.accounts.length === 0 ? (
-        <div className="px-4 py-10 text-center text-sm text-muted-foreground">暂无账号统计。</div>
+        <div className="px-4 py-10 text-center text-sm text-muted-foreground">{t("暂无账号统计。")}</div>
       ) : (
         <div className="min-w-0 overflow-x-auto">
           <table className="w-full min-w-[760px] text-left text-xs">
             <thead className="bg-muted/45 text-muted-foreground">
               <tr>
-                <th className="px-4 py-3 font-medium sm:px-5">账号</th>
-                <th className="px-3 py-3 text-right font-medium">当前剩余</th>
-                <th className="px-3 py-3 text-right font-medium">今日消耗</th>
-                <th className="px-3 py-3 text-right font-medium">近 7 天</th>
-                <th className="px-3 py-3 text-right font-medium">本月</th>
-                <th className="px-4 py-3 text-right font-medium sm:px-5">今日签到</th>
+                <th className="px-4 py-3 font-medium sm:px-5">{t("账号")}</th>
+                <th className="px-3 py-3 text-right font-medium">{t("当前剩余")}</th>
+                <th className="px-3 py-3 text-right font-medium">{t("今日消耗")}</th>
+                <th className="px-3 py-3 text-right font-medium">{t("近 7 天")}</th>
+                <th className="px-3 py-3 text-right font-medium">{t("本月")}</th>
+                <th className="px-4 py-3 text-right font-medium sm:px-5">{t("今日签到")}</th>
               </tr>
             </thead>
             <tbody>
@@ -614,7 +615,7 @@ function AccountTable({
                           <span className="min-w-0 truncate font-medium">{accountLabel(account)}</span>
                           {!account.isCurrent && (
                             <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
-                              历史
+                              {t("历史")}
                             </Badge>
                           )}
                           {official && account.isCurrent && (
@@ -622,7 +623,7 @@ function AccountTable({
                               variant={officialAccount?.ok ? "success" : "warning"}
                               className="shrink-0 px-1.5 py-0 text-[10px]"
                             >
-                              {officialAccount?.ok ? "官方" : "不可用"}
+                              {officialAccount?.ok ? t("官方") : t("不可用")}
                             </Badge>
                           )}
                         </span>
@@ -660,24 +661,24 @@ function ResourceBreakdown({ credit, loading }: { credit?: CreditExpiry; loading
     return (
       <div className="flex items-center gap-2 px-4 py-8 text-sm text-muted-foreground sm:px-5">
         <Loader2 className="size-4 animate-spin" />
-        正在加载资源包…
+        {t("正在加载资源包…")}
       </div>
     );
   }
   if (!credit) {
-    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">尚未采集当前资源包。</div>;
+    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">{t("尚未采集当前资源包。")}</div>;
   }
   if (!credit.ok) {
     return (
       <div className="flex items-start gap-2 px-4 py-8 text-sm text-destructive sm:px-5">
         <CircleAlert className="mt-0.5 size-4 shrink-0" />
-        <span>{credit.error || "积分资源查询失败"}</span>
+        <span>{credit.error || t("积分资源查询失败")}</span>
       </div>
     );
   }
   const resources = credit.resources ?? [];
   if (resources.length === 0) {
-    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">当前没有可展示的资源包。</div>;
+    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">{t("当前没有可展示的资源包。")}</div>;
   }
 
   return (
@@ -690,8 +691,8 @@ function ResourceBreakdown({ credit, loading }: { credit?: CreditExpiry; loading
               <div className="min-w-0 truncate text-[13px] font-medium">{resourceName(resource)}</div>
               <div className="flex shrink-0 items-center gap-2.5">
                 <span className="text-[11px] text-muted-foreground">
-                  {resource.expired ? "已到期" : resource.expiringSoon ? "7 天内到期" : `到期 ${formatDate(resource.expireAt)}`}
-                  {resource.used > 0 ? ` · 已用 ${formatCredits(resource.used)}` : ""}
+                  {resource.expired ? t("已到期") : resource.expiringSoon ? t("7 天内到期") : t("到期 {p0}", { p0: (formatDate(resource.expireAt)) })}
+                  {resource.used > 0 ? t(" · 已用 {p0}", { p0: (formatCredits(resource.used)) }) : ""}
                 </span>
                 <span className="text-xs font-medium">{formatCredits(resource.remaining)} / {formatCredits(resource.total)}</span>
               </div>
@@ -782,7 +783,7 @@ function ModelBreakdown({
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="model-breakdown-title">
       <div className="px-1">
-        <h2 id="model-breakdown-title" className="text-[13px] font-medium leading-5">按模型分类</h2>
+        <h2 id="model-breakdown-title" className="text-[13px] font-medium leading-5">{t("按模型分类")}</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
@@ -795,9 +796,9 @@ function ModelBreakdown({
                 accounts={filterAccounts}
                 accountFilter={effectiveFilter}
                 onAccountFilterChange={setAccountFilter}
-                ariaLabel="按账号筛选模型分类"
+                ariaLabel={t("按账号筛选模型分类")}
               />
-              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label="模型分类时间范围">
+              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label={t("模型分类时间范围")}>
                 {RANGE_OPTIONS.map((option) => (
                   <button
                     key={option.key}
@@ -819,7 +820,7 @@ function ModelBreakdown({
         </CardHeader>
         {models.length === 0 ? (
         <CardContent className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">
-          {activeFilterAccount && !activeFilterAccount.ok ? "该账号官方用量暂不可用。" : "官方暂无可用的模型消耗明细。"}
+          {activeFilterAccount && !activeFilterAccount.ok ? t("该账号官方用量暂不可用。") : t("官方暂无可用的模型消耗明细。")}
         </CardContent>
       ) : (
         <CardContent className="px-4 pt-3 pb-4 sm:px-5">
@@ -828,7 +829,7 @@ function ModelBreakdown({
             <span className="font-medium text-foreground">合计 {formatCredits(totalCredit)} 积分</span>
           </div>
           <ModelBreakdownRows models={models} />
-          {models.length > 8 && <p className="mt-3 text-[11px] text-muted-foreground">已展示消耗最高的 8 个模型，其余模型仍计入上方合计。</p>}
+          {models.length > 8 && <p className="mt-3 text-[11px] text-muted-foreground">{t("已展示消耗最高的 8 个模型，其余模型仍计入上方合计。")}</p>}
         </CardContent>
       )}
       </Card>
@@ -881,20 +882,20 @@ function OfficialUsageBreakdown({
     return (
       <div className="flex items-start gap-2 px-4 py-8 text-sm text-muted-foreground sm:px-5">
         <CircleAlert className="mt-0.5 size-4 shrink-0" />
-        <span>官方请求用量暂不可用；总览已回退到本地观察数据，请稍后刷新重试。</span>
+        <span>{t("官方请求用量暂不可用；总览已回退到本地观察数据，请稍后刷新重试。")}</span>
       </div>
     );
   }
 
   if (accountId && !account) {
-    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">该账号暂无官方用量记录。</div>;
+    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">{t("该账号暂无官方用量记录。")}</div>;
   }
 
   if (account && !account.ok) {
     return (
       <div className="flex items-start gap-2 px-4 py-8 text-sm text-destructive sm:px-5">
         <CircleAlert className="mt-0.5 size-4 shrink-0" />
-        <span>{account.error || "该账号的官方请求用量查询失败"}</span>
+        <span>{account.error || t("该账号的官方请求用量查询失败")}</span>
       </div>
     );
   }
@@ -922,19 +923,19 @@ function OfficialUsageBreakdown({
       )}
       {requests.length === 0 ? (
         <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">
-          {totalRequests > 0 ? "官方返回了请求总数，但明细未通过格式校验。" : "官方暂无请求用量。"}
+          {totalRequests > 0 ? t("官方返回了请求总数，但明细未通过格式校验。") : t("官方暂无请求用量。")}
         </div>
       ) : (
         <div className="min-w-0 overflow-x-auto">
           <table className="w-full min-w-[700px] text-left text-[11px]">
             <thead className="sticky top-0 bg-muted/95 text-muted-foreground">
               <tr>
-                <th className="px-3 py-2.5 font-medium">请求时间</th>
-                {showAccount && <th className="px-3 py-2.5 font-medium">账号</th>}
-                <th className="px-3 py-2.5 text-right font-medium">消耗</th>
-                <th className="px-3 py-2.5 font-medium">模型</th>
-                <th className="px-3 py-2.5 font-medium">客户端</th>
-                <th className="px-3 py-2.5 font-medium">请求 ID</th>
+                <th className="px-3 py-2.5 font-medium">{t("请求时间")}</th>
+                {showAccount && <th className="px-3 py-2.5 font-medium">{t("账号")}</th>}
+                <th className="px-3 py-2.5 text-right font-medium">{t("消耗")}</th>
+                <th className="px-3 py-2.5 font-medium">{t("模型")}</th>
+                <th className="px-3 py-2.5 font-medium">{t("客户端")}</th>
+                <th className="px-3 py-2.5 font-medium">{t("请求 ID")}</th>
               </tr>
             </thead>
             <tbody>
@@ -963,7 +964,7 @@ function EventRow({ event }: { event: CreditStatsEvent }) {
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs">
-            <span className="font-medium">观察到积分消耗</span>
+            <span className="font-medium">{t("观察到积分消耗")}</span>
             <span className="font-medium text-primary">-{formatCredits(event.amount)}</span>
           </div>
           <div className="mt-1 truncate text-[11px] text-muted-foreground">
@@ -1009,7 +1010,7 @@ function ResourcesByAccount({
   creditLoadingMap: Record<string, boolean>;
 }) {
   if (accounts.length === 0) {
-    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">暂无账号统计。</div>;
+    return <div className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">{t("暂无账号统计。")}</div>;
   }
   if (accounts.length === 1) {
     const account = accounts[0];
@@ -1073,27 +1074,27 @@ function SelectedAccountDetails({
     <div className="flex min-w-0 flex-col gap-12">
       <section className="min-w-0 space-y-2.5" aria-labelledby="credit-detail-title">
         <div className="px-1">
-          <h2 id="credit-detail-title" className="text-[13px] font-medium leading-5">积分明细</h2>
+          <h2 id="credit-detail-title" className="text-[13px] font-medium leading-5">{t("积分明细")}</h2>
         </div>
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardHeader className="gap-0 border-b px-4 pt-3 pb-3 sm:px-5">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
               <CardDescription className="min-w-0 truncate text-xs">
-                {latestSnapshotAt ? `最近采集 ${formatDateTime(latestSnapshotAt)}` : "暂无账号资源包。"}
+                {latestSnapshotAt ? t("最近采集 {p0}", { p0: (formatDateTime(latestSnapshotAt)) }) : t("暂无账号资源包。")}
               </CardDescription>
               <AccountFilterMenu
                 accounts={filterAccounts}
                 accountFilter={effectiveFilter}
                 onAccountFilterChange={setAccountFilter}
-                ariaLabel="按账号筛选积分明细"
+                ariaLabel={t("按账号筛选积分明细")}
                 allowAll={false}
               />
             </div>
-            <div className="mt-3 flex max-w-full gap-1 rounded-lg bg-muted p-1" role="tablist" aria-label="积分详情类型">
+            <div className="mt-3 flex max-w-full gap-1 rounded-lg bg-muted p-1" role="tablist" aria-label={t("积分详情类型")}>
               {(
                 [
-                  ["credits", "积分明细"],
-                  ["requests", "请求用量"],
+                  ["credits", t("积分明细")],
+                  ["requests", t("请求用量")],
                 ] as const
               ).map(([value, label]) => (
                 <button
@@ -1125,16 +1126,16 @@ function SelectedAccountDetails({
       {/* 最近事件卡片已隐藏。恢复时取消本注释。
       <section className="min-w-0 space-y-2.5" aria-labelledby="account-events-title">
         <div className="px-1">
-          <h2 id="account-events-title" className="text-[13px] font-medium leading-5">最近事件</h2>
+          <h2 id="account-events-title" className="text-[13px] font-medium leading-5">{t("最近事件")}</h2>
         </div>
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardHeader className="border-b px-4 py-3 sm:px-5">
-            <CardDescription className="text-xs">签到单独记录，不会计入官方请求用量。</CardDescription>
+            <CardDescription className="text-xs">{t("签到单独记录，不会计入官方请求用量。")}</CardDescription>
           </CardHeader>
           <CardContent className="max-h-[340px] min-w-0 overflow-y-auto px-4 py-1 sm:px-5">
             {events.length === 0 ? (
               <div className="py-8 text-center text-sm text-muted-foreground">
-                {effectiveFilter ? "该账号暂无最近事件。" : "暂无最近事件。"}
+                {effectiveFilter ? t("该账号暂无最近事件。") : t("暂无最近事件。")}
               </div>
             ) : (
               events.map((event, index) => <EventRow key={`${event.kind}-${event.ts}-${index}`} event={event} />)
@@ -1152,11 +1153,11 @@ function UnselectedRecentEvents({ events }: { events: CreditStatsEvent[] }) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="all-events-title">
       <div className="px-1">
-        <h2 id="all-events-title" className="text-[13px] font-medium leading-5">最近事件</h2>
+        <h2 id="all-events-title" className="text-[13px] font-medium leading-5">{t("最近事件")}</h2>
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="border-b px-4 py-3 sm:px-5">
-          <CardDescription className="text-xs">签到与积分观察分开记录，签到不会计入消耗。</CardDescription>
+          <CardDescription className="text-xs">{t("签到与积分观察分开记录，签到不会计入消耗。")}</CardDescription>
         </CardHeader>
         <CardContent className="max-h-[340px] min-w-0 overflow-y-auto px-4 py-1 sm:px-5">
           {events.slice(0, 50).map((event, index) => (
@@ -1254,7 +1255,7 @@ export default function CreditStatsPage() {
     <div className="mx-auto w-full max-w-[1180px] min-w-0 px-4 py-6 sm:px-8 sm:py-9">
       <header className="mb-10 flex min-w-0 flex-wrap items-start justify-between gap-4 sm:mb-12">
         <div className="min-w-0">
-          <h1 className="text-[28px] font-semibold tracking-tight">积分统计</h1>
+          <h1 className="text-[28px] font-semibold tracking-tight">{t("积分统计")}</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
             当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}
           </p>
@@ -1276,11 +1277,11 @@ export default function CreditStatsPage() {
       {error && (
         <Alert variant="destructive" className="mb-5">
           <CircleAlert />
-          <AlertTitle>统计加载失败</AlertTitle>
+          <AlertTitle>{t("统计加载失败")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
             <span>{error}</span>
             <Button size="sm" variant="outline" onClick={() => void load()}>
-              重试
+              {t("重试")}
             </Button>
           </AlertDescription>
         </Alert>
@@ -1289,15 +1290,15 @@ export default function CreditStatsPage() {
       {loading && !stats ? (
         <div className="flex items-center gap-2 py-20 text-sm text-muted-foreground">
           <Loader2 className="animate-spin" />
-          正在采集账号积分并加载统计…
+          {t("正在采集账号积分并加载统计…")}
         </div>
       ) : stats ? (
         <div className="min-w-0 space-y-12">
           {accounts.length === 0 && (
             <Alert>
               <CircleAlert />
-              <AlertTitle>暂无当前账号</AlertTitle>
-              <AlertDescription>可以先去账号管理导入或登录账号；历史事件仍会保留在下方最近事件中。</AlertDescription>
+              <AlertTitle>{t("暂无当前账号")}</AlertTitle>
+              <AlertDescription>{t("可以先去账号管理导入或登录账号；历史事件仍会保留在下方最近事件中。")}</AlertDescription>
             </Alert>
           )}
 
@@ -1309,8 +1310,8 @@ export default function CreditStatsPage() {
               </AlertTitle>
               <AlertDescription>
                 {officialUsage.status === "partial"
-                  ? `已同步 ${officialUsage.accounts.filter((account) => account.ok).length}/${officialUsage.accounts.length} 个当前账号；失败账号的官方数值显示为“—”。`
-                  : "今日、近 7 天和本月消耗将使用本地观察口径；官方接口恢复后刷新即可重新同步。"}
+                  ? t("已同步 {p0}/{p1} 个当前账号；失败账号的官方数值显示为“—”。", { p0: (officialUsage.accounts.filter((account) => account.ok).length), p1: (officialUsage.accounts.length) })
+                  : t("今日、近 7 天和本月消耗将使用本地观察口径；官方接口恢复后刷新即可重新同步。")}
                 {officialUsage.errors.length > 0 && (
                   <span className="text-xs text-amber-900/75">
                     {officialUsage.errors.map((item) => `${item.accountName}: ${item.error}`).join("；")}
@@ -1320,28 +1321,28 @@ export default function CreditStatsPage() {
             </Alert>
           )}
 
-          <Card className="min-w-0 gap-0 overflow-hidden rounded-2xl bg-card/70 py-0 shadow-none" aria-label="积分总览">
+          <Card className="min-w-0 gap-0 overflow-hidden rounded-2xl bg-card/70 py-0 shadow-none" aria-label={t("积分总览")}>
             <CardContent className="grid min-w-0 grid-cols-1 divide-y divide-border/60 p-0 sm:grid-cols-4 sm:divide-y-0 sm:py-5">
               <StatMetric
                 icon={Sparkles}
-                label="剩余积分"
+                label={t("剩余积分")}
                 value={formatCredits(stats.summary.currentRemaining)}
               />
               <StatMetric
                 icon={TrendingDown}
-                label="今日消耗"
+                label={t("今日消耗")}
                 value={formatCredits(official ? official.summary.usageToday : stats.summary.usageToday)}
                 divided
               />
               <StatMetric
                 icon={CalendarDays}
-                label="近 7 天消耗"
+                label={t("近 7 天消耗")}
                 value={formatCredits(official ? official.summary.usage7Days : stats.summary.usage7Days)}
                 divided
               />
               <StatMetric
                 icon={CalendarRange}
-                label="本月消耗"
+                label={t("本月消耗")}
                 value={formatCredits(official ? official.summary.usageThisMonth : stats.summary.usageThisMonth)}
                 divided
               />
@@ -1351,8 +1352,8 @@ export default function CreditStatsPage() {
           {!official && !stats.coverageStartAt && stats.events.some((event) => event.kind === "checkin") && (
             <Alert>
               <CircleCheck />
-              <AlertTitle>目前只有签到记录</AlertTitle>
-              <AlertDescription>签到不会被计入积分消耗。首次成功采集积分资源后，趋势统计才会开始累计。</AlertDescription>
+              <AlertTitle>{t("目前只有签到记录")}</AlertTitle>
+              <AlertDescription>{t("签到不会被计入积分消耗。首次成功采集积分资源后，趋势统计才会开始累计。")}</AlertDescription>
             </Alert>
           )}
 
@@ -1380,7 +1381,7 @@ export default function CreditStatsPage() {
         </div>
       ) : (
         <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
-          暂无统计数据，请点击刷新重试。
+          {t("暂无统计数据，请点击刷新重试。")}
         </div>
       )}
     </div>

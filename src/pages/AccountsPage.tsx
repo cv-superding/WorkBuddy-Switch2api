@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -233,7 +234,7 @@ export default function AccountsPage() {
       })
       .catch((e) => {
         if (!cancelled) {
-          toast.error("自动签到配置加载失败", { description: api.asError(e) });
+          toast.error(t("自动签到配置加载失败"), { description: api.asError(e) });
         }
       });
     return () => {
@@ -250,7 +251,7 @@ export default function AccountsPage() {
       })
       .catch((e) => {
         if (!cancelled) {
-          toast.error("自动旅行配置加载失败", { description: api.asError(e) });
+          toast.error(t("自动旅行配置加载失败"), { description: api.asError(e) });
         }
       });
     return () => {
@@ -367,11 +368,11 @@ export default function AccountsPage() {
     try {
       // 按当前标签页导入，避免在国际版页签下导入国内版登录态造成困惑
       const acc = await importLocal(editionTab);
-      toast.success(`${editionLabel(editionTab)}账号已导入`, {
+      toast.success(t("{p0}账号已导入", { p0: (editionLabel(editionTab)) }), {
         description: acc.nickname || acc.email || acc.id,
       });
     } catch (e) {
-      toast.error(`${editionLabel(editionTab)}导入失败`, { description: api.asError(e) });
+      toast.error(t("{p0}导入失败", { p0: (editionLabel(editionTab)) }), { description: api.asError(e) });
     } finally {
       setImporting(false);
     }
@@ -387,7 +388,7 @@ export default function AccountsPage() {
       setAutoCheckinConfig(await api.saveAutoCheckinConfig(next));
     } catch (e) {
       setAutoCheckinConfig(previous);
-      toast.error("自动签到设置保存失败", { description: api.asError(e) });
+      toast.error(t("自动签到设置保存失败"), { description: api.asError(e) });
     } finally {
       setAutoCheckinSaving(false);
     }
@@ -402,14 +403,14 @@ export default function AccountsPage() {
     try {
       setAutoTravelConfig(await api.saveAutoTravelConfig(next));
       if (enabled) {
-        toast.success("自动旅行已开启", { description: "正在按官方状态派发或领取" });
+        toast.success(t("自动旅行已开启"), { description: t("正在按官方状态派发或领取") });
         window.setTimeout(() => {
           void loadTravelMap(accounts.map((account) => account.id));
         }, 2500);
       }
     } catch (e) {
       setAutoTravelConfig(previous);
-      toast.error("自动旅行设置保存失败", { description: api.asError(e) });
+      toast.error(t("自动旅行设置保存失败"), { description: api.asError(e) });
     } finally {
       setAutoTravelSaving(false);
     }
@@ -417,8 +418,8 @@ export default function AccountsPage() {
 
   /** 导出完成提示（含安全提醒）。 */
   function onExported(count: number) {
-    const text = `已导出 ${count} 个账号。文件含登录 token，等同密码，请勿上传网盘或发送给他人。`;
-    toast.success("导出成功", { description: text });
+    const text = t("已导出 {p0} 个账号。文件含登录 token，等同密码，请勿上传网盘或发送给他人。", { p0: (count) });
+    toast.success(t("导出成功"), { description: text });
   }
 
   /** 导入完成提示：计数 + token 可能过期提醒，并刷新列表。 */
@@ -429,14 +430,14 @@ export default function AccountsPage() {
     encrypted?: number;
   }) {
     void fetchAll();
-    const overwriteText = result.overwritten > 0 ? `（覆盖 ${result.overwritten} 个）` : "";
+    const overwriteText = result.overwritten > 0 ? t("（覆盖 {p0} 个）", { p0: (result.overwritten) }) : "";
     // 加密凭据只能切换：刷新 token / 签到 / 积分查询都要明文，导完就说清楚，别让用户等报错。
     const encryptedText =
       result.encrypted && result.encrypted > 0
-        ? ` 其中 ${result.encrypted} 个是加密凭据，只能用于切换账号（刷新/签到/积分需要重新登录）。`
+        ? t(" 其中 {p0} 个是加密凭据，只能用于切换账号（刷新/签到/积分需要重新登录）。", { p0: (result.encrypted) })
         : "";
-    const text = `已导入 ${result.imported} 个${overwriteText}，跳过 ${result.skipped} 个。token 可能已过期，切换后可能需要重新登录。${encryptedText}`;
-    toast.success("导入成功", { description: text });
+    const text = t("已导入 {p0} 个{p1}，跳过 {p2} 个。token 可能已过期，切换后可能需要重新登录。{p3}", { p0: (result.imported), p1: (overwriteText), p2: (result.skipped), p3: (encryptedText) });
+    toast.success(t("导入成功"), { description: text });
   }
 
   async function onDelete(a: AccountMeta) {
@@ -450,9 +451,9 @@ export default function AccountsPage() {
     setDeleteTarget(null);
     try {
       await deleteAccount(a.id);
-      toast.success("账号已删除");
+      toast.success(t("账号已删除"));
     } catch (e) {
-      toast.error("删除失败", { description: api.asError(e) });
+      toast.error(t("删除失败"), { description: api.asError(e) });
     }
   }
 
@@ -461,11 +462,11 @@ export default function AccountsPage() {
     try {
       await api.setAccountGroup(a.id, group);
       setAccountGroupLocal(a.id, group);
-      toast.success("分组已更新", {
+      toast.success(t("分组已更新"), {
         description: `${a.nickname || a.email || a.id} → ${accountGroupLabel(group)}`,
       });
     } catch (e) {
-      toast.error("分组设置失败", { description: api.asError(e) });
+      toast.error(t("分组设置失败"), { description: api.asError(e) });
     }
   }
 
@@ -474,10 +475,10 @@ export default function AccountsPage() {
       const res = await api.checkin(a.id);
       const label =
         res.result === "success"
-          ? "签到成功"
+          ? t("签到成功")
           : res.result === "already"
-            ? "今天已签到"
-            : "签到失败";
+            ? t("今天已签到")
+            : t("签到失败");
       const description = `${a.nickname || a.email || a.id}${res.error ? `：${res.error}` : ""}`;
       if (res.result === "error") toast.error(label, { description });
       else toast.success(label, { description });
@@ -492,7 +493,7 @@ export default function AccountsPage() {
       // 签到成功/已签到会带来积分变动，force 刷新该账号积分
       if (res.result !== "error") void refreshCredits([a.id]);
     } catch (e) {
-      toast.error("签到失败", { description: api.asError(e) });
+      toast.error(t("签到失败"), { description: api.asError(e) });
     }
   }
 
@@ -501,13 +502,13 @@ export default function AccountsPage() {
       const res = await api.refreshAccountToken(a.id);
       const label = a.nickname || a.email || a.id;
       if (res.needsRelogin) {
-        toast.error("Token 刷新失败", { description: `${label}：需重新登录${res.needsReloginReason ? `（${res.needsReloginReason}）` : ""}` });
+        toast.error(t("Token 刷新失败"), { description: t("{p0}：需重新登录{p1}", { p0: (label), p1: (res.needsReloginReason ? `（${res.needsReloginReason}）` : "") }) });
       } else {
-        toast.success("Token 已刷新", { description: label });
+        toast.success(t("Token 已刷新"), { description: label });
       }
       void fetchAll();
     } catch (e) {
-      toast.error("Token 刷新失败", { description: api.asError(e) });
+      toast.error(t("Token 刷新失败"), { description: api.asError(e) });
     }
   }
 
@@ -532,14 +533,14 @@ export default function AccountsPage() {
           // 国际版账号会被后端标记为 unsupported，不计入失败
           const considered = entries.filter((e) => e.result !== "unsupported").length;
           const parts: string[] = [];
-          if (success > 0) parts.push(`${success} 个签到成功`);
-          if (already > 0) parts.push(`${already} 个已签到`);
-          if (failed > 0) parts.push(`${failed} 个失败`);
-          const summary = parts.length > 0 ? parts.join("，") : "无账号需要签到";
+          if (success > 0) parts.push(t("{p0} 个签到成功", { p0: (success) }));
+          if (already > 0) parts.push(t("{p0} 个已签到", { p0: (already) }));
+          if (failed > 0) parts.push(t("{p0} 个失败", { p0: (failed) }));
+          const summary = parts.length > 0 ? parts.join("，") : t("无账号需要签到");
           if (considered > 0 && failed === considered) {
-            toast.error("签到失败", { description: summary });
+            toast.error(t("签到失败"), { description: summary });
           } else {
-            toast.success("签到完成", { description: summary });
+            toast.success(t("签到完成"), { description: summary });
           }
           // 批量签到后重查全部账号的今日签到状态，无需切换页面即反映最新结果
           const next = await fetchTodayCheckinMap(accounts.map((account) => account.id));
@@ -547,15 +548,15 @@ export default function AccountsPage() {
             setCheckinMap((prev) => ({ ...prev, ...next }));
           }
         } catch (e) {
-          toast.error("批量签到失败", { description: api.asError(e) });
+          toast.error(t("批量签到失败"), { description: api.asError(e) });
         }
       }
       await refreshCredits(scope.map((account) => account.id));
       if (checkinAvailable) {
         await loadTravelMap(scope.map((account) => account.id));
-        toast.success("积分到期情况已刷新");
+        toast.success(t("积分到期情况已刷新"));
       } else {
-        toast.success("国际版积分已刷新");
+        toast.success(t("国际版积分已刷新"));
       }
     } finally {
       setCheckinAllRunning(false);
@@ -565,18 +566,18 @@ export default function AccountsPage() {
   async function onSwitchCodebuddyCli(account: AccountMeta) {
     if (codebuddyCliSwitchingId !== null) return;
     setCodebuddyCliSwitchingId(account.id);
-    const toastId = toast.loading("正在切换 CodeBuddy CLI…", {
-      description: `正在将默认账号设为 ${account.nickname || account.email || account.id}`,
+    const toastId = toast.loading(t("正在切换 CodeBuddy CLI…"), {
+      description: t("正在将默认账号设为 {p0}", { p0: (account.nickname || account.email || account.id) }),
     });
     try {
       const result = await api.switchCodebuddyCliAccount(account.id);
       await refreshCodebuddyCliStatus();
-      toast.success("CodeBuddy CLI 默认账号已更新", {
+      toast.success(t("CodeBuddy CLI 默认账号已更新"), {
         id: toastId,
-        description: `${account.nickname || account.email || account.id}：${result.message || "配置已更新"}`,
+        description: `${account.nickname || account.email || account.id}：${result.message || t("配置已更新")}`,
       });
     } catch (error) {
-      toast.error("CodeBuddy CLI 切换失败", {
+      toast.error(t("CodeBuddy CLI 切换失败"), {
         id: toastId,
         description: api.asError(error),
       });
@@ -588,18 +589,18 @@ export default function AccountsPage() {
   async function onSwitchCodebuddyCnIde(account: AccountMeta) {
     if (codebuddyCnIdeSwitchingId !== null) return;
     setCodebuddyCnIdeSwitchingId(account.id);
-    const toastId = toast.loading("正在切换 CodeBuddy IDE…", {
-      description: "将注入凭证并重启 CodeBuddy IDE",
+    const toastId = toast.loading(t("正在切换 CodeBuddy IDE…"), {
+      description: t("将注入凭证并重启 CodeBuddy IDE"),
     });
     try {
       const result = await api.switchCodebuddyCnIdeAccount(account.id, true);
       await refreshCodebuddyCnIdeStatus();
-      toast.success("CodeBuddy IDE 已切换", {
+      toast.success(t("CodeBuddy IDE 已切换"), {
         id: toastId,
         description: result.message || result.account,
       });
     } catch (error) {
-      toast.error("CodeBuddy IDE 切换失败", {
+      toast.error(t("CodeBuddy IDE 切换失败"), {
         id: toastId,
         description: api.asError(error),
       });
@@ -618,10 +619,10 @@ export default function AccountsPage() {
     setInstallingCodebuddyCli(true);
     try {
       const result = await api.installCodebuddyCliHelper();
-      toast.success("CodeBuddy CLI 接入已更新", { description: result.message });
+      toast.success(t("CodeBuddy CLI 接入已更新"), { description: result.message });
       await refreshCodebuddyCliStatus();
     } catch (error) {
-      toast.error("CodeBuddy CLI 接入失败", { description: api.asError(error) });
+      toast.error(t("CodeBuddy CLI 接入失败"), { description: api.asError(error) });
     } finally {
       setInstallingCodebuddyCli(false);
     }
@@ -671,27 +672,27 @@ export default function AccountsPage() {
    * 否则这一行只能显示一串 UUID。
    */
   const workbuddyCurrentName = (() => {
-    if (!currentSummary) return "未登录";
+    if (!currentSummary) return t("未登录");
     const uid = currentSummary.uid;
     const matched = uid ? accounts.find((a) => a.uid === uid || a.id === uid) : undefined;
-    return matched?.nickname || currentSummary.nickname || currentSummary.email || uid || "未知账号";
+    return matched?.nickname || currentSummary.nickname || currentSummary.email || uid || t("未知账号");
   })();
   const codebuddyCurrentName = codebuddyCli?.configured
-    ? codebuddyCli.activeAccountName || "未检测到"
-    : "尚未接入";
+    ? codebuddyCli.activeAccountName || t("未检测到")
+    : t("尚未接入");
   const cnIdeCurrentAccountId = codebuddyCnIde?.activeAccountId;
   const cnIdeCurrentName = codebuddyCnIde?.installed
-    ? codebuddyCnIde.activeAccountName || "未检测到"
-    : "未安装";
+    ? codebuddyCnIde.activeAccountName || t("未检测到")
+    : t("未安装");
   const codebuddyUsesSettingsEnv = codebuddyCli?.authMode === "settings-env";
   return (
     <div className="mx-auto w-full max-w-[1180px] px-6 py-8 sm:px-8 sm:py-9">
       <header className="mb-6">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h1 className="text-[28px] font-semibold tracking-tight">账号管理</h1>
+            <h1 className="text-[28px] font-semibold tracking-tight">{t("账号管理")}</h1>
             <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              统一管理 WorkBuddy（国内版 / 国际版）、CodeBuddy IDE 与 CodeBuddy CLI 账号、积分和签到状态。
+              {t("统一管理 WorkBuddy（国内版 / 国际版）、CodeBuddy IDE 与 CodeBuddy CLI 账号、积分和签到状态。")}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-4 pt-1">
@@ -707,7 +708,7 @@ export default function AccountsPage() {
                   <WorkBuddyMark size={28} />
                 </span>
                 <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  WorkBuddy：{status?.running ? "运行中" : "未运行"} · 当前账号：{workbuddyCurrentName}
+                  WorkBuddy：{status?.running ? t("运行中") : t("未运行")} · 当前账号：{workbuddyCurrentName}
                 </span>
               </span>
               <span className="group relative inline-flex cursor-default">
@@ -721,7 +722,7 @@ export default function AccountsPage() {
                   <CodeBuddyCnIdeMark size={28} />
                 </span>
                 <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  CodeBuddy IDE：{codebuddyCnIde?.installed ? (codebuddyCnIde.running ? "运行中" : "已接入") : "未接入"} · 当前账号：{cnIdeCurrentName}
+                  CodeBuddy IDE：{codebuddyCnIde?.installed ? (codebuddyCnIde.running ? t("运行中") : t("已接入")) : t("未接入")} · 当前账号：{cnIdeCurrentName}
                 </span>
               </span>
               <span className="group relative inline-flex cursor-default">
@@ -735,7 +736,7 @@ export default function AccountsPage() {
                   <CodeBuddyMark size={28} />
                 </span>
                 <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  CodeBuddy CLI：{codebuddyCli?.migrationRequired ? "需升级" : codebuddyCli?.configured ? "已接入" : "未接入"} · 当前账号：{codebuddyCurrentName}
+                  CodeBuddy CLI：{codebuddyCli?.migrationRequired ? t("需升级") : codebuddyCli?.configured ? t("已接入") : t("未接入")} · 当前账号：{codebuddyCurrentName}
                 </span>
               </span>
             </div>
@@ -749,9 +750,9 @@ export default function AccountsPage() {
         </div>
         <div className="relative flex flex-wrap items-center gap-x-5 gap-y-4">
           <div className="min-w-[190px] flex-1">
-            <h2 className="text-sm font-semibold text-foreground">添加与迁移账号</h2>
+            <h2 className="text-sm font-semibold text-foreground">{t("添加与迁移账号")}</h2>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              当前目标版本：<span className="font-medium text-foreground">{editionLabel(editionTab)}</span>
+              {t("当前目标版本：")}<span className="font-medium text-foreground">{editionLabel(editionTab)}</span>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -772,13 +773,13 @@ export default function AccountsPage() {
           </div>
           <div className="flex items-center gap-1">
             <DemoAction>
-              <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setImportOpen(true)} title="从备份文件导入账号">
-                <FileUp />导入备份
+              <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setImportOpen(true)} title={t("从备份文件导入账号")}>
+                <FileUp />{t("导入备份")}
               </Button>
             </DemoAction>
             <DemoAction>
               <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setExportOpen(true)} disabled={accounts.length === 0} title="导出账号备份">
-                <FileDown />导出
+                <FileDown />{t("导出")}
               </Button>
             </DemoAction>
           </div>
@@ -787,7 +788,7 @@ export default function AccountsPage() {
 
       {error && (
         <Alert variant="destructive" className="mb-4">
-          <AlertTitle>加载失败</AlertTitle>
+          <AlertTitle>{t("加载失败")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -800,24 +801,24 @@ export default function AccountsPage() {
           codebuddyCli.syncInProgress) && (
         <Alert className="mb-4">
           <Terminal />
-          <AlertTitle>CodeBuddy CLI 接入</AlertTitle>
+          <AlertTitle>{t("CodeBuddy CLI 接入")}</AlertTitle>
           <AlertDescription>
             <p>
               {codebuddyUsesSettingsEnv
                 ? codebuddyCli.environmentOverride
-                  ? "检测到进程环境变量 CODEBUDDY_AUTH_TOKEN。它会覆盖 settings.json；请先从 Windows 用户或系统环境变量中删除它，再重启本应用与 CodeBuddy CLI。"
+                  ? t("检测到进程环境变量 CODEBUDDY_AUTH_TOKEN。它会覆盖 settings.json；请先从 Windows 用户或系统环境变量中删除它，再重启本应用与 CodeBuddy CLI。")
                   : codebuddyCli.syncInProgress
-                    ? "认证正在同步（保活刷新刚写入新 Token，稍候会自动完成），无需操作。"
+                    ? t("认证正在同步（保活刷新刚写入新 Token，稍候会自动完成），无需操作。")
                     : codebuddyCli.syncPending
-                      ? "Windows CLI 认证配置与当前账号 Token 已脱节。点击更新认证后写入最新 Token；当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效。"
+                      ? t("Windows CLI 认证配置与当前账号 Token 已脱节。点击更新认证后写入最新 Token；当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效。")
                       : codebuddyCli.migrationRequired
-                        ? "检测到旧版 Windows helper 配置。接入后会改用 settings.json 的 env.CODEBUDDY_AUTH_TOKEN，不再执行 helper。"
-                        : "Windows 使用 CodeBuddy settings.json 中的认证 Token；切换或保活刷新后会自动更新。当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效。"
+                        ? t("检测到旧版 Windows helper 配置。接入后会改用 settings.json 的 env.CODEBUDDY_AUTH_TOKEN，不再执行 helper。")
+                        : t("Windows 使用 CodeBuddy settings.json 中的认证 Token；切换或保活刷新后会自动更新。当前运行会话不会切换，请由 ACP 重新加载会话或重启 CLI 后生效。")
                   : codebuddyCli.migrationRequired
-                    ? "检测到旧版 helper，请先升级；升级前不会将 CLI 切换显示为已验证。"
+                    ? t("检测到旧版 helper，请先升级；升级前不会将 CLI 切换显示为已验证。")
                     : codebuddyCli.configured
-                      ? "当前 helper 仍按旧索引读取账号；升级后将按账号 ID 独立切换，账号增删也不会错位。"
-                      : "WorkBuddy 账号与积分功能可正常使用；如需从这里切换 CodeBuddy CLI 账号，点击下方按钮一键接入。"}
+                      ? t("当前 helper 仍按旧索引读取账号；升级后将按账号 ID 独立切换，账号增删也不会错位。")
+                      : t("WorkBuddy 账号与积分功能可正常使用；如需从这里切换 CodeBuddy CLI 账号，点击下方按钮一键接入。")}
             </p>
             <DemoAction>
               <Button
@@ -829,8 +830,8 @@ export default function AccountsPage() {
               >
                 {installingCodebuddyCli && <Loader2 className="animate-spin" />}
                 {codebuddyUsesSettingsEnv
-                  ? codebuddyCli.configured ? "更新 CLI 认证" : "接入 CLI"
-                  : codebuddyCli.configured || codebuddyCli.migrationRequired ? "升级 CLI helper" : "接入 CLI"}
+                  ? codebuddyCli.configured ? t("更新 CLI 认证") : t("接入 CLI")
+                  : codebuddyCli.configured || codebuddyCli.migrationRequired ? t("升级 CLI helper") : t("接入 CLI")}
               </Button>
             </DemoAction>
           </AlertDescription>
@@ -839,11 +840,11 @@ export default function AccountsPage() {
       <section className="mt-7 min-w-0" aria-labelledby="accounts-list-title">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 id="accounts-list-title" className="text-base font-semibold tracking-tight">账号</h2>
+            <h2 id="accounts-list-title" className="text-base font-semibold tracking-tight">{t("账号")}</h2>
             {/* 档位切换：国内版 / 国际版 是两套独立登录态，分开展示 */}
             <div
               role="tablist"
-              aria-label="客户端版本"
+              aria-label={t("客户端版本")}
               className="ml-1 inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted/40 p-0.5"
             >
               {EDITIONS.map((e) => {
@@ -862,7 +863,7 @@ export default function AccountsPage() {
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    {e.label}
+                    {t(e.label)}
                     <span
                       className={cn(
                         "rounded-full px-1.5 text-[10px] tabular-nums",
@@ -878,7 +879,7 @@ export default function AccountsPage() {
             <Badge
               variant="secondary"
               className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none"
-              aria-label={`${editionAccounts.length} 个账号`}
+              aria-label={t("{p0} 个账号", { p0: (editionAccounts.length) })}
             >
               {editionAccounts.length}
             </Badge>
@@ -887,7 +888,7 @@ export default function AccountsPage() {
             <div className="ml-auto flex items-center gap-1">
               <div className="mr-1 flex items-center gap-2.5">
                 <label htmlFor="accounts-auto-checkin" className="cursor-pointer text-xs font-medium text-muted-foreground">
-                  自动签到
+                  {t("自动签到")}
                 </label>
                 <DemoAction>
                   <Switch
@@ -895,14 +896,14 @@ export default function AccountsPage() {
                     checked={autoCheckinConfig?.enabled ?? false}
                     disabled={!autoCheckinConfig || autoCheckinSaving}
                     onCheckedChange={(enabled) => void onAutoCheckinChange(enabled)}
-                    aria-label="自动签到"
+                    aria-label={t("自动签到")}
                   />
                 </DemoAction>
-                {autoCheckinSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label="正在保存自动签到设置" />}
+                {autoCheckinSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动签到设置")} />}
               </div>
               <div className="mr-1 flex items-center gap-2.5">
                 <label htmlFor="accounts-auto-travel" className="cursor-pointer text-xs font-medium text-muted-foreground">
-                  自动旅行
+                  {t("自动旅行")}
                 </label>
                 <DemoAction>
                   <Switch
@@ -910,10 +911,10 @@ export default function AccountsPage() {
                     checked={autoTravelConfig?.enabled ?? false}
                     disabled={!autoTravelConfig || autoTravelSaving}
                     onCheckedChange={(enabled) => void onAutoTravelChange(enabled)}
-                    aria-label="自动旅行"
+                    aria-label={t("自动旅行")}
                   />
                 </DemoAction>
-                {autoTravelSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label="正在保存自动旅行设置" />}
+                {autoTravelSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动旅行设置")} />}
               </div>
               <Separator orientation="vertical" className="mx-2 h-5" />
               <Tooltip>
@@ -923,12 +924,12 @@ export default function AccountsPage() {
                     size="icon"
                     className={cn("size-9 rounded-lg", compact && "bg-accent text-accent-foreground")}
                     onClick={toggleCompact}
-                    aria-label={compact ? "切换为宽松模式" : "切换为紧凑模式"}
+                    aria-label={compact ? t("切换为宽松模式") : t("切换为紧凑模式")}
                   >
                     {compact ? <Rows3 /> : <Columns3 />}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent side="top">{compact ? "切换为宽松模式" : "切换为紧凑模式"}</TooltipContent>
+                <TooltipContent side="top">{compact ? t("切换为宽松模式") : t("切换为紧凑模式")}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -949,10 +950,10 @@ export default function AccountsPage() {
                 </TooltipTrigger>
                 <TooltipContent side="top">
                   {api.isDemoMode()
-                    ? "演示模式下不可操作"
+                    ? t("演示模式下不可操作")
                     : editionTab === "international"
-                      ? "国际版无签到接口，此处只刷新积分"
-                      : "签到并刷新全部账号积分"}
+                      ? t("国际版无签到接口，此处只刷新积分")
+                      : t("签到并刷新全部账号积分")}
                 </TooltipContent>
               </Tooltip>
             </div>
@@ -962,7 +963,7 @@ export default function AccountsPage() {
         {editionTab === "international" && accounts.length > 0 && (
           <p className="mb-3 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
             国际版（WorkBuddy AI）使用独立的认证文件与进程，切换只影响该版本。
-            该档位<span className="font-medium text-foreground">暂不支持</span>每日签到与成长中心（派猫猫）。
+            该档位<span className="font-medium text-foreground">{t("暂不支持")}</span>每日签到与成长中心（派猫猫）。
             会话共享 / 复制作用于国际版自己的会话库；积分与 Token 刷新走
             <code className="mx-1 rounded bg-background px-1">www.workbuddy.ai</code>。
           </p>
@@ -970,13 +971,13 @@ export default function AccountsPage() {
         {loading && accounts.length === 0 ? (
           <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground">
             <Loader2 className="animate-spin" />
-            加载账号…
+            {t("加载账号…")}
           </div>
         ) : editionAccounts.length === 0 ? (
           <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
             {accounts.length === 0
-              ? "暂无账号。点击上方按钮导入本机账号或扫码登录。"
-              : `暂无${editionLabel(editionTab)}账号。切换上方版本标签查看另一版本，或点击「导入${editionLabel(editionTab)}账号」/「OAuth 扫码添加」。`}
+              ? t("暂无账号。点击上方按钮导入本机账号或扫码登录。")
+              : t("暂无{p0}账号。切换上方版本标签查看另一版本，或点击「导入{p1}账号」/「OAuth 扫码添加」。", { p0: (editionLabel(editionTab)), p1: (editionLabel(editionTab)) })}
           </div>
         ) : (
           <div className={cn("grid min-w-0 items-start gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
@@ -1045,35 +1046,35 @@ export default function AccountsPage() {
           <DialogHeader>
             <DialogTitle>
               {codebuddyUsesSettingsEnv
-                ? "更新 CodeBuddy CLI 认证"
+                ? t("更新 CodeBuddy CLI 认证")
                 : codebuddyCli?.configured || codebuddyCli?.migrationRequired
-                  ? "升级 CodeBuddy CLI helper"
-                  : "接入 CodeBuddy CLI"}
+                  ? t("升级 CodeBuddy CLI helper")
+                  : t("接入 CodeBuddy CLI")}
             </DialogTitle>
             <DialogDescription>
               {codebuddyUsesSettingsEnv ? (
                 <>
-                  将把当前账号的认证 Token 写入
+                  {t("将把当前账号的认证 Token 写入")}
                   <code className="mx-1 rounded bg-muted px-1">~/.codebuddy/settings.json</code>
-                  的 <code className="mx-1 rounded bg-muted px-1">env.CODEBUDDY_AUTH_TOKEN</code>。
+                  {t("的")} <code className="mx-1 rounded bg-muted px-1">env.CODEBUDDY_AUTH_TOKEN</code>。
                   其他配置会保留；更新只影响后续加载的会话，当前运行会话不会切换。是否继续？
                 </>
               ) : (
                 <>
-                  {codebuddyCli?.configured || codebuddyCli?.migrationRequired ? "升级" : "接入"}会自动写入
+                  {codebuddyCli?.configured || codebuddyCli?.migrationRequired ? t("升级") : t("接入")}会自动写入
                   <code className="mx-1 rounded bg-muted px-1">~/.codebuddy-rotate/helper.cjs</code>
-                  并更新
+                  {t("并更新")}
                   <code className="mx-1 rounded bg-muted px-1">~/.codebuddy/settings.json</code>
-                  的 apiKeyHelper 配置，是否继续？
+                  {t("的 apiKeyHelper 配置，是否继续？")}
                 </>
               )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setInstallConfirmOpen(false)}>
-              取消
+              {t("取消")}
             </Button>
-            <Button onClick={() => void confirmInstallCodebuddyCli()}>继续</Button>
+            <Button onClick={() => void confirmInstallCodebuddyCli()}>{t("继续")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1082,7 +1083,7 @@ export default function AccountsPage() {
       <Dialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>删除账号</DialogTitle>
+            <DialogTitle>{t("删除账号")}</DialogTitle>
             <DialogDescription>
               确定删除账号「{deleteTarget?.nickname || deleteTarget?.email || deleteTarget?.id}」？
               此操作不可撤销。
@@ -1090,10 +1091,10 @@ export default function AccountsPage() {
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)}>
-              取消
+              {t("取消")}
             </Button>
             <Button variant="destructive" onClick={() => void confirmDelete()}>
-              删除
+              {t("删除")}
             </Button>
           </DialogFooter>
         </DialogContent>

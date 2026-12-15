@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, ReactNode } from "react";
 import {
@@ -81,25 +82,25 @@ function persistPreferredTokenSource(source: SourceKey): void {
 }
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
-  { key: "30d", label: "近 30 天" },
-  { key: "today", label: "今天" },
-  { key: "7d", label: "近 7 天" },
-  { key: "month", label: "本月" },
+  { key: "30d", label: t("近 30 天") },
+  { key: "today", label: t("今天") },
+  { key: "7d", label: t("近 7 天") },
+  { key: "month", label: t("本月") },
 ];
 
 const OVERVIEW_RANGE_OPTIONS: { key: OverviewRangeKey; label: string }[] = [
-  { key: "today", label: "今日" },
-  { key: "7d", label: "近 7 天" },
-  { key: "30d", label: "近 30 天" },
-  { key: "total", label: "总计" },
+  { key: "today", label: t("今日") },
+  { key: "7d", label: t("近 7 天") },
+  { key: "30d", label: t("近 30 天") },
+  { key: "total", label: t("总计") },
 ];
 
 const chartConfig = {
-  cacheRead: { label: "缓存读取", color: "var(--data-series-emerald)" },
-  uncachedInput: { label: "新增输入", color: "var(--data-series-teal)" },
-  output: { label: "输出", color: "var(--data-series-violet)" },
-  cacheWrite: { label: "缓存写入", color: "var(--data-series-amber)" },
-  records: { label: "调用次数", color: "var(--data-series-indigo)" },
+  cacheRead: { label: t("缓存读取"), color: "var(--data-series-emerald)" },
+  uncachedInput: { label: t("新增输入"), color: "var(--data-series-teal)" },
+  output: { label: t("输出"), color: "var(--data-series-violet)" },
+  cacheWrite: { label: t("缓存写入"), color: "var(--data-series-amber)" },
+  records: { label: t("调用次数"), color: "var(--data-series-indigo)" },
 } satisfies ChartConfig;
 
 const compactTokenFormatter = new Intl.NumberFormat("en-US", {
@@ -300,10 +301,10 @@ function StatMetric({
 function CompactComposition({ value }: { value: TokenStatsTotals }) {
   const total = tokenTotal(value);
   const rows = [
-    { label: "缓存占比", value: value.cacheRead, color: "bg-primary" },
-    { label: "新增", value: value.uncachedInput, color: "bg-sky-500" },
-    { label: "输出", value: value.output, color: "bg-violet-500" },
-    { label: "写入", value: value.cacheWrite, color: "bg-amber-500" },
+    { label: t("缓存占比"), value: value.cacheRead, color: "bg-primary" },
+    { label: t("新增"), value: value.uncachedInput, color: "bg-sky-500" },
+    { label: t("输出"), value: value.output, color: "bg-violet-500" },
+    { label: t("写入"), value: value.cacheWrite, color: "bg-amber-500" },
   ];
 
   return (
@@ -346,10 +347,10 @@ function Overview({ source }: { source: TokenStatsSource }) {
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-overview-title">
-      <SectionTitle id="token-overview-title">Token 总览</SectionTitle>
+      <SectionTitle id="token-overview-title">{t("Token 总览")}</SectionTitle>
       <Card
         className="min-w-0 gap-0 overflow-hidden rounded-2xl bg-card/70 py-0 shadow-none"
-        aria-label="Token 总览"
+        aria-label={t("Token 总览")}
       >
         <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
@@ -361,7 +362,7 @@ function Overview({ source }: { source: TokenStatsSource }) {
             >
               <TabsList
                 className="grid h-auto w-full grid-cols-2 sm:inline-flex sm:w-fit sm:flex-wrap"
-                aria-label="总览范围"
+                aria-label={t("总览范围")}
               >
                 {OVERVIEW_RANGE_OPTIONS.map((option) => (
                   <TabsTrigger key={option.key} value={option.key} className="px-2">
@@ -373,17 +374,17 @@ function Overview({ source }: { source: TokenStatsSource }) {
           </div>
         </CardHeader>
         <CardContent className="grid min-w-0 grid-cols-1 divide-y divide-border/60 p-0 sm:grid-cols-4 sm:divide-y-0 sm:py-5">
-          <StatMetric icon={MessagesSquare} label="总 Token" value={formatTokenCompact(tokenTotal(summary))} />
-          <StatMetric icon={ArrowDownToLine} label="输入 Token" value={formatTokenCompact(summary.input)} divided />
+          <StatMetric icon={MessagesSquare} label={t("总 Token")} value={formatTokenCompact(tokenTotal(summary))} />
+          <StatMetric icon={ArrowDownToLine} label={t("输入 Token")} value={formatTokenCompact(summary.input)} divided />
           <StatMetric
             icon={ArrowUpFromLine}
-            label="输出 Token"
+            label={t("输出 Token")}
             value={formatTokenCompact(summary.output)}
             divided
           />
           <StatMetric
             icon={Gauge}
-            label="缓存命中率"
+            label={t("缓存命中率")}
             value={cacheRate == null ? "—" : `${(cacheRate * 100).toFixed(1)}%`}
             divided
           />
@@ -470,17 +471,17 @@ function TokenBarShape({
 
 function TrendLegend() {
   const items = [
-    { key: "cacheRead", label: "缓存读取", color: "var(--data-series-emerald)", kind: "area" },
-    { key: "uncachedInput", label: "新增输入", color: "var(--data-series-teal)", kind: "area" },
-    { key: "output", label: "输出", color: "var(--data-series-violet)", kind: "area" },
-    { key: "cacheWrite", label: "缓存写入", color: "var(--data-series-amber)", kind: "area" },
-    { key: "records", label: "调用次数", color: "var(--data-series-indigo)", kind: "line" },
+    { key: "cacheRead", label: t("缓存读取"), color: "var(--data-series-emerald)", kind: "area" },
+    { key: "uncachedInput", label: t("新增输入"), color: "var(--data-series-teal)", kind: "area" },
+    { key: "output", label: t("输出"), color: "var(--data-series-violet)", kind: "area" },
+    { key: "cacheWrite", label: t("缓存写入"), color: "var(--data-series-amber)", kind: "area" },
+    { key: "records", label: t("调用次数"), color: "var(--data-series-indigo)", kind: "line" },
   ];
 
   return (
     <div
       className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground"
-      aria-label="图表图例"
+      aria-label={t("图表图例")}
     >
       {items.map((item) => (
         <span key={item.key} className="inline-flex items-center gap-1.5 whitespace-nowrap">
@@ -523,16 +524,16 @@ function TrendTooltipContent({
   const point = payload[0]?.payload;
   if (!point) return null;
   const rows = [
-    { key: "cacheRead", label: "缓存读取", value: point.cacheRead, color: "var(--data-series-emerald)" },
+    { key: "cacheRead", label: t("缓存读取"), value: point.cacheRead, color: "var(--data-series-emerald)" },
     {
       key: "uncachedInput",
-      label: "新增输入",
+      label: t("新增输入"),
       value: point.uncachedInput,
       color: "var(--data-series-teal)",
     },
-    { key: "output", label: "输出", value: point.output, color: "var(--data-series-violet)" },
-    { key: "cacheWrite", label: "缓存写入", value: point.cacheWrite, color: "var(--data-series-amber)" },
-    { key: "records", label: "调用次数", value: point.records, color: "var(--data-series-indigo)" },
+    { key: "output", label: t("输出"), value: point.output, color: "var(--data-series-violet)" },
+    { key: "cacheWrite", label: t("缓存写入"), value: point.cacheWrite, color: "var(--data-series-amber)" },
+    { key: "records", label: t("调用次数"), value: point.records, color: "var(--data-series-indigo)" },
   ];
   const total = tokenTotal(point);
 
@@ -540,7 +541,7 @@ function TrendTooltipContent({
     <div className="grid min-w-[13rem] gap-2 rounded-lg border border-border/50 bg-background px-3 py-2.5 text-xs shadow-xl">
       <div className="font-medium text-foreground">{formatChartDate(point.date)}</div>
       <div className="flex items-center justify-between border-b border-border/60 pb-1.5">
-        <span className="text-muted-foreground">Token 总量</span>
+        <span className="text-muted-foreground">{t("Token 总量")}</span>
         <span
           className="whitespace-nowrap font-mono font-semibold tabular-nums text-foreground"
           title={`${formatTokenExact(total)} Token`}
@@ -607,13 +608,13 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-trend-title">
       <SectionTitle id="token-trend-title">
-        Token 与调用趋势
+        {t("Token 与调用趋势")}
       </SectionTitle>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
             <CardDescription className="min-w-0 text-xs">
-              彩色堆叠柱表示每日总 Token 及构成，虚线表示调用次数。
+              {t("彩色堆叠柱表示每日总 Token 及构成，虚线表示调用次数。")}
             </CardDescription>
             <div className="flex max-w-full flex-wrap items-center gap-2">
               <DropdownMenu>
@@ -622,7 +623,7 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
                     variant="ghost"
                     size="sm"
                     className="h-8 max-w-[190px] gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-                    aria-label="按模型筛选"
+                    aria-label={t("按模型筛选")}
                   >
                     <SlidersHorizontal className="size-3.5 shrink-0" />
                     <span className="truncate">{modelFilter === "all" ? "所有模型" : modelFilter}</span>
@@ -643,7 +644,7 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label="趋势范围">
+              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label={t("趋势范围")}>
               {RANGE_OPTIONS.map((option) => (
                 <button
                   key={option.key}
@@ -666,7 +667,7 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
         <CardContent className="min-w-0 px-4 pt-3 pb-4 sm:px-5">
           {chartData.length === 0 ? (
             <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-              当前范围暂无可展示的 Token 数据。
+              {t("当前范围暂无可展示的 Token 数据。")}
             </div>
           ) : (
             <>
@@ -674,7 +675,7 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
                 <TrendLegend />
               </div>
               <div className="mb-1 flex items-center justify-end px-1 text-[11px] font-medium text-muted-foreground">
-                <span className="font-normal">左轴：Token · 右轴：调用次数</span>
+                <span className="font-normal">{t("左轴：Token · 右轴：调用次数")}</span>
               </div>
               <ChartContainer config={chartConfig} className="h-64 w-full sm:h-72">
                 <ComposedChart
@@ -751,7 +752,7 @@ function TrendChart({ source }: { source: TokenStatsSource }) {
                 {chartData
                   .map(
                     (point) =>
-                      `${point.date} 使用 ${formatTokenCompact(tokenTotal(point))} Token，${exact.format(point.records)} 次调用`,
+                      t("{p0} 使用 {p1} Token，{p2} 次调用", { p0: (point.date), p1: (formatTokenCompact(tokenTotal(point))), p2: (exact.format(point.records)) }),
                   )
                   .join("；")}
               </p>
@@ -824,12 +825,12 @@ function Heatmap({ groups }: { groups: TokenStatsGroup[] }) {
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-heatmap-title">
-      <SectionTitle id="token-heatmap-title">Token 活动</SectionTitle>
+      <SectionTitle id="token-heatmap-title">{t("Token 活动")}</SectionTitle>
       <Card className="min-w-0 gap-0 rounded-xl py-0 shadow-none">
         <CardHeader className="px-4 pt-4 pb-0 sm:px-5">
           <div className="flex items-center justify-between gap-3">
-            <CardDescription className="text-xs">最近一年按天显示 Token 活跃度。</CardDescription>
-            <span className="shrink-0 text-xs font-medium text-foreground">每日</span>
+            <CardDescription className="text-xs">{t("最近一年按天显示 Token 活跃度。")}</CardDescription>
+            <span className="shrink-0 text-xs font-medium text-foreground">{t("每日")}</span>
           </div>
         </CardHeader>
         <CardContent className="min-w-0 px-4 pt-5 pb-5 sm:px-5">
@@ -837,7 +838,7 @@ function Heatmap({ groups }: { groups: TokenStatsGroup[] }) {
             <div
               className="min-w-[760px]"
               role="img"
-              aria-label={`最近一年每日 Token 活动热力图，共 ${activeDays} 个活跃日`}
+              aria-label={t("最近一年每日 Token 活动热力图，共 {p0} 个活跃日", { p0: (activeDays) })}
             >
               <div
                 className="grid gap-1"
@@ -856,7 +857,7 @@ function Heatmap({ groups }: { groups: TokenStatsGroup[] }) {
                           day.future ? "opacity-0" : HEATMAP_LEVEL_CLASS[level]
                         }`}
                         style={{ gridColumn: weekIndex + 1, gridRow: dayIndex + 1 }}
-                        aria-label={`${formatHeatmapDate(day.date)}使用了 ${formatTokenExact(day.value)} 个 Token`}
+                        aria-label={t("{p0}使用了 {p1} 个 Token", { p0: (formatHeatmapDate(day.date)), p1: (formatTokenExact(day.value)) })}
                       />
                     );
 
@@ -871,7 +872,7 @@ function Heatmap({ groups }: { groups: TokenStatsGroup[] }) {
                           className="pointer-events-none rounded-lg bg-foreground px-2.5 py-1.5 text-xs leading-4 text-background shadow-md"
                         >
                           {formatHeatmapDate(day.date)} 使用了 {formatTokenCompact(day.value)} 个 Token
-                          {day.records > 0 ? ` · ${exact.format(day.records)} 次调用` : ""}
+                          {day.records > 0 ? t(" · {p0} 次调用", { p0: (exact.format(day.records)) }) : ""}
                         </TooltipContent>
                       </Tooltip>
                     );
@@ -953,7 +954,7 @@ function Ranking({
         })}
         {rows.length === 0 && (
           <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-            暂无统计数据
+            {t("暂无统计数据")}
           </div>
         )}
       </CardContent>
@@ -966,16 +967,16 @@ function SessionRanking({ groups, denominator }: { groups: TokenStatsGroup[]; de
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-sessions-title">
-      <SectionTitle id="token-sessions-title">消耗最高的会话</SectionTitle>
+      <SectionTitle id="token-sessions-title">{t("消耗最高的会话")}</SectionTitle>
       <Card className="min-w-0 gap-0 rounded-xl py-0 shadow-none">
         <CardHeader className="px-4 pt-3 pb-0 sm:px-5">
-          <CardDescription className="text-xs">按本地聚合 Token 从高到低排列。</CardDescription>
+          <CardDescription className="text-xs">{t("按本地聚合 Token 从高到低排列。")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 px-4 pt-3 pb-5 sm:px-5">
           {rows.map((row, index) => {
             const amount = tokenTotal(row);
             const share = percentage(amount, denominator);
-            const label = row.title?.trim() || "未命名会话";
+            const label = row.title?.trim() || t("未命名会话");
             const detail = [row.project, row.title ? undefined : row.sessionId]
               .filter(Boolean)
               .join(" · ");
@@ -1017,7 +1018,7 @@ function SessionRanking({ groups, denominator }: { groups: TokenStatsGroup[]; de
           })}
           {rows.length === 0 && (
             <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-              暂无统计数据
+              {t("暂无统计数据")}
             </div>
           )}
         </CardContent>
@@ -1032,17 +1033,17 @@ function Distribution({ source }: { source: TokenStatsSource }) {
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-distribution-title">
-      <SectionTitle id="token-distribution-title">用量分布</SectionTitle>
+      <SectionTitle id="token-distribution-title">{t("用量分布")}</SectionTitle>
       <Ranking
         groups={groups}
         denominator={tokenTotal(source.summary)}
         description={
           distribution === "projects"
-            ? "按项目汇总本地 Token 用量。"
-            : "按模型汇总本地 Token 用量。"
+            ? t("按项目汇总本地 Token 用量。")
+            : t("按模型汇总本地 Token 用量。")
         }
         controls={
-          <div className="flex rounded-lg bg-muted p-1" role="group" aria-label="用量分布维度">
+          <div className="flex rounded-lg bg-muted p-1" role="group" aria-label={t("用量分布维度")}>
             <Button
               type="button"
               variant="ghost"
@@ -1055,7 +1056,7 @@ function Distribution({ source }: { source: TokenStatsSource }) {
               aria-pressed={distribution === "projects"}
               onClick={() => setDistribution("projects")}
             >
-              按项目
+              {t("按项目")}
             </Button>
             <Button
               type="button"
@@ -1069,7 +1070,7 @@ function Distribution({ source }: { source: TokenStatsSource }) {
               aria-pressed={distribution === "models"}
               onClick={() => setDistribution("models")}
             >
-              按模型
+              {t("按模型")}
             </Button>
           </div>
         }
@@ -1086,8 +1087,8 @@ function Dashboard({ source }: { source: TokenStatsSource }) {
       <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
         <div>
           {source.filesScanned > 0
-            ? `已扫描 ${exact.format(source.filesScanned)} 个会话文件，但没有可用的 usage。`
-            : "尚未发现该来源的本地会话日志。"}
+            ? t("已扫描 {p0} 个会话文件，但没有可用的 usage。", { p0: (exact.format(source.filesScanned)) })
+            : t("尚未发现该来源的本地会话日志。")}
         </div>
         {source.parseErrors > 0 && (
           <div className="mt-2 text-xs text-amber-600">
@@ -1120,12 +1121,12 @@ function TokenStatsLoadingSkeleton() {
     <div
       className="min-w-0 space-y-12"
       role="status"
-      aria-label="正在扫描本地会话日志…"
+      aria-label={t("正在扫描本地会话日志…")}
     >
-      <span className="sr-only">正在扫描本地会话日志…</span>
+      <span className="sr-only">{t("正在扫描本地会话日志…")}</span>
       <p className="flex items-center gap-2 text-sm text-muted-foreground" aria-hidden="true">
         <span className="size-1.5 rounded-full bg-primary/70" />
-        正在扫描本地会话日志…
+        {t("正在扫描本地会话日志…")}
       </p>
 
       <section className="min-w-0 space-y-2.5" aria-hidden="true">
@@ -1280,7 +1281,7 @@ export default function TokenStatsPage() {
             </div>
           ) : (
             <>
-              <h1 className="text-[28px] font-semibold tracking-tight">Token 统计</h1>
+              <h1 className="text-[28px] font-semibold tracking-tight">{t("Token 统计")}</h1>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
                 当前数据更新于 {stats ? formatDateTime(stats.generatedAt) : "—"}
               </p>
@@ -1300,7 +1301,7 @@ export default function TokenStatsPage() {
                 setActive(value);
               }}
             >
-              <TabsList className="h-auto max-w-full flex-wrap" aria-label="Token 数据来源">
+              <TabsList className="h-auto max-w-full flex-wrap" aria-label={t("Token 数据来源")}>
                 <TabsTrigger
                   className="max-w-full whitespace-normal"
                   value="workbuddy"
@@ -1350,11 +1351,11 @@ export default function TokenStatsPage() {
       {error && (
         <Alert variant="destructive" className="mb-5">
           <CircleAlert />
-          <AlertTitle>统计加载失败</AlertTitle>
+          <AlertTitle>{t("统计加载失败")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
             <span>{error}</span>
             <Button size="sm" variant="outline" onClick={() => setReload((value) => value + 1)}>
-              重试
+              {t("重试")}
             </Button>
           </AlertDescription>
         </Alert>
@@ -1365,7 +1366,7 @@ export default function TokenStatsPage() {
       ) : (
         !error && (
           <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
-            该来源暂无可用统计数据，请点击刷新重试。
+            {t("该来源暂无可用统计数据，请点击刷新重试。")}
           </div>
         )
       )}

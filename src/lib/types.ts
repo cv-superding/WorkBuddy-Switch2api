@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 // 与 Rust 后端命令返回结构对齐的类型定义（对照 server.py 各 API 响应）
 
 export interface AccountMeta {
@@ -29,7 +30,7 @@ export const EDITIONS = [
 ] as const;
 
 export function editionLabel(edition?: string | null): string {
-  return edition === "international" ? "国际版" : "国内版";
+  return edition === "international" ? t("国际版") : t("国内版");
 }
 
 /** 是否国际版（国内版是默认值，字段缺失也算国内版）。 */
@@ -58,9 +59,9 @@ export const ACCOUNT_GROUPS = [
 ] as const;
 
 export function accountGroupLabel(group?: string | null): string {
-  if (group === "desktop") return "桌面端";
-  if (group === "proxy") return "反代API";
-  return "未分组";
+  if (group === "desktop") return t("桌面端");
+  if (group === "proxy") return t("反代API");
+  return t("未分组");
 }
 
 /** 鉴权文件里的「当前账号」展示字段（加密信封已被后端收敛成字符串或 null）。 */

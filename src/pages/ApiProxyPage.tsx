@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
@@ -64,7 +65,7 @@ function groupAccounts(accounts: AccountMeta[]): AccountGroup[] {
   for (const e of EDITIONS) {
     out.push({
       key: `proxy|${e.value}`,
-      label: `反代API · ${e.label}`,
+      label: t("反代API · {p0}", { p0: (e.label) }),
       items: pick("proxy", e.value),
       byEdition: true,
     });
@@ -107,8 +108,8 @@ function EndpointSection({
   const label = edition === "domestic" ? "国内版" : "国际版";
   const hint =
     edition === "domestic"
-      ? "使用 .workbuddy 的账号 · www.codebuddy.cn"
-      : "使用 .workbuddy-ai 的账号 · www.workbuddy.ai";
+      ? t("使用 .workbuddy 的账号 · www.codebuddy.cn")
+      : t("使用 .workbuddy-ai 的账号 · www.workbuddy.ai");
   const listenPlaceholder = edition === "domestic" ? "127.0.0.1:7863" : "127.0.0.1:7864";
 
   return (
@@ -124,7 +125,7 @@ function EndpointSection({
                 variant="secondary"
                 className="h-5 shrink-0 border-0 px-1.5 text-[10px] leading-5 text-emerald-600"
               >
-                监听中
+                {t("监听中")}
               </Badge>
             ) : null}
           </div>
@@ -134,17 +135,17 @@ function EndpointSection({
           id={`proxy-enabled-${edition}`}
           checked={endpoint.enabled}
           onCheckedChange={(v) => onChange({ ...endpoint, enabled: v })}
-          aria-label={`启用${label}反代`}
+          aria-label={t("启用{p0}反代", { p0: (label) })}
         />
       </div>
 
       <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
         <div className="min-w-0 flex-1">
           <Label htmlFor={`proxy-listen-${edition}`} className="text-[13px] leading-4">
-            监听地址
+            {t("监听地址")}
           </Label>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
-            建议保持 127.0.0.1；只有受信任的内网才改成 0.0.0.0
+            {t("建议保持 127.0.0.1；只有受信任的内网才改成 0.0.0.0")}
           </p>
         </div>
         <Input
@@ -171,14 +172,14 @@ function EndpointSection({
           value={endpoint.api_key}
           onChange={(e) => onChange({ ...endpoint, api_key: e.target.value })}
           className="h-8 w-full sm:w-56"
-          placeholder="留空 = 不鉴权"
+          placeholder={t("留空 = 不鉴权")}
         />
       </div>
 
       <div className="mx-4 border-b border-border/50 py-3 sm:mx-5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <Label className="text-[13px] leading-4">额外 API Key（可限制模型）</Label>
+            <Label className="text-[13px] leading-4">{t("额外 API Key（可限制模型）")}</Label>
             <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
               给不同客户端 / 人各一把，出问题单独撤销；每把可限定可用模型（支持 * 通配，留空 = 不限）。
               主 Key 仍拥有全权限
@@ -195,7 +196,7 @@ function EndpointSection({
             }
           >
             <Plus />
-            添加
+            {t("添加")}
           </Button>
         </div>
         {(endpoint.api_keys ?? []).map((k, i) => (
@@ -208,7 +209,7 @@ function EndpointSection({
                 onChange({ ...endpoint, api_keys: next });
               }}
               className="h-8 w-full sm:w-32"
-              placeholder="备注"
+              placeholder={t("备注")}
             />
             <Input
               value={k.key}
@@ -218,7 +219,7 @@ function EndpointSection({
                 onChange({ ...endpoint, api_keys: next });
               }}
               className="h-8 w-full sm:flex-1"
-              placeholder="key（自己起，如 sk-codex-...）"
+              placeholder={t("key（自己起，如 sk-codex-...）")}
             />
             <Input
               value={k.models.join(", ")}
@@ -228,12 +229,12 @@ function EndpointSection({
                 onChange({ ...endpoint, api_keys: next });
               }}
               className="h-8 w-full sm:w-56"
-              placeholder="允许模型，如 deepseek*, *flash（留空不限）"
+              placeholder={t("允许模型，如 deepseek*, *flash（留空不限）")}
             />
             <Button
               size="icon"
               variant="ghost"
-              aria-label="删除这把 Key"
+              aria-label={t("删除这把 Key")}
               onClick={() => {
                 const next = [...(endpoint.api_keys ?? [])];
                 next.splice(i, 1);
@@ -249,7 +250,7 @@ function EndpointSection({
       <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
         <div className="min-w-0 flex-1">
           <Label htmlFor={`proxy-extra-${edition}`} className="text-[13px] leading-4">
-            额外放行模型
+            {t("额外放行模型")}
           </Label>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
             上游列表里没有、但本入口实际可用的模型（逗号分隔）。填进来的会出现在
@@ -261,14 +262,14 @@ function EndpointSection({
           value={endpoint.extra_models.join(", ")}
           onChange={(e) => onChange({ ...endpoint, extra_models: parseModels(e.target.value) })}
           className="h-8 w-full sm:w-56"
-          placeholder="如 deepseek-v4.1-flash"
+          placeholder={t("如 deepseek-v4.1-flash")}
         />
       </div>
 
       <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
         <div className="min-w-0 flex-1">
           <Label htmlFor={`proxy-alias-${edition}`} className="text-[13px] leading-4">
-            模型别名
+            {t("模型别名")}
           </Label>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
             客户端写死的名字 → 上游真实 ID，逗号分隔（如
@@ -287,7 +288,7 @@ function EndpointSection({
       <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">
         <div className="min-w-0 flex-1">
           <Label htmlFor={`proxy-floor-${edition}`} className="text-[13px] leading-4">
-            积分保护
+            {t("积分保护")}
           </Label>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
             账号剩余积分 ≤ 该值时不再派发请求（0 = 关闭）。余额取「积分统计」最近一次观察值；
@@ -301,7 +302,7 @@ function EndpointSection({
           value={endpoint.min_credits ?? 0}
           onChange={(e) => onChange({ ...endpoint, min_credits: Math.max(0, Number(e.target.value) || 0) })}
           className="h-8 w-full sm:w-56"
-          placeholder="0 = 关闭"
+          placeholder={t("0 = 关闭")}
         />
       </div>
     </>
@@ -335,7 +336,7 @@ function parseModels(s: string): string[] {
 }
 
 function editionLabelOf(a: AccountMeta): string {
-  return EDITIONS.find((e) => e.value === (a.edition ?? "domestic"))?.label ?? "国内版";
+  return t(EDITIONS.find((e) => e.value === (a.edition ?? "domestic"))?.label ?? "国内版");
 }
 
 function num(v?: number): string {
@@ -449,11 +450,11 @@ export default function ApiProxyPage({
       // 本页只管自己这一版 —— 另一版的结果不该在这里报（那边有它自己的页面）。
       const mine = res.endpoints.find((e) => e.edition === edition);
       if (mine && !mine.ok) {
-        setMsg({ type: "err", text: `已保存，但${mine.label}入口未启动：${mine.error}` });
+        setMsg({ type: "err", text: t("已保存，但{p0}入口未启动：{p1}", { p0: (mine.label), p1: (mine.error) }) });
       } else if (mine?.ok) {
-        setMsg({ type: "ok", text: `已保存，${mine.label}入口已启动` });
+        setMsg({ type: "ok", text: t("已保存，{p0}入口已启动", { p0: (mine.label) }) });
       } else {
-        setMsg({ type: "ok", text: "已保存（本入口未启用）" });
+        setMsg({ type: "ok", text: t("已保存（本入口未启用）") });
       }
       setSt(await api.getProxyStatus());
     } catch (e) {
@@ -492,7 +493,7 @@ export default function ApiProxyPage({
       setCopied(key);
       setTimeout(() => setCopied((cur) => (cur === key ? null : cur)), 1600);
     } catch {
-      toast.error("复制失败", { description: "可以手动选中后 Ctrl+C" });
+      toast.error(t("复制失败"), { description: t("可以手动选中后 Ctrl+C") });
     }
   }
 
@@ -531,7 +532,7 @@ export default function ApiProxyPage({
       // 只清**本页这一版**的统计，别把另一版的也清了。
       await api.resetProxyUsage(edition);
       setUsage(await api.getProxyUsage(edition));
-      setMsg({ type: "ok", text: "本页的用量统计已清空" });
+      setMsg({ type: "ok", text: t("本页的用量统计已清空") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -544,7 +545,7 @@ export default function ApiProxyPage({
       <header className="mb-8 sm:mb-10">
         <h1 className="text-[28px] font-semibold tracking-tight">{label} API 反代</h1>
         <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          把 Switch 里的{label}账号包装成本机 OpenAI 兼容接口（<code className="rounded bg-muted px-1 py-0.5">/v1/chat/completions</code>），任何支持 OpenAI SDK 的客户端都能用。
+          把 Switch 里的{label}账号包装成本机 OpenAI 兼容接口（<code className="rounded bg-muted px-1 py-0.5">/v1/chat/completions</code>{t("），任何支持 OpenAI SDK 的客户端都能用。")}
         </p>
       </header>
 
@@ -565,10 +566,10 @@ export default function ApiProxyPage({
               <div className="mx-4 border-b border-border/50 py-3 sm:mx-5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium leading-4">出网代理</div>
+                    <div className="text-[13px] font-medium leading-4">{t("出网代理")}</div>
                     <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
-                      反代请求上游时走这个代理。<span className="font-medium text-foreground">留空 = 直连</span>
-                      ，且不会跟随系统环境变量里的 HTTP_PROXY。
+                      {t("反代请求上游时走这个代理。")}<span className="font-medium text-foreground">留空 = 直连</span>
+                      {t("，且不会跟随系统环境变量里的 HTTP_PROXY。")}
                     </p>
                   </div>
                   <Button
@@ -579,22 +580,22 @@ export default function ApiProxyPage({
                       setCfg({ ...cfg, upstream_proxy: "http://127.0.0.1:7897" })
                     }
                   >
-                    填 7897
+                    {t("填 7897")}
                   </Button>
                 </div>
                 <Input
                   className="mt-2 h-8 font-mono text-xs"
                   value={cfg.upstream_proxy ?? ""}
                   onChange={(e) => setCfg({ ...cfg, upstream_proxy: e.target.value })}
-                  placeholder="http://127.0.0.1:7897（留空则直连）"
+                  placeholder={t("http://127.0.0.1:7897（留空则直连）")}
                 />
               </div>
 
               <div className="mx-4 flex items-center justify-between gap-3 border-b border-border/50 py-3 sm:mx-5">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium leading-4">使用全部账号</div>
+                  <div className="text-[13px] font-medium leading-4">{t("使用全部账号")}</div>
                   <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
-                    关闭后按分组挑选；建议给桌面端留 1~2 个号不参与反代
+                    {t("关闭后按分组挑选；建议给桌面端留 1~2 个号不参与反代")}
                   </p>
                 </div>
                 <Switch
@@ -605,7 +606,7 @@ export default function ApiProxyPage({
                       accounts: v ? [] : editionAccounts.map((a) => a.uid ?? "").filter(Boolean),
                     })
                   }
-                  aria-label="使用全部账号"
+                  aria-label={t("使用全部账号")}
                 />
               </div>
 
@@ -613,7 +614,7 @@ export default function ApiProxyPage({
                 <div className="mx-4 my-3 space-y-3 sm:mx-5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="text-xs text-muted-foreground">
-                      参与轮转 <span className="font-medium text-foreground">{ep?.accounts.length ?? 0}</span> / {editionAccounts.length} 个账号
+                      {t("参与轮转")} <span className="font-medium text-foreground">{ep?.accounts.length ?? 0}</span> / {editionAccounts.length} 个账号
                     </div>
                     <Button
                       variant="outline"
@@ -630,7 +631,7 @@ export default function ApiProxyPage({
                       disabled={!editionAccounts.some((a) => a.group === "proxy")}
                     >
                       <Users className="size-3.5" />
-                      只选「反代API」分组
+                      {t("只选「反代API」分组")}
                     </Button>
                   </div>
 
@@ -660,14 +661,14 @@ export default function ApiProxyPage({
                                   ) : null}
                                 </div>
                                 {a.needsRelogin ? (
-                                  <div className="text-xs text-amber-600">需要重新登录，不会参与</div>
+                                  <div className="text-xs text-amber-600">{t("需要重新登录，不会参与")}</div>
                                 ) : null}
                               </div>
                               <Switch
                                 checked={(ep?.accounts ?? []).includes(uid)}
                                 onCheckedChange={(v) => toggleAccount(uid, v)}
                                 disabled={!uid}
-                                aria-label="参与反代"
+                                aria-label={t("参与反代")}
                               />
                             </div>
                           );
@@ -675,8 +676,8 @@ export default function ApiProxyPage({
                         {g.items.length === 0 ? (
                           <div className="px-3 py-2 text-xs text-muted-foreground/70">
                             {g.byEdition
-                              ? `账号库里没有这一档的号 —— 它那套模型也拉不到`
-                              : "没有账号"}
+                              ? t("账号库里没有这一档的号 —— 它那套模型也拉不到")
+                              : t("没有账号")}
                           </div>
                         ) : null}
                       </div>
@@ -693,7 +694,7 @@ export default function ApiProxyPage({
                       <code className="rounded bg-muted px-1 py-0.5">http://{epStatus.listen}/v1</code>
                     </>
                   ) : (
-                    <>未运行{ep?.enabled ? "（点击保存后启动）" : ""}</>
+                    <>未运行{ep?.enabled ? t("（点击保存后启动）") : ""}</>
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -702,7 +703,7 @@ export default function ApiProxyPage({
                     size="sm"
                     onClick={() => void fetchModels()}
                     disabled={loadingModels}
-                    title="拉一次可用模型列表，客户端 model 字段照着填"
+                    title={t("拉一次可用模型列表，客户端 model 字段照着填")}
                   >
                     {loadingModels ? (
                       <Loader2 className="size-3.5 animate-spin" />
@@ -719,7 +720,7 @@ export default function ApiProxyPage({
               </div>
             </>
           ) : (
-            <div className="px-5 py-6 text-sm text-muted-foreground">加载中…</div>
+            <div className="px-5 py-6 text-sm text-muted-foreground">{t("加载中…")}</div>
           )}
 
           {msg ? (
@@ -733,8 +734,8 @@ export default function ApiProxyPage({
       <section className="mt-8" aria-labelledby="proxy-usage-title">
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
-            <h2 id="proxy-usage-title" className="text-base font-semibold tracking-tight">反代用量</h2>
-            <p className="mt-1 text-xs text-muted-foreground">只统计经过本接口的请求，存在本地 proxy-usage.json 里</p>
+            <h2 id="proxy-usage-title" className="text-base font-semibold tracking-tight">{t("反代用量")}</h2>
+            <p className="mt-1 text-xs text-muted-foreground">{t("只统计经过本接口的请求，存在本地 proxy-usage.json 里")}</p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
@@ -742,10 +743,10 @@ export default function ApiProxyPage({
               size="sm"
               className="h-8 px-2.5"
               onClick={() => void load()}
-              aria-label="刷新用量"
+              aria-label={t("刷新用量")}
             >
               <RefreshCw className="size-3.5" />
-              刷新
+              {t("刷新")}
             </Button>
             <Button
               variant="ghost"
@@ -764,20 +765,20 @@ export default function ApiProxyPage({
           <>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <StatCard
-                label="总请求"
+                label={t("总请求")}
                 value={num(usage.total.requests)}
-                hint={usage.total.errors ? `失败 ${num(usage.total.errors)}` : undefined}
+                hint={usage.total.errors ? t("失败 {p0}", { p0: (num(usage.total.errors)) }) : undefined}
               />
-              <StatCard label="输入 tokens" value={num(usage.total.promptTokens)} />
-              <StatCard label="输出 tokens" value={num(usage.total.completionTokens)} />
-              <StatCard label="累计消耗" value={num3(usage.total.credit)} hint="上游返回的 credit" />
+              <StatCard label={t("输入 tokens")} value={num(usage.total.promptTokens)} />
+              <StatCard label={t("输出 tokens")} value={num(usage.total.completionTokens)} />
+              <StatCard label={t("累计消耗")} value={num3(usage.total.credit)} hint={t("上游返回的 credit")} />
             </div>
 
             {Object.keys(usage.byAccount ?? {}).length > 0 ? (
               <div className="mt-4 overflow-hidden rounded-xl border border-border">
                 <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
-                  <span>按账号</span>
-                  <span>请求数 · 输入/输出 tokens</span>
+                  <span>{t("按账号")}</span>
+                  <span>{t("请求数 · 输入/输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {Object.entries(usage.byAccount).map(([uid, b]) =>
@@ -790,8 +791,8 @@ export default function ApiProxyPage({
             {Object.keys(usage.byModel ?? {}).length > 0 ? (
               <div className="mt-3 overflow-hidden rounded-xl border border-border">
                 <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
-                  <span>按模型</span>
-                  <span>请求数 · 输入/输出 tokens</span>
+                  <span>{t("按模型")}</span>
+                  <span>{t("请求数 · 输入/输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {Object.entries(usage.byModel).map(([m, b]) => bucketRow(m, b))}
@@ -810,8 +811,8 @@ export default function ApiProxyPage({
                       <div className="min-w-0 flex-1">
                         <div className="truncate">
                           {r.nickname || r.uid.slice(0, 8)} · {r.model}
-                          {r.stream ? " · 流式" : ""}
-                          {r.ok ? "" : " · 失败"}
+                          {r.stream ? t(" · 流式") : ""}
+                          {r.ok ? "" : t(" · 失败")}
                         </div>
                         <div className="text-xs text-muted-foreground/70">
                           {new Date(r.ts).toLocaleString("zh-CN")}
@@ -828,19 +829,19 @@ export default function ApiProxyPage({
           </>
         ) : (
           <div className="rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
-            暂无用量数据。调用一次接口后这里就会有记录。
+            {t("暂无用量数据。调用一次接口后这里就会有记录。")}
           </div>
         )}
       </section>
 
       <p className="mt-6 px-1 text-xs leading-5 text-muted-foreground/70">
-        提示：如果开了梯子（系统代理），客户端连 127.0.0.1 失败时先设置 <code className="rounded bg-muted px-1">no_proxy=127.0.0.1,localhost</code>。
+        {t("提示：如果开了梯子（系统代理），客户端连 127.0.0.1 失败时先设置")} <code className="rounded bg-muted px-1">no_proxy=127.0.0.1,localhost</code>。
       </p>
 
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>可用模型 ID（按版本分开）</DialogTitle>
+            <DialogTitle>{t("可用模型 ID（按版本分开）")}</DialogTitle>
             <DialogDescription>
               国内版和国际版是两套上游，模型列表不一样，所以分档列。客户端里的{" "}
               <code className="rounded bg-muted px-1">model</code> 字段填下面任意一个 ——
@@ -885,7 +886,7 @@ export default function ApiProxyPage({
                           size="sm"
                           className="h-7 shrink-0 px-2"
                           onClick={() => void copyText(id, `${g.edition}-${id}`)}
-                          aria-label={`复制 ${id}`}
+                          aria-label={t("复制 {p0}", { p0: (id) })}
                         >
                           {copied === `${g.edition}-${id}` ? (
                             <Check className="size-3.5" />
@@ -898,23 +899,23 @@ export default function ApiProxyPage({
                   </div>
                 ) : (
                   <div className="px-3 py-2.5 text-xs leading-5 text-amber-600">
-                    {g.error ?? "没拉到"}
+                    {g.error ?? t("没拉到")}
                   </div>
                 )}
                 {g.sourceUrl ? (
                   <div className="border-t border-border/40 px-3 py-1.5 text-[11px] text-muted-foreground/70">
-                    数据来自 <code className="break-all">{g.sourceUrl}</code>
+                    {t("数据来自")} <code className="break-all">{g.sourceUrl}</code>
                   </div>
                 ) : null}
               </div>
             ))}
             {models && (models.editions?.length ?? 0) === 0 ? (
-              <div className="px-3 py-2 text-xs text-muted-foreground">没有拉到任何模型。</div>
+              <div className="px-3 py-2 text-xs text-muted-foreground">{t("没有拉到任何模型。")}</div>
             ) : null}
           </div>
 
           <p className="text-xs leading-5 text-muted-foreground">
-            列表外的 ID 也能直接发（上游支持就行）。两版都会各问一次上游，所以国际版账号缺失时那一档会标出原因。
+            {t("列表外的 ID 也能直接发（上游支持就行）。两版都会各问一次上游，所以国际版账号缺失时那一档会标出原因。")}
           </p>
 
           <DialogFooter>
@@ -927,7 +928,7 @@ export default function ApiProxyPage({
               复制全部（两版并集）
             </Button>
             <Button size="sm" onClick={() => setModelsOpen(false)}>
-              关闭
+              {t("关闭")}
             </Button>
           </DialogFooter>
         </DialogContent>

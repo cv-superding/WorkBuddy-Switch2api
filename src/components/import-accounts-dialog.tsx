@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { FileUp, Loader2 } from "lucide-react";
 
@@ -24,7 +25,7 @@ interface Props {
 
 /** 导入预览账号展示名（脱敏展示：昵称/邮箱/uid）。 */
 function previewLabel(a: ImportPreviewAccount): string {
-  return a.nickname || a.email || a.uid || `第 ${a.index + 1} 项`;
+  return a.nickname || a.email || a.uid || t("第 {p0} 项", { p0: (a.index + 1) });
 }
 
 /** 导入账号弹框：选 JSON 文件 → 后端解析预览 → 勾选账号 → 导入合并。 */
@@ -116,8 +117,8 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="min-w-0 overflow-x-hidden">
         <DialogHeader>
-          <DialogTitle>导入账号</DialogTitle>
-          <DialogDescription>选择 JSON 文件，勾选要导入的账号。</DialogDescription>
+          <DialogTitle>{t("导入账号")}</DialogTitle>
+          <DialogDescription>{t("选择 JSON 文件，勾选要导入的账号。")}</DialogDescription>
         </DialogHeader>
 
         <input
@@ -131,14 +132,14 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
         <div className="flex items-center gap-2">
           <Button variant="outline" onClick={chooseFile} disabled={busy}>
             <FileUp />
-            选择文件
+            {t("选择文件")}
           </Button>
           {fileName && <span className="truncate text-xs text-muted-foreground">{fileName}</span>}
         </div>
 
         {parsing && (
           <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-            <Loader2 className="animate-spin" /> 正在解析…
+            <Loader2 className="animate-spin" /> {t("正在解析…")}
           </div>
         )}
 
@@ -149,7 +150,7 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
                 共 {preview.length} 个账号，已选 {selected.size} 个
               </span>
               <button type="button" className="text-primary hover:underline" onClick={toggleAll}>
-                {allSelected ? "取消全选" : "全选"}
+                {allSelected ? t("取消全选") : t("全选")}
               </button>
             </div>
             <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
@@ -165,10 +166,10 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
                     onChange={() => toggle(a.index)}
                   />
                   <span className="min-w-0 flex-1 truncate text-sm">{previewLabel(a)}</span>
-                  {!a.hasToken && <Badge variant="outline">缺少 token</Badge>}
+                  {!a.hasToken && <Badge variant="outline">{t("缺少 token")}</Badge>}
                   {a.hasToken && a.encrypted && (
-                    <Badge variant="secondary" title="加密凭据：可以切换账号，但刷新/签到/积分需要明文 token">
-                      加密凭据
+                    <Badge variant="secondary" title={t("加密凭据：可以切换账号，但刷新/签到/积分需要明文 token")}>
+                      {t("加密凭据")}
                     </Badge>
                   )}
                 </label>
@@ -185,10 +186,10 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-            取消
+            {t("取消")}
           </Button>
           <Button onClick={doImport} disabled={busy || parsing || selected.size === 0}>
-            {busy ? "导入中…" : "导入勾选账号"}
+            {busy ? t("导入中…") : t("导入勾选账号")}
           </Button>
         </DialogFooter>
       </DialogContent>

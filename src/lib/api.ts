@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountMeta,
@@ -236,7 +237,7 @@ function queryString(args?: Record<string, unknown>): string {
 
 async function httpCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const route = ROUTES[cmd];
-  if (!route) throw new Error(`webui 模式暂不支持该操作: ${cmd}`);
+  if (!route) throw new Error(t("webui 模式暂不支持该操作: {p0}", { p0: (cmd) }));
   let res: Response;
   try {
     const url =
@@ -252,16 +253,16 @@ async function httpCall<T>(cmd: string, args?: Record<string, unknown>): Promise
       body: route.method === "POST" ? JSON.stringify(args ?? {}) : undefined,
     });
   } catch {
-    throw new Error(`无法连接 workbuddy-switch 服务（${API_BASE}），请先运行 \`workbuddy-switch\``);
+    throw new Error(t("无法连接 workbuddy-switch 服务（{p0}），请先运行 `workbuddy-switch`", { p0: (API_BASE) }));
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401) {
       throw new Error(
-        data.message || "访问口令不对或缺失：请用带 ?token=… 的地址重新打开一次页面。",
+        data.message || t("访问口令不对或缺失：请用带 ?token=… 的地址重新打开一次页面。"),
       );
     }
-    throw new Error(data.message || data.error || `请求失败 (${res.status})`);
+    throw new Error(data.message || data.error || t("请求失败 ({p0})", { p0: (res.status) }));
   }
   return data as T;
 }
@@ -585,7 +586,7 @@ export function checkAuthPermission(): Promise<{
   if (isWebui()) {
     return Promise.resolve({
       ok: true,
-      message: "webui 模式由服务进程（终端启动）的权限决定，无需额外授权",
+      message: t("webui 模式由服务进程（终端启动）的权限决定，无需额外授权"),
       hint: "",
     });
   }
@@ -632,7 +633,7 @@ export async function getCheckinStatus(accountId: string): Promise<{
     const one = all.accounts.find((a) => a.accountId === accountId);
     return one
       ? { ok: one.ok, todayCheckedIn: one.todayCheckedIn, error: one.error, raw: one.raw }
-      : { ok: false, todayCheckedIn: false, error: "未找到账号" };
+      : { ok: false, todayCheckedIn: false, error: t("未找到账号") };
   }
   return call("get_checkin_status", { accountId });
 }
@@ -824,7 +825,7 @@ export function setLaunchAtLoginEnabled(enabled: boolean): Promise<boolean> {
 export function asError(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
-  return JSON.stringify(e ?? "未知错误");
+  return JSON.stringify(e ?? t("未知错误"));
 }
 
 // ---------------------------------------------------------------------------
@@ -951,7 +952,7 @@ export function updateGuardClearCache(): Promise<UpdateGuardActionResult> {
  * 单独冻结/解冻更新暂存目录（不碰环境变量和配置层）。
  *
  * 冻结 = 对暂存目录显式拒绝写入。WorkBuddy 判断「有没有下好的更新」
- * 就是看缓存目录里有没有 `WorkBuddy-Setup-<版本>.exe`，所以只要写不进去，
+ * 就是看缓存目录里有没有 t("WorkBuddy-Setup-<版本>.exe")，所以只要写不进去，
  * 这条路就死了 —— 而且是**与版本无关**的一层，重装/升级都抹不掉。
  */
 export function updateGuardSetFrozen(freeze: boolean): Promise<UpdateGuardActionResult> {

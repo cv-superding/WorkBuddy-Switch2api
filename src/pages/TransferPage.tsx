@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
@@ -61,8 +62,8 @@ function wsLabel(w: { cwd?: string; slug: string }): string {
 }
 
 const EDITIONS = [
-  { key: "domestic", label: "国内版" },
-  { key: "international", label: "国际版" },
+  { key: "domestic", label: t("国内版") },
+  { key: "international", label: t("国际版") },
 ] as const;
 
 function EditionPicker({
@@ -258,8 +259,8 @@ function ExportPanel() {
       const p = (n: number) => String(n).padStart(2, "0");
       const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
       const path = await save({
-        title: "导出迁移包",
-        defaultPath: `workbuddy-迁移包-${edition}-${stamp}.zip`,
+        title: t("导出迁移包"),
+        defaultPath: t("workbuddy-迁移包-{p0}-{p1}.zip", { p0: (edition), p1: (stamp) }),
         filters: [{ name: "Zip", extensions: ["zip"] }],
       });
       if (!path) return;
@@ -319,7 +320,7 @@ function ExportPanel() {
       {loading && !scan ? (
         <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />
-          正在扫描数据目录…
+          {t("正在扫描数据目录…")}
         </div>
       ) : null}
 
@@ -334,7 +335,7 @@ function ExportPanel() {
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                     <Input
                       className="h-8 pl-8 text-sm"
-                      placeholder="搜索项目路径或标题"
+                      placeholder={t("搜索项目路径或标题")}
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                     />
@@ -350,13 +351,13 @@ function ExportPanel() {
                       )
                     }
                   >
-                    {picked.size === list.length && list.length > 0 ? "全不选" : "全选"}
+                    {picked.size === list.length && list.length > 0 ? "全不选" : t("全选")}
                   </Button>
                 </div>
                 <div className="max-h-[26rem] overflow-y-auto pr-1">
                   {list.length === 0 ? (
                     <div className="px-2 py-6 text-center text-sm text-muted-foreground">
-                      没有匹配的项目
+                      {t("没有匹配的项目")}
                     </div>
                   ) : (
                     list.map((w) => (
@@ -384,35 +385,35 @@ function ExportPanel() {
             <div className="space-y-3">
               <Card>
                 <CardContent className="p-4">
-                  <div className="mb-1 text-sm font-medium">包内容</div>
+                  <div className="mb-1 text-sm font-medium">{t("包内容")}</div>
                   <div className="divide-y divide-border">
                     <Field
-                      label="配置"
-                      desc="技能 / MCP / 连接器 / 记忆 / 设置"
+                      label={t("配置")}
+                      desc={t("技能 / MCP / 连接器 / 记忆 / 设置")}
                       checked={opt.config}
                       onChange={(v) => setOpt((o) => ({ ...o, config: v }))}
                     />
                     <Field
-                      label="插件缓存"
-                      desc="新机器免重新下载，体积较大"
+                      label={t("插件缓存")}
+                      desc={t("新机器免重新下载，体积较大")}
                       checked={opt.plugins}
                       onChange={(v) => setOpt((o) => ({ ...o, plugins: v }))}
                     />
                     <Field
-                      label="文件改动历史"
+                      label={t("文件改动历史")}
                       desc="file-history"
                       checked={opt.fileHistory}
                       onChange={(v) => setOpt((o) => ({ ...o, fileHistory: v }))}
                     />
                     <Field
-                      label="工作区快照"
-                      desc={`体积最大（${fmtBytes(scan.extras.workspaceSnapshots.bytes)}）`}
+                      label={t("工作区快照")}
+                      desc={t("体积最大（{p0}）", { p0: (fmtBytes(scan.extras.workspaceSnapshots.bytes)) })}
                       checked={opt.snapshots}
                       onChange={(v) => setOpt((o) => ({ ...o, snapshots: v }))}
                     />
                     <Field
-                      label="账号凭证"
-                      desc="含明文令牌，导入后免登录。别放网盘"
+                      label={t("账号凭证")}
+                      desc={t("含明文令牌，导入后免登录。别放网盘")}
                       checked={opt.credentials}
                       onChange={(v) => setOpt((o) => ({ ...o, credentials: v }))}
                     />
@@ -423,8 +424,8 @@ function ExportPanel() {
               <Card>
                 <CardContent className="space-y-3 p-4">
                   <div className="grid grid-cols-2 gap-2">
-                    <Stat label="工作区" value={String(picked.size)} />
-                    <Stat label="会话" value={String(totalSessions)} />
+                    <Stat label={t("工作区")} value={String(picked.size)} />
+                    <Stat label={t("会话")} value={String(totalSessions)} />
                   </div>
                   <div className="text-xs text-muted-foreground">
                     预计 {fmtBytes(totalBytes)}（附件按实际引用统计，可能更少）
@@ -443,7 +444,7 @@ function ExportPanel() {
                   </Button>
                   {busy ? (
                     <div className="text-center text-xs text-muted-foreground">
-                      正在打包，大包可能要几十秒…
+                      {t("正在打包，大包可能要几十秒…")}
                     </div>
                   ) : null}
                 </CardContent>
@@ -456,7 +457,7 @@ function ExportPanel() {
               <CardContent className="p-4">
                 <div className="flex items-center gap-2 text-sm font-medium">
                   <CheckCircle2 className="size-4 text-emerald-600" />
-                  导出完成
+                  {t("导出完成")}
                 </div>
                 <div className="mt-2 space-y-1 text-xs text-muted-foreground">
                   <div className="break-all font-mono">{result.path}</div>
@@ -464,7 +465,7 @@ function ExportPanel() {
                     {fmtBytes(result.bytes)}（原始 {fmtBytes(result.rawBytes)}）·{" "}
                     {result.workspaces} 个工作区 · {result.sessions} 个会话 ·{" "}
                     {result.blobs} 个附件 · {result.files} 个文件
-                    {result.credentials ? " · 含凭证" : ""}
+                    {result.credentials ? t(" · 含凭证") : ""}
                   </div>
                   {result.skipped.length > 0 ? (
                     <div className="text-amber-600">
@@ -502,9 +503,9 @@ function ImportPanel() {
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const path = await open({
-        title: "选择迁移包",
+        title: t("选择迁移包"),
         multiple: false,
-        filters: [{ name: "迁移包", extensions: ["zip"] }],
+        filters: [{ name: t("迁移包"), extensions: ["zip"] }],
       });
       if (!path || typeof path !== "string") return;
       setZipPath(path);
@@ -578,7 +579,7 @@ function ImportPanel() {
       {!zipPath && !loading ? (
         <Card>
           <CardContent className="p-10 text-center text-sm text-muted-foreground">
-            从另一台机器导出的 zip 包在这里导入。会先比对再让你挑，不会直接改数据。
+            {t("从另一台机器导出的 zip 包在这里导入。会先比对再让你挑，不会直接改数据。")}
           </CardContent>
         </Card>
       ) : null}
@@ -602,10 +603,10 @@ function ImportPanel() {
             <CardContent className="p-4">
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Badge variant="secondary">
-                  {preview.source?.editionLabel ?? preview.source?.edition ?? "未知档位"}
+                  {preview.source?.editionLabel ?? preview.source?.edition ?? t("未知档位")}
                 </Badge>
                 <span className="text-muted-foreground">
-                  来自 {preview.source?.hostname ?? "未知机器"} ·{" "}
+                  来自 {preview.source?.hostname ?? t("未知机器")} ·{" "}
                   {fmtTime(
                     (preview.manifest?.createdAt as number | undefined) ?? undefined,
                   )}
@@ -616,17 +617,17 @@ function ImportPanel() {
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat
-                  label="会话"
-                  value={`${s.sessions.new} 新 / ${s.sessions.existing} 已有`}
+                  label={t("会话")}
+                  value={t("{p0} 新 / {p1} 已有", { p0: (s.sessions.new), p1: (s.sessions.existing) })}
                 />
                 <Stat
-                  label="附件"
-                  value={`缺 ${s.blobs.missing} / 共 ${s.blobs.total}`}
+                  label={t("附件")}
+                  value={t("缺 {p0} / 共 {p1}", { p0: (s.blobs.missing), p1: (s.blobs.total) })}
                 />
-                <Stat label="配置项" value={String(s.config.length)} />
+                <Stat label={t("配置项")} value={String(s.config.length)} />
                 <Stat
-                  label="数据库"
-                  value={s.dbNew > 0 ? `新增 ${s.dbNew} 行` : "无新增"}
+                  label={t("数据库")}
+                  value={s.dbNew > 0 ? t("新增 {p0} 行", { p0: (s.dbNew) }) : t("无新增")}
                 />
               </div>
               {s.credentials ? (
@@ -635,7 +636,7 @@ function ImportPanel() {
                   <span className="font-mono">
                     {String(s.credentials.uid ?? "").slice(0, 8)}
                   </span>
-                  {s.credentials.hasAccessToken ? "（含 accessToken）" : ""}
+                  {s.credentials.hasAccessToken ? t("（含 accessToken）") : ""}
                 </div>
               ) : null}
             </CardContent>
@@ -679,11 +680,11 @@ function ImportPanel() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span className="truncate" title={x.title}>
-                            {x.title || "(未命名会话)"}
+                            {x.title || t("(未命名会话)")}
                           </span>
                           {x.exists ? (
                             <Badge variant="outline" className="shrink-0 text-[10px]">
-                              已有
+                              {t("已有")}
                             </Badge>
                           ) : null}
                         </div>
@@ -701,29 +702,29 @@ function ImportPanel() {
             <div className="space-y-3">
               <Card>
                 <CardContent className="p-4">
-                  <div className="mb-1 text-sm font-medium">导入选项</div>
+                  <div className="mb-1 text-sm font-medium">{t("导入选项")}</div>
                   <div className="divide-y divide-border">
                     <Field
-                      label="配置"
-                      desc={`${s.config.length} 类，逐文件补缺、JSON 递归合并（本地已有的键保留）`}
+                      label={t("配置")}
+                      desc={t("{p0} 类，逐文件补缺、JSON 递归合并（本地已有的键保留）", { p0: (s.config.length) })}
                       checked={opt.config}
                       onChange={(v) => setOpt((o) => ({ ...o, config: v }))}
                     />
                     <Field
-                      label="数据库"
-                      desc="会话 / 定时任务 / 工作区索引"
+                      label={t("数据库")}
+                      desc={t("会话 / 定时任务 / 工作区索引")}
                       checked={opt.db}
                       onChange={(v) => setOpt((o) => ({ ...o, db: v }))}
                     />
                     <Field
-                      label="覆盖已存在"
-                      desc="默认关：只补本地缺的，已有的不动"
+                      label={t("覆盖已存在")}
+                      desc={t("默认关：只补本地缺的，已有的不动")}
                       checked={opt.overwrite}
                       onChange={(v) => setOpt((o) => ({ ...o, overwrite: v }))}
                     />
                     <Field
-                      label="写入账号凭证"
-                      desc="会覆盖当前档位的登录状态"
+                      label={t("写入账号凭证")}
+                      desc={t("会覆盖当前档位的登录状态")}
                       checked={opt.credentials}
                       onChange={(v) => setOpt((o) => ({ ...o, credentials: v }))}
                     />
@@ -746,7 +747,7 @@ function ImportPanel() {
                     开始导入
                   </Button>
                   <div className="text-xs text-muted-foreground">
-                    导入前会自动备份将被覆盖的文件。会话会被置为「共享」，换账号也能看到。
+                    {t("导入前会自动备份将被覆盖的文件。会话会被置为「共享」，换账号也能看到。")}
                   </div>
                 </CardContent>
               </Card>
@@ -763,26 +764,26 @@ function ImportPanel() {
                     <AlertTriangle className="size-4 text-amber-600" />
                   )}
                   导入完成
-                  {result.errors.length > 0 ? `（${result.errors.length} 个问题）` : ""}
+                  {result.errors.length > 0 ? t("（{p0} 个问题）", { p0: (result.errors.length) }) : ""}
                 </div>
                 <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   <Stat
-                    label="会话文件"
-                    value={`${result.sessions.files} 个`}
+                    label={t("会话文件")}
+                    value={t("{p0} 个", { p0: (result.sessions.files) })}
                   />
-                  <Stat label="附件" value={`${result.blobs.files} 个`} />
+                  <Stat label={t("附件")} value={t("{p0} 个", { p0: (result.blobs.files) })} />
                   <Stat
-                    label="配置"
-                    value={`新 ${result.config.newFiles} / 合并 ${result.config.mergedLeaves}`}
+                    label={t("配置")}
+                    value={t("新 {p0} / 合并 {p1}", { p0: (result.config.newFiles), p1: (result.config.mergedLeaves) })}
                   />
                   <Stat
-                    label="数据库"
-                    value={`${Object.values(result.db).reduce((n, v) => n + v.inserted, 0)} 行`}
+                    label={t("数据库")}
+                    value={t("{p0} 行", { p0: (Object.values(result.db).reduce((n, v) => n + v.inserted, 0)) })}
                   />
                 </div>
                 <div className="mt-3 space-y-1 text-xs text-muted-foreground">
                   <div className="break-all">
-                    备份：<span className="font-mono">{result.backup.dir}</span>（
+                    {t("备份：")}<span className="font-mono">{result.backup.dir}</span>（
                     {result.backup.files} 个文件，{fmtBytes(result.backup.bytes)}）
                   </div>
                   {result.notes.map((n) => (
@@ -817,9 +818,9 @@ export default function TransferPage() {
 
   const title = (
     <header>
-      <h1 className="text-[28px] font-semibold tracking-tight">迁移</h1>
+      <h1 className="text-[28px] font-semibold tracking-tight">{t("迁移")}</h1>
       <p className="mt-2 text-sm leading-6 text-muted-foreground">
-        把会话与全部配置（技能 / MCP / 连接器 / 记忆 / 定时任务）打包带走，在另一台机器上增量合并进来。
+        {t("把会话与全部配置（技能 / MCP / 连接器 / 记忆 / 定时任务）打包带走，在另一台机器上增量合并进来。")}
       </p>
     </header>
   );
@@ -832,10 +833,10 @@ export default function TransferPage() {
         {title}
         <Alert>
           <AlertDescription>
-            迁移需要在 <span className="font-medium">桌面应用</span> 里使用 —— 打包和导入都要通过系统文件对话框选择迁移包的位置，
+            {t("迁移需要在")} <span className="font-medium">{t("桌面应用")}</span> 里使用 —— 打包和导入都要通过系统文件对话框选择迁移包的位置，
             浏览器做不到。请在另一台机器上装好桌面端，从「迁移」页导出 / 导入。
             <br />
-            只是想在<span className="font-medium">同一台机器的两个账号之间</span>共享会话？那不需要迁移包，
+            {t("只是想在")}<span className="font-medium">{t("同一台机器的两个账号之间")}</span>共享会话？那不需要迁移包，
             用账号管理里的「共享会话」即可（不产生副本）。
           </AlertDescription>
         </Alert>
@@ -852,8 +853,8 @@ export default function TransferPage() {
         onValueChange={(v) => setParams(v === "import" ? { tab: "import" } : {})}
       >
         <TabsList>
-          <TabsTrigger value="export">导出</TabsTrigger>
-          <TabsTrigger value="import">导入</TabsTrigger>
+          <TabsTrigger value="export">{t("导出")}</TabsTrigger>
+          <TabsTrigger value="import">{t("导入")}</TabsTrigger>
         </TabsList>
         <TabsContent value="export" className="mt-4">
           <ExportPanel />

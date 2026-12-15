@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import { Download, FolderOpen, Loader2 } from "lucide-react";
 
@@ -58,7 +59,7 @@ function revealLabel(): string {
   const ua = navigator.userAgent;
   if (ua.includes("Windows")) return "在资源管理器中显示";
   if (ua.includes("Linux")) return "在文件管理器中显示";
-  return "在 Finder 中显示";
+  return t("在 Finder 中显示");
 }
 
 /** 导出账号弹框：多选账号 → 后端导出完整记录（含 token）→ 下载 JSON。 */
@@ -109,7 +110,7 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
         // 桌面端：系统保存对话框选位置 → 后端写入该路径（WKWebView 不支持 `<a download>`）
         const { save } = await import("@tauri-apps/plugin-dialog");
         const path = await save({
-          title: "导出账号",
+          title: t("导出账号"),
           defaultPath: exportFileName(),
           filters: [{ name: "JSON", extensions: ["json"] }],
         });
@@ -129,19 +130,19 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="min-w-0 overflow-x-hidden">
         <DialogHeader>
-          <DialogTitle>导出账号</DialogTitle>
-          <DialogDescription>勾选要导出的账号，导出为 JSON 文件。</DialogDescription>
+          <DialogTitle>{t("导出账号")}</DialogTitle>
+          <DialogDescription>{t("勾选要导出的账号，导出为 JSON 文件。")}</DialogDescription>
         </DialogHeader>
 
         <Alert variant="warning">
-          <AlertTitle>安全提示</AlertTitle>
+          <AlertTitle>{t("安全提示")}</AlertTitle>
           <AlertDescription>
-            导出文件含登录 token，等同密码，请勿上传网盘或发送给他人。
+            {t("导出文件含登录 token，等同密码，请勿上传网盘或发送给他人。")}
           </AlertDescription>
         </Alert>
 
         {accounts.length === 0 ? (
-          <p className="py-4 text-center text-sm text-muted-foreground">暂无账号可导出。</p>
+          <p className="py-4 text-center text-sm text-muted-foreground">{t("暂无账号可导出。")}</p>
         ) : (
           <>
             <div className="flex items-center justify-between text-sm">
@@ -149,7 +150,7 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
                 共 {accounts.length} 个账号，已选 {selected.size} 个
               </span>
               <button type="button" className="text-primary hover:underline" onClick={toggleAll}>
-                {allSelected ? "取消全选" : "全选"}
+                {allSelected ? t("取消全选") : t("全选")}
               </button>
             </div>
             <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
@@ -179,7 +180,7 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
 
         {savedPath && (
           <Alert>
-            <AlertTitle>导出成功</AlertTitle>
+            <AlertTitle>{t("导出成功")}</AlertTitle>
             <AlertDescription className="space-y-2">
               <span className="block break-all font-mono text-xs">{savedPath}</span>
               <Button variant="outline" size="sm" onClick={() => void revealInFinder(savedPath)}>
@@ -192,7 +193,7 @@ export function ExportAccountsDialog({ open, onOpenChange, accounts, onExported 
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-            {savedPath ? "完成" : "取消"}
+            {savedPath ? t("完成") : t("取消")}
           </Button>
           {!savedPath && (
             <Button onClick={doExport} disabled={busy || selected.size === 0}>

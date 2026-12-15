@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 
@@ -58,10 +59,10 @@ export class PageErrorBoundary extends Component<Props, State> {
         <div className="flex w-full max-w-md flex-col items-center">
           <AlertTriangle className="size-10 text-destructive" aria-hidden="true" />
           <h2 className="mt-3 text-lg font-semibold text-foreground">
-            {this.props.label ? `${this.props.label}页面渲染出错` : "页面渲染出错"}
+            {this.props.label ? t("{p0}页面渲染出错", { p0: (this.props.label) }) : t("页面渲染出错")}
           </h2>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            本页遇到了意外的渲染错误。先点「重试」；若反复出现，按 F12 打开控制台把红色堆栈截下来反馈。
+            {t("本页遇到了意外的渲染错误。先点「重试」；若反复出现，按 F12 打开控制台把红色堆栈截下来反馈。")}
           </p>
           <pre className="mt-3 max-h-44 w-full overflow-auto rounded-md bg-muted p-3 text-left text-xs whitespace-pre-wrap text-muted-foreground">
             {String(error.message || error)}
@@ -69,10 +70,10 @@ export class PageErrorBoundary extends Component<Props, State> {
           <div className="mt-4 flex items-center gap-2">
             <Button onClick={this.handleRetry} className="gap-1.5">
               <RotateCcw className="size-4" />
-              重试
+              {t("重试")}
             </Button>
             <Button variant="outline" onClick={this.handleReload}>
-              重新载入界面
+              {t("重新载入界面")}
             </Button>
           </div>
         </div>

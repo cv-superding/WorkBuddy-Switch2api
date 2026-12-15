@@ -79,12 +79,18 @@ export function subscribeLang(fn: () => void): () => void {
  * 取一条文案。字典缺该 key 时返回 key 本身（便于发现漏翻），
  * 不回退到中文 —— 避免英文界面里混进中文。
  */
-export function t(key: string, vars?: Record<string, string | number>): string {
-  const table = DICT[current] || DICT["zh-CN"];
-  let s = table[key] ?? DICT["zh-CN"][key] ?? key;
+export function t(key: string, vars?: Record<string, string | number | null | undefined>): string {
+  let s: string;
+  if (current === "zh-CN") {
+    // 中文：旧式 key（settings.* / nav.*）查表；中文原文 key 直接返回原文
+    s = DICT["zh-CN"][key] ?? key;
+  } else {
+    // 其他语言：本语言 → 英文映射（locales-ui 的 key 是中文原文）→ 旧 zh-CN 表 → key
+    s = (DICT[current] || {})[key] ?? DICT["en"][key] ?? DICT["zh-CN"][key] ?? key;
+  }
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
-      s = s.split(`{${k}}`).join(String(v));
+      s = s.split(`{${k}}`).join(String(v ?? ""));
     }
   }
   return s;

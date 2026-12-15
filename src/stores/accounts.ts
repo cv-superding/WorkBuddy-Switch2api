@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { create } from "zustand";
 import * as api from "@/lib/api";
 import type {
@@ -154,7 +155,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     // 未指定档位：同时扫国内版与国际版，装了哪个客户端就导哪个，都没登录才报错。
     const imported = await api.importLocalAllEditions();
     if (!imported.length) {
-      throw new Error("未读到本机任一版本的登录信息（国内版 / 国际版都未登录或未安装）");
+      throw new Error(t("未读到本机任一版本的登录信息（国内版 / 国际版都未登录或未安装）"));
     }
     await get().reconcileAccounts();
     return imported[0];

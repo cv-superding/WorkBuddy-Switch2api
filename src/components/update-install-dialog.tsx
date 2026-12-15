@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import type { DownloadEvent } from "@tauri-apps/plugin-updater";
@@ -22,7 +23,7 @@ const UPDATE_CHECK_TIMEOUT_MS = 15_000;
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
-      reject(new Error("检查更新超时，请检查网络连接后重试"));
+      reject(new Error(t("检查更新超时，请检查网络连接后重试")));
     }, timeoutMs);
 
     promise.then(resolve, reject).finally(() => window.clearTimeout(timer));
@@ -76,7 +77,7 @@ export function UpdateInstallDialog({
 }: UpdateInstallDialogProps) {
   const [stage, setStage] = useState<UpdateStage>("checking");
   const [error, setError] = useState<string | null>(null);
-  const [targetVersion, setTargetVersion] = useState(update?.latest ?? "新版本");
+  const [targetVersion, setTargetVersion] = useState(update?.latest ?? t("新版本"));
   const [received, setReceived] = useState(0);
   const [total, setTotal] = useState(0);
   const [retry, setRetry] = useState(0);
@@ -94,12 +95,12 @@ export function UpdateInstallDialog({
     setTotal(0);
     setDownloadUrl(null);
     setRestarting(false);
-    setTargetVersion(update?.latest ?? "新版本");
+    setTargetVersion(update?.latest ?? t("新版本"));
 
     async function install() {
       try {
         if (api.isWebui()) {
-          throw new Error("浏览器 webui 模式不能直接安装桌面更新包");
+          throw new Error(t("浏览器 webui 模式不能直接安装桌面更新包"));
         }
 
         const { check } = await import("@tauri-apps/plugin-updater");
@@ -114,7 +115,7 @@ export function UpdateInstallDialog({
         if (cancelled) return;
         if (!candidate) {
           if (update?.hasUpdate) {
-            setError("发现新版本，但 GitHub Release 暂无可用的签名更新包");
+            setError(t("发现新版本，但 GitHub Release 暂无可用的签名更新包"));
             setStage("error");
           } else {
             setStage("latest");
@@ -175,7 +176,7 @@ export function UpdateInstallDialog({
       await api.relaunchApp();
     } catch (e) {
       setRestarting(false);
-      setError(`重启失败：${api.asError(e)}`);
+      setError(t("重启失败：{p0}", { p0: (api.asError(e)) }));
       setStage("error");
     }
   }
@@ -192,7 +193,7 @@ export function UpdateInstallDialog({
         <DialogHeader>
           <DialogTitle>
             {stage === "checking" && "正在检查更新"}
-            {stage === "downloading" && `正在升级到 v${targetVersion}`}
+            {stage === "downloading" && t("正在升级到 v{p0}", { p0: (targetVersion) })}
             {stage === "latest" && "当前已是最新版本"}
             {stage === "success" && "更新已安装"}
             {stage === "error" && "拉取更新失败"}
@@ -209,7 +210,7 @@ export function UpdateInstallDialog({
         {stage === "checking" && (
           <div className="flex items-center gap-2 rounded-md bg-muted/50 p-3 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />
-            正在连接公开 Release 更新源…
+            {t("正在连接公开 Release 更新源…")}
           </div>
         )}
 
@@ -218,7 +219,7 @@ export function UpdateInstallDialog({
             <div className="flex items-center justify-between text-sm">
               <span className="flex items-center gap-2">
                 <Loader2 className="size-4 animate-spin text-primary" />
-                下载更新包
+                {t("下载更新包")}
               </span>
               <span className="font-mono text-xs text-muted-foreground">
                 {percent === null ? "下载中…" : `${percent}%`}
@@ -237,7 +238,7 @@ export function UpdateInstallDialog({
             )}
             {downloadUrl && (
               <div className="border-t pt-2 text-xs">
-                <div className="text-muted-foreground">下载地址（点击可手动下载）</div>
+                <div className="text-muted-foreground">{t("下载地址（点击可手动下载）")}</div>
                 <button
                   type="button"
                   className="mt-1 flex w-full items-start gap-1 break-all text-left text-primary underline-offset-2 hover:underline"
@@ -259,7 +260,7 @@ export function UpdateInstallDialog({
 
         {stage === "error" && (
           <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
-            <p className="text-destructive">{error || "未知更新错误"}</p>
+            <p className="text-destructive">{error || t("未知更新错误")}</p>
             {downloadUrl && (
               <button
                 type="button"
@@ -279,28 +280,28 @@ export function UpdateInstallDialog({
             <>
               <Button variant="outline" onClick={() => void openRelease()}>
                 <ExternalLink />
-                打开 GitHub Release
+                {t("打开 GitHub Release")}
               </Button>
               <Button onClick={() => setRetry((value) => value + 1)}>
                 <RefreshCw />
-                重试
+                {t("重试")}
               </Button>
             </>
           )}
           {stage === "success" && (
             <>
               <Button variant="outline" onClick={() => onOpenChange(false)} disabled={restarting}>
-                立即关闭
+                {t("立即关闭")}
               </Button>
               <Button onClick={() => void restartApp()} disabled={restarting}>
                 {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                {restarting ? "正在重启…" : "立即重启"}
+                {restarting ? t("正在重启…") : t("立即重启")}
               </Button>
             </>
           )}
           {(stage === "latest" || stage === "error") && (
             <Button variant={stage === "error" ? "ghost" : "default"} onClick={() => onOpenChange(false)}>
-              关闭
+              {t("关闭")}
             </Button>
           )}
         </DialogFooter>

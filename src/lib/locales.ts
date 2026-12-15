@@ -6,6 +6,8 @@
  * - 缺 key 时回退到简体中文（中文是源语言，保证不漏内容）。
  */
 
+import { UI_EN } from "./locales-ui";
+
 export type Dict = Record<string, string>;
 
 const zhCN: Dict = {
@@ -627,9 +629,15 @@ const BASE: Record<string, Dict> = {
   ru,
 };
 
-export const DICT: Record<string, Dict> = Object.fromEntries(
-  Object.entries(BASE).map(([lang, table]) => [
-    lang,
-    { ...table, ...(extra[lang] ?? {}), ...(extra2[lang] ?? {}) },
-  ]),
-);
+export const DICT: Record<string, Dict> = (() => {
+  const merged: Record<string, Dict> = Object.fromEntries(
+    Object.entries(BASE).map(([lang, table]) => [
+      lang,
+      { ...table, ...(extra[lang] ?? {}), ...(extra2[lang] ?? {}) },
+    ]),
+  );
+  // 7 个页面/组件的界面文案：key 是中文原文，只有英文映射；
+  // 其他语言缺项时由 t() 回退到英文（见 i18n.ts）。
+  merged.en = { ...merged.en, ...UI_EN };
+  return merged;
+})();

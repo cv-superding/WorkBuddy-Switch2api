@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
@@ -46,12 +47,12 @@ import { cn } from "@/lib/utils";
 
 /** 迁移阶段 → 中文。 */
 const PHASE_LABEL: Record<string, string> = {
-  scan: "统计源目录",
-  copy: "复制文件",
-  verify: "校验副本",
-  link: "建立联接",
-  rollback: "回滚中",
-  done: "完成",
+  scan: t("统计源目录"),
+  copy: t("复制文件"),
+  verify: t("校验副本"),
+  link: t("建立联接"),
+  rollback: t("回滚中"),
+  done: t("完成"),
 };
 
 function ProgressBar({ percent }: { percent: number }) {
@@ -339,11 +340,11 @@ export default function CacheMovePage() {
       setResult(r);
       setStage("done");
       if (r.ok) {
-        toast.success("迁移完成", {
-          description: `${r.moved.length} 个目录已搬到 ${rootsUsed.length > 1 ? `${rootsUsed.length} 个位置` : rootsUsed[0]?.root ?? ""}`,
+        toast.success(t("迁移完成"), {
+          description: t("{p0} 个目录已搬到 {p1}", { p0: (r.moved.length), p1: (rootsUsed.length > 1 ? `${rootsUsed.length} 个位置` : rootsUsed[0]?.root ?? "") }),
         });
       } else {
-        toast.error("迁移未全部完成", { description: "看下面的步骤日志" });
+        toast.error(t("迁移未全部完成"), { description: t("看下面的步骤日志") });
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -363,13 +364,13 @@ export default function CacheMovePage() {
   async function openDir(path: string | null) {
     if (!path) return;
     if (demo) {
-      toast.message("演示模式不打开目录", { description: path });
+      toast.message(t("演示模式不打开目录"), { description: path });
       return;
     }
     try {
       await api.cacheMoveOpen(path);
     } catch (e) {
-      toast.error("打不开这个目录", { description: e instanceof Error ? e.message : String(e) });
+      toast.error(t("打不开这个目录"), { description: e instanceof Error ? e.message : String(e) });
     }
   }
 
@@ -378,7 +379,7 @@ export default function CacheMovePage() {
     setError(null);
     try {
       const r = await api.cacheMoveRollback();
-      toast.success("已回滚", { description: r.restored.length ? `恢复：${r.restored.join("、")}` : "没有需要回滚的条目" });
+      toast.success(t("已回滚"), { description: r.restored.length ? t("恢复：{p0}", { p0: (r.restored.join("、")) }) : t("没有需要回滚的条目") });
       setResult({ ok: true, moved: [], backups: [], logs: r.logs, placed: [] });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -402,20 +403,20 @@ export default function CacheMovePage() {
       const okCount = r.removed.length;
       if (okCount) {
         toast.success(
-          permanent ? `已彻底删除 ${okCount} 个备份` : `${okCount} 个备份已移入回收站`,
+          permanent ? t("已彻底删除 {p0} 个备份", { p0: (okCount) }) : t("{p0} 个备份已移入回收站", { p0: (okCount) }),
           {
             description:
               !permanent && r.removed.length === selected.length
-                ? "想真正腾出空间，右键回收站 → 清空"
+                ? t("想真正腾出空间，右键回收站 → 清空")
                 : r.removed.length === selected.length
-                  ? "空间已经释放了"
-                  : "有没删掉的，看下面的日志",
+                  ? t("空间已经释放了")
+                  : t("有没删掉的，看下面的日志"),
           },
         );
         // 删成功的从选中里去掉，失败的留着方便重试
         setSelected((prev) => prev.filter((p) => !r.removed.includes(p)));
       } else {
-        toast.error("没有删除任何东西", {
+        toast.error(t("没有删除任何东西"), {
           description: r.logs.find((l) => !l.ok)?.message,
         });
       }
@@ -429,12 +430,12 @@ export default function CacheMovePage() {
 
   const header = (
     <header>
-      <h1 className="text-[28px] font-semibold tracking-tight">缓存迁移</h1>
+      <h1 className="text-[28px] font-semibold tracking-tight">{t("缓存迁移")}</h1>
       <p className="mt-2 text-sm leading-6 text-muted-foreground">
         WorkBuddy 把运行数据全放在家目录（国内版{" "}
         <code className="rounded bg-muted px-1 py-0.5">~/.workbuddy</code>、国际版{" "}
         <code className="rounded bg-muted px-1 py-0.5">~/.workbuddy-ai</code>），时间一长能涨到二十多 GB、全压在系统盘。
-        这里把数据搬到别的盘，原路径改建 <span className="font-medium">NTFS 目录联接</span>，客户端完全感知不到，也不需要改任何配置。
+        这里把数据搬到别的盘，原路径改建 <span className="font-medium">{t("NTFS 目录联接")}</span>{t("，客户端完全感知不到，也不需要改任何配置。")}
       </p>
     </header>
   );
@@ -445,7 +446,7 @@ export default function CacheMovePage() {
         {header}
         <Alert className="mt-6">
           <AlertDescription>
-            缓存迁移要在<span className="font-medium">桌面应用</span>里使用 —— 它要跑 robocopy
+            {t("缓存迁移要在")}<span className="font-medium">{t("桌面应用")}</span>里使用 —— 它要跑 robocopy
             复制十几 GB、再调用系统命令建目录联接，浏览器和服务端模式都做不到。
           </AlertDescription>
         </Alert>
@@ -472,7 +473,7 @@ export default function CacheMovePage() {
           <div className="flex items-center justify-between gap-3 border-b border-border/50 px-5 py-3">
             <div className="flex items-center gap-2">
               <HardDrive className="size-4 text-muted-foreground" />
-              <h2 className="text-base font-semibold tracking-tight">当前占用</h2>
+              <h2 className="text-base font-semibold tracking-tight">{t("当前占用")}</h2>
               {plan && (
                 <Badge variant="secondary" className="h-5 border-0 px-1.5 text-[11px]">
                   合计 {plan.totalText} · {plan.totalFiles.toLocaleString("zh-CN")} 个文件
@@ -512,7 +513,7 @@ export default function CacheMovePage() {
                         <span className="break-all">{d.linkTarget ?? "?"}</span>
                       </>
                     ) : (
-                      <span className="break-all">{d.exists ? d.path : "不存在"}</span>
+                      <span className="break-all">{d.exists ? d.path : t("不存在")}</span>
                     )}
                   </div>
                 </div>
@@ -520,17 +521,17 @@ export default function CacheMovePage() {
                   {d.isLink ? (
                     <>
                       <Badge variant="secondary" className="border-0 bg-emerald-50 text-emerald-700">
-                        已是联接
+                        {t("已是联接")}
                       </Badge>
                       <Button
                         variant="ghost"
                         size="sm"
                         className="h-6 px-1.5 text-[11px] font-normal text-muted-foreground"
                         onClick={() => void openDir(d.linkTarget)}
-                        title={`打开数据真正所在的位置：${d.linkTarget ?? ""}`}
+                        title={t("打开数据真正所在的位置：{p0}", { p0: (d.linkTarget ?? "") })}
                       >
                         <FolderOpen className="size-3" />
-                        打开
+                        {t("打开")}
                       </Button>
                     </>
                   ) : d.exists ? (
@@ -539,9 +540,9 @@ export default function CacheMovePage() {
                         <Badge
                           variant="secondary"
                           className="border-0 bg-amber-50 text-amber-700"
-                          title={`${d.heldBy.join(" / ")} 正在运行，占用着这个目录`}
+                          title={t("{p0} 正在运行，占用着这个目录", { p0: (d.heldBy.join(" / ")) })}
                         >
-                          应用中
+                          {t("应用中")}
                         </Badge>
                       )}
                       <span className="text-[13px] tabular-nums">{d.sizeText}</span>
@@ -561,15 +562,15 @@ export default function CacheMovePage() {
           {plans.some((d) => d.isLink) && (
             <div className="border-t border-border/50 bg-muted/25 px-5 py-3">
               <p className="text-[11px] leading-5 text-muted-foreground">
-                <span className="font-medium text-foreground">已经是联接的那几行，原路径不会变。</span>
+                <span className="font-medium text-foreground">{t("已经是联接的那几行，原路径不会变。")}</span>
                 应用自己的「设置 → 系统缓存目录」里显示的仍是原来的家目录路径（例如{" "}
                 <code className="rounded bg-muted px-1">
                   {plans.find((d) => d.isLink)?.path}
                 </code>
                 ），用资源管理器打开也是这个路径 —— 这是正常的，目录联接对程序完全透明，
                 应用压根不知道数据换盘了。
-                <span className="font-medium text-foreground">判断有没有真的搬走，看两处</span>
-                ：这里的状态是「已是联接」并且指向目标盘；应用设置页里那条「磁盘」容量变成了目标盘的容量。
+                <span className="font-medium text-foreground">{t("判断有没有真的搬走，看两处")}</span>
+                {t("：这里的状态是「已是联接」并且指向目标盘；应用设置页里那条「磁盘」容量变成了目标盘的容量。")}
               </p>
             </div>
           )}
@@ -595,11 +596,11 @@ export default function CacheMovePage() {
               {" "}
               {Array.from(new Set(heldSelected.flatMap((d) => d.heldBy))).join(" / ")}{" "}
             </span>
-            再迁移（托盘图标右键 → 退出，窗口关掉不够）。
-            <span className="font-medium">另一个版本不用关</span>；
+            {t("再迁移（托盘图标右键 → 退出，窗口关掉不够）。")}
+            <span className="font-medium">{t("另一个版本不用关")}</span>；
             把被占用的那几行取消勾选，也能立刻开迁。
             <br />
-            被占用：<span className="font-medium">{heldSelected.map((d) => d.label).join("、")}</span>
+            {t("被占用：")}<span className="font-medium">{heldSelected.map((d) => d.label).join("、")}</span>
           </AlertDescription>
         </Alert>
       )}
@@ -608,7 +609,7 @@ export default function CacheMovePage() {
         <Alert>
           <AlertDescription>
             {plan.blocking.map((p) => (p === "WorkBuddyAI.exe" ? "国际版" : "国内版")).join(" / ")}
-            在运行，但不在本次要迁移的目录里 —— <span className="font-medium">不影响，可以直接迁</span>。
+            在运行，但不在本次要迁移的目录里 —— <span className="font-medium">{t("不影响，可以直接迁")}</span>。
           </AlertDescription>
         </Alert>
       )}
@@ -625,21 +626,21 @@ export default function CacheMovePage() {
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardContent className="space-y-4 p-5">
           <div>
-            <h2 className="text-base font-semibold tracking-tight">要迁移的目录与目标位置</h2>
+            <h2 className="text-base font-semibold tracking-tight">{t("要迁移的目录与目标位置")}</h2>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              数据会整份复制过去，原位置只留一个零占用的联接，源数据一个字节都不会删。
-              <span className="font-medium">没勾的目录这次完全不碰</span>；
+              {t("数据会整份复制过去，原位置只留一个零占用的联接，源数据一个字节都不会删。")}
+              <span className="font-medium">{t("没勾的目录这次完全不碰")}</span>；
               国内版和国际版可以分开放到不同的盘，也可以都放同一个文件夹。
               <br />
-              目标目录里若已经有内容（比如上次迁移中途失败留下的半份拷贝），会
-              <span className="font-medium">增量补齐、只补不删</span>
-              —— 不用先手工清空，也不会覆盖掉里面的东西。
+              {t("目标目录里若已经有内容（比如上次迁移中途失败留下的半份拷贝），会")}
+              <span className="font-medium">{t("增量补齐、只补不删")}</span>
+              {t("—— 不用先手工清空，也不会覆盖掉里面的东西。")}
             </p>
           </div>
 
           <div className="space-y-2">
             <Label htmlFor="cache-dest" className="text-[13px]">
-              默认位置
+              {t("默认位置")}
             </Label>
             <Input
               id="cache-dest"
@@ -665,16 +666,16 @@ export default function CacheMovePage() {
                     "rounded-md border border-border/60 px-2 py-1 text-[11px] leading-4 transition-colors hover:bg-muted",
                     d.system && "opacity-60",
                   )}
-                  title={`${d.letter} 可用 ${d.freeText} / 共 ${d.totalText}`}
+                  title={t("{p0} 可用 {p1} / 共 {p2}", { p0: (d.letter), p1: (d.freeText), p2: (d.totalText) })}
                 >
                   {d.letter} 可用 {d.freeText}
-                  {d.system ? "（系统盘）" : ""}
+                  {d.system ? t("（系统盘）") : ""}
                 </button>
               ))}
             </div>
             <p className="text-[11px] leading-4 text-muted-foreground/80">
               下面路径留空的目录都放到这里；填了路径的走各自的。
-              填的是<span className="font-medium">根目录</span>，若末尾已经是该目录名就不会重复拼。
+              填的是<span className="font-medium">{t("根目录")}</span>{t("，若末尾已经是该目录名就不会重复拼。")}
             </p>
           </div>
 
@@ -683,10 +684,10 @@ export default function CacheMovePage() {
             <div className="space-y-2 border-t border-border/50 pt-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Label className="text-[13px]">要迁移哪些</Label>
+                  <Label className="text-[13px]">{t("要迁移哪些")}</Label>
                   <span className="text-[11px] text-muted-foreground">
                     勾了才会动，没勾的这次跳过
-                    {plans.some((d) => d.isLink) && "；已经是联接的目录不在这里列（上面「当前占用」里能看）"}
+                    {plans.some((d) => d.isLink) && t("；已经是联接的目录不在这里列（上面「当前占用」里能看）")}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -705,7 +706,7 @@ export default function CacheMovePage() {
                     onClick={selectAll}
                     disabled={included.length === movable.length}
                   >
-                    全选
+                    {t("全选")}
                   </Button>
                   <Button
                     variant="ghost"
@@ -714,7 +715,7 @@ export default function CacheMovePage() {
                     onClick={selectNone}
                     disabled={included.length === 0}
                   >
-                    全不选
+                    {t("全不选")}
                   </Button>
                 </div>
               </div>
@@ -754,12 +755,12 @@ export default function CacheMovePage() {
                           )}
                         >
                           {!o.on
-                            ? "本次跳过"
+                            ? t("本次跳过")
                             : d.held
-                              ? "应用在跑，先退出"
+                              ? t("应用在跑，先退出")
                               : usingDefault
-                                ? "用默认位置"
-                                : "单独位置"}
+                                ? t("用默认位置")
+                                : t("单独位置")}
                         </span>
                       </div>
 
@@ -770,7 +771,7 @@ export default function CacheMovePage() {
                               value={o.custom}
                               spellCheck={false}
                               onChange={(e) => setRow(d.name, { on: true, custom: e.target.value })}
-                              placeholder={resolved || `填目标根目录，例如 F:${SEP}WorkBuddyAI-Data`}
+                              placeholder={resolved || t("填目标根目录，例如 F:{p0}WorkBuddyAI-Data", { p0: (SEP) })}
                               className="font-mono text-[12px]"
                             />
                             {!usingDefault && (
@@ -780,7 +781,7 @@ export default function CacheMovePage() {
                                 className="h-8 shrink-0 px-2 text-[11px] font-normal text-muted-foreground"
                                 onClick={() => setRow(d.name, { on: true, custom: "" })}
                               >
-                                用默认
+                                {t("用默认")}
                               </Button>
                             )}
                           </div>
@@ -818,7 +819,7 @@ export default function CacheMovePage() {
                 {spaceIssues
                   .map(
                     (s) =>
-                      `${s.letter} 只剩 ${s.free}，装不下要放进去的 ${fmtBytes(s.need)}（建议留 5% 余量）`,
+                      t("{p0} 只剩 {p1}，装不下要放进去的 {p2}（建议留 5% 余量）", { p0: (s.letter), p1: (s.free), p2: (fmtBytes(s.need)) }),
                   )
                   .join("；")}
               </AlertDescription>
@@ -846,12 +847,12 @@ export default function CacheMovePage() {
             </Button>
             <span className="text-xs text-muted-foreground">
               {movable.length === 0
-                ? "所有目录都已经是联接，无需迁移"
+                ? t("所有目录都已经是联接，无需迁移")
                 : included.length === 0
-                  ? "先勾选要迁移的目录"
+                  ? t("先勾选要迁移的目录")
                   : anyHeldSelected
-                    ? `有 ${heldSelected.length} 个目录被应用占用，先退出或取消勾选`
-                    : `将迁移 ${included.length} 个目录 · ${includedText}`}
+                    ? t("有 {p0} 个目录被应用占用，先退出或取消勾选", { p0: (heldSelected.length) })
+                    : t("将迁移 {p0} 个目录 · {p1}", { p0: (included.length), p1: (includedText) })}
             </span>
           </div>
 
@@ -859,7 +860,7 @@ export default function CacheMovePage() {
             <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-muted-foreground">
-                  {progress ? PHASE_LABEL[progress.phase] ?? progress.phase : "准备中"}
+                  {progress ? PHASE_LABEL[progress.phase] ?? progress.phase : t("准备中")}
                   {progress ? ` · ${progress.detail}` : ""}
                 </span>
                 <span className="tabular-nums text-muted-foreground">
@@ -868,7 +869,7 @@ export default function CacheMovePage() {
               </div>
               <ProgressBar percent={progress?.percent ?? 0} />
               <p className="text-[11px] leading-4 text-muted-foreground/80">
-                复制期间请不要打开 WorkBuddy。几十 GB 可能要几分钟。
+                {t("复制期间请不要打开 WorkBuddy。几十 GB 可能要几分钟。")}
               </p>
             </div>
           )}
@@ -880,7 +881,7 @@ export default function CacheMovePage() {
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardContent className="p-5">
             <h2 className="text-base font-semibold tracking-tight">
-              {result.ok ? "迁移结果" : "没有全部完成"}
+              {result.ok ? t("迁移结果") : t("没有全部完成")}
             </h2>
             <div className="mt-2 divide-y divide-border/40">
               {result.logs.map((s, i) => (
@@ -889,16 +890,16 @@ export default function CacheMovePage() {
             </div>
             {result.ok && result.placed.length > 0 && (
               <p className="mt-3 rounded-lg bg-muted/50 p-3 text-xs leading-5 text-muted-foreground">
-                <span className="font-medium text-foreground">怎么确认真的迁好了：</span>
-                往上翻到「当前占用」，被迁的那几行状态会变成
-                <span className="font-medium text-foreground">「已是联接」</span>
+                <span className="font-medium text-foreground">{t("怎么确认真的迁好了：")}</span>
+                {t("往上翻到「当前占用」，被迁的那几行状态会变成")}
+                <span className="font-medium text-foreground">{t("「已是联接」")}</span>
                 并指向目标盘。应用自己的设置页仍会显示原来的家目录路径 ——
                 那是正常的（目录联接对程序透明），但它的「磁盘」容量会变成目标盘的。
               </p>
             )}
             {result.ok && result.backups.length > 0 && (
               <p className="mt-3 rounded-lg bg-muted/50 p-3 text-xs leading-5 text-muted-foreground">
-                源目录没有被删除，只是改名保留了：
+                {t("源目录没有被删除，只是改名保留了：")}
                 <br />
                 {result.backups.map((b) => (
                   <code key={b} className="break-all">
@@ -906,7 +907,7 @@ export default function CacheMovePage() {
                   </code>
                 ))}
                 <br />
-                启动一次 WorkBuddy 确认记忆 / 技能 / 会话都在，正常用几天之后再到下面清理，系统盘的空间才会真正释放。
+                {t("启动一次 WorkBuddy 确认记忆 / 技能 / 会话都在，正常用几天之后再到下面清理，系统盘的空间才会真正释放。")}
               </p>
             )}
           </CardContent>
@@ -918,7 +919,7 @@ export default function CacheMovePage() {
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardContent className="p-5">
             <div className="flex items-center justify-between gap-3">
-              <h2 className="text-base font-semibold tracking-tight">遗留备份</h2>
+              <h2 className="text-base font-semibold tracking-tight">{t("遗留备份")}</h2>
               <div className="flex items-center gap-2">
                 <Button
                   size="sm"
@@ -928,7 +929,7 @@ export default function CacheMovePage() {
                     setCleanupMode("recycle");
                     setCleanupOpen(true);
                   }}
-                  title="整份移入回收站：文件再多也快，删错了还能还原"
+                  title={t("整份移入回收站：文件再多也快，删错了还能还原")}
                 >
                   {cleaning ? (
                     <Loader2 className="size-3.5 animate-spin" />
@@ -946,7 +947,7 @@ export default function CacheMovePage() {
                     setCleanupOpen(true);
                   }}
                   className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  title="不经过回收站直接删除，删掉就找不回来了"
+                  title={t("不经过回收站直接删除，删掉就找不回来了")}
                 >
                   <Trash2 className="size-3.5" />
                   彻底删除（{selected.length}）
@@ -954,9 +955,9 @@ export default function CacheMovePage() {
               </div>
             </div>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              这些是迁移时改名留下的源目录。确认客户端一切正常之后再删。
-              <span className="font-medium">移到回收站</span>：整份移走、快，删错了还能还原，
-              但空间要清空回收站之后才腾出来；<span className="font-medium">彻底删除</span>：不经过回收站、空间立刻释放，但不可还原。
+              {t("这些是迁移时改名留下的源目录。确认客户端一切正常之后再删。")}
+              <span className="font-medium">{t("移到回收站")}</span>：整份移走、快，删错了还能还原，
+              但空间要清空回收站之后才腾出来；<span className="font-medium">{t("彻底删除")}</span>{t("：不经过回收站、空间立刻释放，但不可还原。")}
             </p>
 
             {cleaning && (
@@ -964,8 +965,8 @@ export default function CacheMovePage() {
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>
                     {progress?.phase === "cleanup"
-                      ? `正在删除 · ${progress.detail}`
-                      : "正在移入回收站…（文件多的时候要等一会）"}
+                      ? t("正在删除 · {p0}", { p0: (progress.detail) })
+                      : t("正在移入回收站…（文件多的时候要等一会）")}
                   </span>
                   <span className="tabular-nums">{progress?.percent ?? 0}%</span>
                 </div>
@@ -1004,7 +1005,7 @@ export default function CacheMovePage() {
                 </label>
               ))}
               {backups.length === 0 && (
-                <p className="py-3 text-xs text-muted-foreground">正在读取备份体积…</p>
+                <p className="py-3 text-xs text-muted-foreground">{t("正在读取备份体积…")}</p>
               )}
             </div>
           </CardContent>
@@ -1016,9 +1017,9 @@ export default function CacheMovePage() {
         <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
           <CardContent className="flex items-start justify-between gap-4 p-5">
             <div className="min-w-0">
-              <h2 className="text-base font-semibold tracking-tight">回滚</h2>
+              <h2 className="text-base font-semibold tracking-tight">{t("回滚")}</h2>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                删掉联接、把备份改名回到原位。只在客户端打不开或数据看着不对时用。
+                {t("删掉联接、把备份改名回到原位。只在客户端打不开或数据看着不对时用。")}
               </p>
             </div>
             <Button
@@ -1038,7 +1039,7 @@ export default function CacheMovePage() {
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>确认开始迁移？</DialogTitle>
+            <DialogTitle>{t("确认开始迁移？")}</DialogTitle>
             <DialogDescription>
               先把数据整份复制到目标盘并逐项校验，全部一致之后才会改名 + 建联接。中途任何一步失败都会自动改回原样。
               本次只迁移下面列出的 {included.length} 个目录，其它目录不动。
@@ -1064,7 +1065,7 @@ export default function CacheMovePage() {
                 </div>
               ))}
               <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/50 pt-1 font-medium">
-                <span>合计</span>
+                <span>{t("合计")}</span>
                 <span className="tabular-nums">{includedText}</span>
               </div>
             </div>
@@ -1079,14 +1080,14 @@ export default function CacheMovePage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)}>
-              取消
+              {t("取消")}
             </Button>
             <Button
               onClick={() => void runMigration()}
               disabled={spaceIssues.length > 0 || rootsUsed.some((g) => !g.root)}
             >
               <Play className="size-3.5" />
-              开始迁移
+              {t("开始迁移")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1102,13 +1103,13 @@ export default function CacheMovePage() {
             <DialogDescription>
               {cleanupMode === "permanent" ? (
                 <>
-                  不经过回收站，<span className="font-medium">直接删掉、无法还原</span>，
+                  {t("不经过回收站，")}<span className="font-medium">{t("直接删掉、无法还原")}</span>，
                   但空间立刻释放，不用再去清空回收站。
                 </>
               ) : (
                 <>
-                  会把整个备份目录移入回收站 —— 数据可以从回收站还原，但
-                  <span className="font-medium">清空回收站之后就没得恢复了</span>。
+                  {t("会把整个备份目录移入回收站 —— 数据可以从回收站还原，但")}
+                  <span className="font-medium">{t("清空回收站之后就没得恢复了")}</span>。
                   腾出系统盘空间要靠清空回收站那一步。
                 </>
               )}
@@ -1125,17 +1126,17 @@ export default function CacheMovePage() {
             <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs leading-5 text-destructive">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
               <span>
-                <span className="font-semibold">动手之前先确认：</span>
+                <span className="font-semibold">{t("动手之前先确认：")}</span>
                 客户端能正常打开、记忆与历史会话都在，并且已经正常使用过一段时间。
                 {cleanupMode === "permanent"
-                  ? "这一步不可逆 —— 删掉之后就找不回来了。"
-                  : "这一步可以还原（在回收站里），但清空回收站之后就找不回来了。"}
+                  ? t("这一步不可逆 —— 删掉之后就找不回来了。")
+                  : t("这一步可以还原（在回收站里），但清空回收站之后就找不回来了。")}
               </span>
             </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCleanupOpen(false)}>
-              取消
+              {t("取消")}
             </Button>
             <Button variant="destructive" onClick={() => void doCleanup()} disabled={busy}>
               {cleanupMode === "permanent" ? (

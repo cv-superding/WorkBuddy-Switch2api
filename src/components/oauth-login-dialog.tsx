@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import { ExternalLink } from "lucide-react";
 
@@ -62,7 +63,7 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
             await reconcileAccounts();
             if (!cancelled) setResult(res.result);
           } else if (!cancelled) {
-            setError(res.error || "登录失败");
+            setError(res.error || t("登录失败"));
           }
           if (timer !== undefined) window.clearInterval(timer);
           return;
@@ -112,7 +113,7 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
         {!loginId && !result && (
           <div className="space-y-3">
             <Button onClick={start} disabled={busy} className="w-full">
-              {busy ? "正在发起登录…" : `开始扫码登录（${targetLabel}）`}
+              {busy ? t("正在发起登录…") : t("开始扫码登录（{p0}）", { p0: (targetLabel) })}
             </Button>
           </div>
         )}
@@ -140,7 +141,7 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
               </AlertDescription>
             </Alert>
             <p className="text-sm text-muted-foreground">
-              正在等待扫码授权，请在浏览器完成操作…
+              {t("正在等待扫码授权，请在浏览器完成操作…")}
             </p>
           </div>
         )}
@@ -161,10 +162,10 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
+            {t("关闭")}
           </Button>
           {result && (
-            <Button onClick={() => onOpenChange(false)}>完成</Button>
+            <Button onClick={() => onOpenChange(false)}>{t("完成")}</Button>
           )}
         </DialogFooter>
       </DialogContent>

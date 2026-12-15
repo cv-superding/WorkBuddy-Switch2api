@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, Folder, Loader2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -115,7 +116,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   async function doSwitch() {
     if (!account) return;
     setBusy(true);
-    setProgress("正在切换账号…");
+    setProgress(t("正在切换账号…"));
     setError("");
     try {
       // 国际版与国内版各有独立的会话库，两条路径都支持共享/复制
@@ -125,17 +126,17 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         shareSessions,
         copySessionIds: copySessions ? [...selected] : undefined,
       });
-      const nickname = account.nickname || account.email || account.uid || "该账号";
+      const nickname = account.nickname || account.email || account.uid || t("该账号");
       const parts: string[] = [];
       const shared = res.sessionShare?.shared;
       if (typeof shared === "number" && shared > 0) {
-        parts.push(`已把 ${shared} 个会话设为多账号共享`);
+        parts.push(t("已把 {p0} 个会话设为多账号共享", { p0: (shared) }));
       }
       // 新版客户端的「分组」按账号隔离，会话共享后必须把分组归属一起带到目标账号，
       // 否则切号后分组整体不可见。会话保持无主，所以切到哪个号都能接着看。
       const spaces = res.sessionShare?.spacesReassigned;
       if (typeof spaces === "number" && spaces > 0) {
-        parts.push(`${spaces} 个分组已跟到当前账号`);
+        parts.push(t("{p0} 个分组已跟到当前账号", { p0: (spaces) }));
       }
       if (res.sessionCopy?.copied.length) {
         const copied = res.sessionCopy.copied;
@@ -145,14 +146,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         const missing = copied.reduce((n, c) => n + (c.side?.blobsMissing ?? 0), 0);
         parts.push(
           sideFiles > 0
-            ? `已复制 ${copied.length} 个会话（含 ${sideFiles} 个附属文件）`
-            : `已复制 ${copied.length} 个会话`,
+            ? t("已复制 {p0} 个会话（含 {p1} 个附属文件）", { p0: (copied.length), p1: (sideFiles) })
+            : t("已复制 {p0} 个会话", { p0: (copied.length) }),
         );
-        if (missing > 0) parts.push(`${missing} 个附件在本地找不到`);
+        if (missing > 0) parts.push(t("{p0} 个附件在本地找不到", { p0: (missing) }));
       }
-      if (res.backup) parts.push(`备份: ${res.backup}`);
-      toast.success(`已切换至「${nickname}」`, {
-        description: parts.length ? parts.join("；") : "WorkBuddy 已重启为目标账号。",
+      if (res.backup) parts.push(t("备份: {p0}", { p0: (res.backup) }));
+      toast.success(t("已切换至「{p0}」", { p0: (nickname) }), {
+        description: parts.length ? parts.join("；") : t("WorkBuddy 已重启为目标账号。"),
       });
       onOpenChange(false);
       onDone?.();
@@ -177,7 +178,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   /** 权限自检：确认完全磁盘访问是否生效。 */
   const [permCheck, setPermCheck] = useState<string | null>(null);
   async function runPermissionCheck() {
-    setPermCheck("检测中…");
+    setPermCheck(t("检测中…"));
     try {
       const res = await api.checkAuthPermission();
       setPermCheck(res.ok ? `✓ ${res.message}` : `✗ ${res.error}（${res.dir}）`);
@@ -196,7 +197,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         const res = await api.checkAuthPermission();
         if (res.ok) {
           if (!cancelled) {
-            setPermCheck("✓ 授权成功，可以重新切换了");
+            setPermCheck(t("✓ 授权成功，可以重新切换了"));
             setError("");
           }
           return;
@@ -218,14 +219,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const isIntlAccount = account?.edition === "international";
   const sessionsEmpty = !loadingSessions && sessions.length === 0;
   const copyHint = loadingSessions
-    ? "正在加载会话…"
+    ? t("正在加载会话…")
     : error && sessionsEmpty
-      ? "无法加载会话列表，暂不能复制"
+      ? t("无法加载会话列表，暂不能复制")
       : sessionsEmpty
         ? currentUid
-          ? "当前账号暂无会话，无法复制"
-          : "未检测到当前登录账号，无法列出会话"
-        : "将当前账号勾选的会话以新 id 复制给目标账号（云端归属目标）";
+          ? t("当前账号暂无会话，无法复制")
+          : t("未检测到当前登录账号，无法列出会话")
+        : t("将当前账号勾选的会话以新 id 复制给目标账号（云端归属目标）");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -234,19 +235,19 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         className="flex max-h-[min(90vh,calc(100vh-2rem))] min-w-0 flex-col overflow-hidden"
       >
         <DialogHeader className="shrink-0">
-          <DialogTitle>切换到「{account?.nickname || account?.email || account?.uid || "该账号"}」</DialogTitle>
+          <DialogTitle>切换到「{account?.nickname || account?.email || account?.uid || t("该账号")}」</DialogTitle>
           <DialogDescription>
             切换会关闭并重启 {isIntlAccount ? "WorkBuddy AI" : "WorkBuddy"}，认证文件将写入目标账号。
-            会话共享 / 复制作用于{isIntlAccount ? "国际版" : "国内版"}自己的会话库。
+            会话共享 / 复制作用于{isIntlAccount ? t("国际版") : t("国内版")}自己的会话库。
           </DialogDescription>
         </DialogHeader>
 
         {busy && (
           <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 rounded-lg bg-background/85 backdrop-blur-sm">
             <Loader2 className="size-8 animate-spin text-primary" />
-            <p className="text-sm font-medium">{progress || "正在切换账号…"}</p>
+            <p className="text-sm font-medium">{progress || t("正在切换账号…")}</p>
             <p className="max-w-xs text-center text-xs text-muted-foreground">
-              正在处理中，请勿关闭窗口
+              {t("正在处理中，请勿关闭窗口")}
             </p>
           </div>
         )}
@@ -254,12 +255,12 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <div className="min-h-0 space-y-3 overflow-x-hidden overflow-y-auto">
           <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2.5">
             <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium">共享全部会话（推荐）</div>
+              <div className="text-sm font-medium">{t("共享全部会话（推荐）")}</div>
               <div className="text-xs text-muted-foreground">
-                把会话归属清空，切换后每个账号都能看到同一份，切换回来还能接着聊。
+                {t("把会话归属清空，切换后每个账号都能看到同一份，切换回来还能接着聊。")}
               </div>
               <div className="text-xs text-muted-foreground">
-                不新增任何副本，可以放心每次切换都开。
+                {t("不新增任何副本，可以放心每次切换都开。")}
               </div>
             </div>
             <Switch checked={shareSessions} onCheckedChange={setShareSessions} disabled={busy} />
@@ -267,7 +268,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
           <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2.5">
             <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium">复制会话到目标账号</div>
+              <div className="text-sm font-medium">{t("复制会话到目标账号")}</div>
               <div
                 className={
                   sessionsEmpty
@@ -291,11 +292,11 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               <div className="max-h-[min(20rem,45vh)] overflow-y-auto pr-1">
                 {loadingSessions ? (
                   <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-                    <Loader2 className="animate-spin" /> 加载会话…
+                    <Loader2 className="animate-spin" /> {t("加载会话…")}
                   </div>
                 ) : sessions.length === 0 ? (
                   <p className="py-4 text-center text-sm text-muted-foreground">
-                    {currentUid ? "当前账号暂无会话" : "未检测到当前登录账号，无法列出会话"}
+                    {currentUid ? t("当前账号暂无会话") : t("未检测到当前登录账号，无法列出会话")}
                   </p>
                 ) : (
                   buildSessionTree(sessions).map((kind) => {
@@ -308,14 +309,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                             allOn={kindSel.allOn}
                             someOn={kindSel.someOn}
                             onChange={() => toggleFolder(kind.sessions.map((s) => s.id))}
-                            ariaLabel={`选择${kind.label}`}
+                            ariaLabel={t("选择{p0}", { p0: (kind.label) })}
                           />
                           <button
                             type="button"
                             className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-accent/50"
                             onClick={() => toggleExpanded(kind.key)}
                             aria-expanded={kindOpen}
-                            aria-label={`${kindOpen ? "折叠" : "展开"}${kind.label}`}
+                            aria-label={`${kindOpen ? t("折叠") : t("展开")}${kind.label}`}
                           >
                             <span className="min-w-0 flex-1 truncate text-sm font-medium">
                               {kind.label}
@@ -351,14 +352,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                                     allOn={folderSel.allOn}
                                     someOn={folderSel.someOn}
                                     onChange={() => toggleFolder(folder.sessions.map((s) => s.id))}
-                                    ariaLabel={`选择文件夹 ${folder.label}`}
+                                    ariaLabel={t("选择文件夹 {p0}", { p0: (folder.label) })}
                                   />
                                   <button
                                     type="button"
                                     className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-accent/50"
                                     onClick={() => toggleExpanded(folder.key)}
                                     aria-expanded={folderOpen}
-                                    aria-label={`${folderOpen ? "折叠" : "展开"}文件夹 ${folder.label}`}
+                                    aria-label={t("{p0}文件夹 {p1}", { p0: (folderOpen ? t("折叠") : t("展开")), p1: (folder.label) })}
                                   >
                                     <Folder className="size-3.5 shrink-0 text-muted-foreground" />
                                     <span className="min-w-0 flex-1 truncate text-sm">
@@ -399,30 +400,30 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                 {needsPermission && (
                   <div className="mt-2 space-y-2">
                     <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
-                      <p className="mb-1 font-medium text-foreground">如何授权（只需 3 步）：</p>
+                      <p className="mb-1 font-medium text-foreground">{t("如何授权（只需 3 步）：")}</p>
                       <ol className="list-decimal space-y-1 pl-4">
-                        <li>点击下方「打开完全磁盘访问」</li>
+                        <li>{t("点击下方「打开完全磁盘访问」")}</li>
                         <li>
-                          把 <b>workbuddy-switch.app</b> 从 Finder 拖进面板列表（即使没提示框也直接拖），
+                          {t("把")} <b>workbuddy-switch.app</b> 从 Finder 拖进面板列表（即使没提示框也直接拖），
                           打开它的开关
                         </li>
-                        <li>授权后这里会自动检测到，无需其他操作</li>
+                        <li>{t("授权后这里会自动检测到，无需其他操作")}</li>
                       </ol>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <Button variant="outline" size="sm" onClick={openPermissionSettings}>
                         <ExternalLink />
-                        打开完全磁盘访问
+                        {t("打开完全磁盘访问")}
                       </Button>
                       <Button
                         variant="outline"
                         size="sm"
                         onClick={() => void api.revealAppInFinder()}
                       >
-                        在 Finder 中显示
+                        {t("在 Finder 中显示")}
                       </Button>
                       <Button variant="secondary" size="sm" onClick={runPermissionCheck}>
-                        立即检测
+                        {t("立即检测")}
                       </Button>
                     </div>
                   </div>
@@ -435,10 +436,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
         <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-            取消
+            {t("取消")}
           </Button>
           <Button onClick={doSwitch} disabled={busy || (copySessions && copyCount === 0)}>
-            {busy ? "切换中…" : "确认切换"}
+            {busy ? t("切换中…") : t("确认切换")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -512,7 +513,7 @@ function SessionPickRow({
       </span>
       {session.hasHistory && (
         <Badge variant="outline" className="shrink-0 text-[10px]">
-          有正文
+          {t("有正文")}
         </Badge>
       )}
     </label>
@@ -522,7 +523,7 @@ function SessionPickRow({
 /** WorkBuddy 侧栏文件夹名：cwd 最后一段。 */
 function sessionFolderLabel(cwd: string): string {
   const normalized = cwd.trim().replace(/[\\/]+$/, "");
-  if (!normalized) return "未分组";
+  if (!normalized) return t("未分组");
   const parts = normalized.split(/[\\/]/);
   return parts[parts.length - 1] || normalized;
 }
@@ -554,13 +555,13 @@ function buildSessionTree(sessions: Session[]): KindGroup[] {
   const spaces = sessions.filter((s) => !s.isPlayground);
   const groups: KindGroup[] = [];
   if (tasks.length > 0) {
-    groups.push({ key: "task", label: "任务", count: tasks.length, sessions: tasks });
+    groups.push({ key: "task", label: t("任务"), count: tasks.length, sessions: tasks });
   }
   if (spaces.length > 0) {
     const folders = groupSessionsByFolder(spaces);
     groups.push({
       key: "space",
-      label: "空间",
+      label: t("空间"),
       count: folders.length,
       sessions: spaces,
       folders,
