@@ -41,8 +41,11 @@ const EXTRA_DIRS: [(&str, &str); 1] = [(".workbuddy-key-fallback", "凭据回退
 /// 备份目录名后缀标记。
 const BACKUP_MARK: &str = ".moved-";
 
-/// 迁移期间必须退出的进程（这两个才是这些目录的持有者）。
-const BLOCKING_IMAGES: [&str; 2] = ["WorkBuddy.exe", "WorkBuddyAI.exe"];
+/// 迁移期间必须退出的进程（这些才是这些目录的持有者）。
+///
+/// 5.13.1 起国内版主进程改名 `WorkBuddy-app.exe`（`WorkBuddy.exe` 只是启动器）——
+/// 两边都列上：升级前是旧名、升级后是新名。
+const BLOCKING_IMAGES: [&str; 3] = ["WorkBuddy.exe", "WorkBuddy-app.exe", "WorkBuddyAI.exe"];
 
 /// 每个数据目录的持有者进程映像名。
 ///
@@ -53,7 +56,7 @@ const BLOCKING_IMAGES: [&str; 2] = ["WorkBuddy.exe", "WorkBuddyAI.exe"];
 /// 唯一会写 `.workbuddy-ai` 的是 `WorkBuddyAI.exe`。
 fn holders_of(dir_name: &str) -> &'static [&'static str] {
     match dir_name {
-        ".workbuddy" => &["WorkBuddy.exe"],
+        ".workbuddy" => &["WorkBuddy.exe", "WorkBuddy-app.exe"],
         ".workbuddy-ai" => &["WorkBuddyAI.exe"],
         // 凭据回退目录等 EXTRA_DIRS：两个客户端都可能碰，保守起见都算持有者。
         _ => &BLOCKING_IMAGES,
@@ -1806,7 +1809,11 @@ mod tests {
     fn holders_are_scoped_per_directory() {
         let cn = holders_of(".workbuddy");
         let ai = holders_of(".workbuddy-ai");
-        assert_eq!(cn, ["WorkBuddy.exe"], "国内版目录的持有者只能是 WorkBuddy.exe");
+        assert_eq!(
+            cn,
+            ["WorkBuddy.exe", "WorkBuddy-app.exe"],
+            "国内版目录的持有者：启动器 + 5.13.1 起的主进程（WorkBuddy-app.exe）"
+        );
         assert_eq!(
             ai,
             ["WorkBuddyAI.exe"],
@@ -1817,8 +1824,8 @@ mod tests {
             !cn.iter().any(|i| ai.contains(i)),
             "两个版本的持有者不能重叠"
         );
-        // 未知目录保守处理：两个都算持有者
-        assert_eq!(holders_of(".workbuddy-key-fallback").len(), 2);
+        // 未知目录保守处理：BLOCKING_IMAGES 全部
+        assert_eq!(holders_of(".workbuddy-key-fallback").len(), 3);
     }
 
     /// 迁移目标与「挡路进程」的对应关系要能算对：
@@ -1841,10 +1848,15 @@ mod tests {
             pick(&[".workbuddy-ai"], &["WorkBuddy.exe", "WorkBuddyAI.exe"]),
             vec!["WorkBuddyAI.exe".to_string()]
         );
-        // 只迁国内版 → 只该拦 WorkBuddy.exe
+        // 只迁国内版 → 该拦国内版进程（启动器 + 5.13.1 的 -app 主进程）
         assert_eq!(
             pick(&[".workbuddy"], &["WorkBuddy.exe", "WorkBuddyAI.exe"]),
             vec!["WorkBuddy.exe".to_string()]
+        );
+        assert_eq!(
+            pick(&[".workbuddy"], &["WorkBuddy-app.exe", "WorkBuddyAI.exe"]),
+            vec!["WorkBuddy-app.exe".to_string()],
+            "只跑新主进程也必须被认出来"
         );
         // 国内版在跑、这次只迁国际版且国际版没开 → 一个都不拦，可以迁
         assert!(pick(&[".workbuddy-ai"], &["WorkBuddy.exe"]).is_empty());
