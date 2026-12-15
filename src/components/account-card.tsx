@@ -20,12 +20,12 @@ import { demoModeEnabled } from "@/lib/demo-mode";
 import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type TravelStatus } from "@/lib/types";
 
 const AVATAR_TONES = [
-  "bg-emerald-100 text-emerald-800",
-  "bg-violet-100 text-violet-800",
-  "bg-sky-100 text-sky-800",
-  "bg-amber-100 text-amber-800",
-  "bg-rose-100 text-rose-800",
-  "bg-teal-100 text-teal-800",
+  "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300",
+  "bg-violet-500/15 text-violet-800 dark:text-violet-300",
+  "bg-sky-500/15 text-sky-800 dark:text-sky-300",
+  "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  "bg-rose-500/15 text-rose-800 dark:text-rose-300",
+  "bg-teal-500/15 text-teal-800 dark:text-teal-300",
 ] as const;
 
 function avatarTone(name: string) {
@@ -97,7 +97,7 @@ function cleanErrorMessage(message: string | null | undefined): string {
 
 function expiryClass(expired: boolean, expiringSoon: boolean): string {
   if (expired) return "text-destructive";
-  if (expiringSoon) return "text-orange-600";
+  if (expiringSoon) return "font-medium text-orange-700 dark:text-orange-300";
   return "text-muted-foreground";
 }
 
@@ -243,7 +243,7 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
       aria-label={title}
       title={title}
       className={cn(
-        "inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/10 px-2.5 text-primary shadow-[inset_0_1px_0_rgba(255,255,255,.8)]",
+        "inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/10 px-2.5 text-primary",
         compact ? "h-7 text-xs" : "h-9",
       )}
     >
@@ -267,16 +267,6 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
-  /** 弹窗内展示还有剩余的资源包（已用完的隐藏），按到期时间升序 */
-  const allResources = (credit?.resources ?? [])
-    .filter((resource) => resource.remaining > 0)
-    .map((resource, index) => ({ resource, index }))
-    .sort((left, right) => {
-      const leftExpiry = left.resource.expireAt ?? Number.POSITIVE_INFINITY;
-      const rightExpiry = right.resource.expireAt ?? Number.POSITIVE_INFINITY;
-      return leftExpiry === rightExpiry ? left.index - right.index : leftExpiry - rightExpiry;
-    })
-    .map(({ resource }) => resource);
 
   const activeProductCount = [workbuddyActive, codebuddyCliActive, codebuddyCnIdeActive].filter(Boolean).length;
   /** 国际版没有签到接口（后端也会短路），这里同步隐藏签到相关 UI。 */
@@ -285,14 +275,16 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
   const statusChips = (
     <>
       {isInternational(account) && (
-        <Badge variant="secondary" className={cn(chipClass, "bg-amber-100 text-amber-800")}>
+        <Badge variant="warning" className={chipClass}>
           {t("国际版")}
         </Badge>
       )}
       {(account.group === "desktop" || account.group === "proxy") && (
         <Badge
           variant="secondary"
-          className={cn(chipClass, account.group === "proxy" ? "bg-sky-100 text-sky-800" : "bg-violet-100 text-violet-800")}
+          className={cn(chipClass, account.group === "proxy"
+            ? "bg-sky-500/10 text-sky-800 dark:text-sky-300"
+            : "bg-violet-500/10 text-violet-800 dark:text-violet-300")}
         >
           {accountGroupLabel(account.group)}
         </Badge>
@@ -321,41 +313,17 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
           <TooltipContent side="top">{t("建议优先使用")}</TooltipContent>
         </Tooltip>
       )}
-      {!compact && activeProductCount >= 2 && <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{activeProductCount} 个工具正在使用</Badge>}
     </>
   );
 
   return (
     <TooltipProvider>
-      <article className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-[0_1px_2px_rgba(15,23,42,.025),0_10px_28px_rgba(15,23,42,.035)] transition-shadow hover:shadow-[0_2px_4px_rgba(15,23,42,.04),0_14px_34px_rgba(15,23,42,.055)]">
-      <header
-        className={cn(
-          "relative flex items-center border-b border-border",
-          compact ? "min-h-[52px] px-3.5 py-1.5" : "min-h-[104px] px-5 py-3",
-          workbuddyActive ? "bg-primary/5" : codebuddyCliActive ? "bg-muted/60" : "bg-muted/30",
-        )}
-      >
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          <div
-            className={cn(
-              "absolute -right-10 -top-16 rounded-full blur-2xl",
-              compact ? "size-20" : "size-24",
-              workbuddyActive ? "bg-primary/15" : codebuddyCliActive ? "bg-muted/50" : "bg-muted/30",
-            )}
-          />
-          {workbuddyActive && (
-            <div className={cn("absolute top-[64%] -translate-y-1/2 opacity-[0.075] saturate-50 grayscale-[10%]", codebuddyCliActive ? "right-[68px] rotate-[8deg]" : "right-5 rotate-[7deg]")}>
-              <WorkBuddyMark size={compact ? 40 : 56} />
-            </div>
-          )}
-          {codebuddyCliActive && (
-            <div className={cn("absolute top-[63%] -translate-y-1/2 opacity-[0.065] saturate-50 grayscale-[18%]", workbuddyActive ? "right-1 -rotate-[8deg]" : "right-5 -rotate-[7deg]")}>
-              <CodeBuddyMark size={compact ? 38 : 54} />
-            </div>
-          )}
-        </div>
-
-        <div className={cn("absolute z-20", compact ? "right-2.5 top-1/2 -translate-y-1/2" : "right-3.5 top-3.5")}>
+      <article className={cn(
+        "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs transition-[border-color,box-shadow] hover:shadow-sm focus-within:ring-2 focus-within:ring-ring/25",
+        workbuddyActive ? "border-primary/45" : "hover:border-input",
+      )}>
+      <header className={cn("relative border-b", compact ? "px-4 py-3" : "px-5 py-4", workbuddyActive && "bg-primary/5")}>
+        <div className={cn("absolute z-20", compact ? "right-3 top-3.5" : "right-3.5 top-3.5")}>
           {demoModeEnabled ? (
             <DemoAction>
               <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={t("管理账号 {p0}", { p0: (name) })} title={t("更多账号操作")}>
@@ -403,10 +371,11 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         </div>
 
         {compact ? (
-          <div className="relative z-10 flex w-full min-w-0 items-center gap-2 pr-10">
-            <h3 className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-5" title={name}>{name}</h3>
-            <div className="hidden shrink-0 items-center gap-1 min-[420px]:flex">{statusChips}</div>
-            <div className="ml-auto flex shrink-0 items-center gap-1">
+          <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2">
+            <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</span>
+            <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
+            <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden">{statusChips}</div>
+            <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8">
               {workbuddyActive ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -487,10 +456,15 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
             </div>
           </div>
         ) : (
-          <div className={cn("relative z-10 flex w-full min-w-0 items-center gap-3", workbuddyActive || codebuddyCliActive ? "pr-[112px]" : "pr-10")}>
-            <div className={cn("flex size-12 shrink-0 items-center justify-center rounded-full text-base font-semibold ring-4 ring-white/65", avatarClass)}>{name.charAt(0).toUpperCase()}</div>
+          <div className="flex min-w-0 items-center gap-3 pr-8">
+            <div aria-hidden className={cn("flex size-11 shrink-0 items-center justify-center rounded-full text-base font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</div>
             <div className="min-w-0 flex-1">
-              <h3 className="truncate text-sm font-semibold leading-5" title={name}>{name}</h3>
+              <div className="flex min-w-0 items-center gap-2">
+                <h3 className="truncate text-[15px] font-semibold leading-5" title={name}>{name}</h3>
+                {activeProductCount >= 2 && (
+                  <Badge variant="success" className={chipClass}>{t("accounts.inUse", { count: activeProductCount })}</Badge>
+                )}
+              </div>
               <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={account.email || account.uid || account.id}>{accountIdentity(account)}</p>
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">{statusChips}</div>
             </div>
@@ -510,44 +484,44 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
           </div>
         ) : (
           <>
-            <div className="flex items-baseline gap-x-3 gap-y-1">
-              <span className="flex items-center gap-1.5">
-                <Sparkles className="size-4 shrink-0 stroke-[1.75] text-muted-foreground" aria-hidden="true" />
-                <strong className={cn("font-semibold leading-none tabular-nums tracking-[-0.025em]", compact ? "text-[20px]" : "text-[22px]")} style={{ fontFamily: '"Bricolage Grotesque Variable", "SF Pro Display", ui-sans-serif, sans-serif' }}>{formatCredits(credit.totalRemaining ?? 0)}</strong>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="flex min-w-0 items-center gap-2">
+                <Sparkles className="size-4 shrink-0 text-primary" aria-hidden />
+                <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{formatCredits(credit.totalRemaining ?? 0)}</strong>
               </span>
-              <span className={cn("text-muted-foreground", compact ? "text-[11px]" : "text-xs")}>{resources.length} 个积分包</span>
-              <div className={cn("ml-auto flex items-center gap-1.5 text-muted-foreground", compact ? "text-[11px]" : "text-xs")} title={expiringAmount > 0 ? t("{p0} 积分将在 7 天内到期", { p0: (formatCredits(expiringAmount)) }) : resources[0]?.expireAt ? t("最近到期 {p0}", { p0: (formatCreditExpiry(resources[0].expireAt).replace(t(" 到期"), "")) }) : t("当前积分长期有效")}>
+              <span className="text-xs text-muted-foreground">{t("accounts.packCount", { count: resources.length })}</span>
+              <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" title={expiringAmount > 0 ? t("{p0} 积分将在 7 天内到期", { p0: (formatCredits(expiringAmount)) }) : resources[0]?.expireAt ? t("最近到期 {p0}", { p0: (formatCreditExpiry(resources[0].expireAt).replace(t(" 到期"), "")) }) : t("当前积分长期有效")}>
                 <Clock3 className="size-3.5 shrink-0" />
                 <span className="whitespace-nowrap tabular-nums">{creditUpdatedAt ? t("{p0} 更新", { p0: (formatCreditUpdatedAt(creditUpdatedAt)) }) : "—"}</span>
               </div>
             </div>
 
-            <div className={cn("text-[11px] font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>{t("近期到期")}</div>
-            <div className={cn(compact ? "mt-1.5 space-y-2" : "mt-2 space-y-2.5")}>
+            <div className={cn("flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>
+              {t("近期到期")}
+              {resources.length > 2 && (
+                <button type="button" className="inline-flex items-center gap-1 rounded-sm py-1 text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60" onClick={() => setResourcesOpen(true)}>
+                  {t("查看全部积分包")}<ArrowRight className="size-3.5" />
+                </button>
+              )}
+            </div>
+            <div className={compact ? "mt-2 space-y-3" : "mt-3 space-y-4"}>
               {visibleResources.length > 0 ? visibleResources.map((resource, index) => {
                 const resourceName = resource.packageName || resource.packageCode || t("积分包");
                 const ratio = resource.total > 0 ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100)) : 0;
                 return (
                   <div key={`${resource.packageCode ?? "resource"}-${resource.expireAt ?? "none"}-${index}`} className="min-w-0" title={t("{p0} · 剩余 {p1} / {p2} · {p3}", { p0: (resourceName), p1: (formatCredits(resource.remaining)), p2: (formatCredits(resource.total)), p3: (formatCreditExpiry(resource.expireAt)) })}>
-                    <div className={cn("grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3", compact ? "text-[11px]" : "text-xs")}>
-                      <span className={cn("rounded-lg bg-muted/80 font-medium tabular-nums text-foreground", compact ? "px-1.5 py-0.5" : "px-2 py-1")}>{formatCredits(resource.remaining)} 积分</span>
+                    <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-xs">
+                      <span className="font-semibold">{t("accounts.points", { amount: formatCredits(resource.remaining) })}</span>
                       <span className="truncate text-muted-foreground">{resourceName}</span>
-                      <span className={cn("whitespace-nowrap tabular-nums", expiryClass(resource.expired, resource.expiringSoon))}>{formatCreditExpiry(resource.expireAt)}</span>
+                      <span className={cn("whitespace-nowrap", expiryClass(resource.expired, resource.expiringSoon))}>{formatCreditExpiry(resource.expireAt)}</span>
                     </div>
-                    <div className={cn("h-1 overflow-hidden rounded-full bg-muted", compact ? "mt-1" : "mt-1.5")} aria-hidden="true">
-                      <div className={cn("h-full rounded-full", resource.expiringSoon || resource.expired ? "bg-orange-500" : "bg-primary")} style={{ width: `${ratio}%` }} />
+                    <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden>
+                      <div className={cn("h-full rounded-full", resource.expired ? "bg-destructive" : resource.expiringSoon ? "bg-orange-500 dark:bg-orange-400" : "bg-primary")} style={{ width: `${ratio}%` }} />
                     </div>
                   </div>
                 );
-              }) : <div className="py-1 text-[11px] text-muted-foreground">{t("暂无可用积分")}</div>}
+              }) : <div className="py-1 text-xs text-muted-foreground">{t("暂无可用积分")}</div>}
             </div>
-
-            {resources.length > 2 && (
-              <button type="button" className={cn("inline-flex w-fit items-center gap-1.5 font-medium text-primary transition-colors hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30", compact ? "mt-2 text-[11px]" : "mt-3 text-xs")} onClick={() => setResourcesOpen(true)}>
-                {t("查看全部积分包")}
-                <ArrowRight className="size-3.5" />
-              </button>
-            )}
           </>
         )}
       </section>
@@ -603,13 +577,13 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("全部积分包")}</DialogTitle>
-            <DialogDescription>{name} · 共 {allResources.length} 个积分包</DialogDescription>
+            <DialogDescription className="wrap-anywhere">{name} · {t("accounts.packCount", { count: resources.length })}</DialogDescription>
           </DialogHeader>
-          {allResources.length === 0 ? (
+          {resources.length === 0 ? (
             <div className="px-1 py-6 text-center text-sm text-muted-foreground">{t("当前没有可展示的资源包。")}</div>
           ) : (
             <div className="max-h-[60vh] min-w-0 overflow-y-auto divide-y divide-border/60">
-              {allResources.map((resource, index) => {
+              {resources.map((resource, index) => {
                 const ratio = resource.total > 0 ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100)) : 0;
                 return (
                   <div key={`${resource.packageCode || resource.packageName || "resource"}-${index}`} className="min-w-0 py-3 first:pt-0 last:pb-0">

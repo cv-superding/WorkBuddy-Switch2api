@@ -15,9 +15,9 @@ import {
 
 import { AccountCard } from "@/components/account-card";
 import { DemoAction } from "@/components/demo-action";
-import { CodeBuddyCnIdeMark, CodeBuddyMark, WorkBuddyMark } from "@/components/product-marks";
+import { CodeBuddyCnIdeMark, CodeBuddyMark, StatusDot, WorkBuddyMark } from "@/components/product-marks";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -685,106 +685,68 @@ export default function AccountsPage() {
     ? codebuddyCnIde.activeAccountName || t("未检测到")
     : t("未安装");
   const codebuddyUsesSettingsEnv = codebuddyCli?.authMode === "settings-env";
+  const products = [
+    {
+      name: "WorkBuddy", Mark: WorkBuddyMark, account: workbuddyCurrentName,
+      active: status?.running, state: status?.running ? t("运行中") : t("未运行"),
+    },
+    {
+      name: "CodeBuddy IDE", Mark: CodeBuddyCnIdeMark, account: cnIdeCurrentName,
+      active: codebuddyCnIde?.installed,
+      state: codebuddyCnIde?.installed ? (codebuddyCnIde.running ? t("运行中") : t("已接入")) : t("未接入"),
+    },
+    {
+      name: "CodeBuddy CLI", Mark: CodeBuddyMark, account: codebuddyCurrentName,
+      active: codebuddyCli?.configured && !codebuddyCli.migrationRequired,
+      state: codebuddyCli?.migrationRequired ? t("需升级") : codebuddyCli?.configured ? t("已接入") : t("未接入"),
+    },
+  ];
+  const edition = editionLabel(editionTab);
   return (
-    <div className="mx-auto w-full max-w-[1180px] px-6 py-8 sm:px-8 sm:py-9">
-      <header className="mb-6">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-[28px] font-semibold tracking-tight">{t("账号管理")}</h1>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              {t("统一管理 WorkBuddy（国内版 / 国际版）、CodeBuddy IDE 与 CodeBuddy CLI 账号、积分和签到状态。")}
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-4 pt-1">
-            <div className="flex items-center gap-2.5">
-              <span className="group relative inline-flex cursor-default">
-                <span
-                  className={
-                    status?.running
-                      ? "inline-flex rounded-[22%] bg-primary p-[2px] shadow-sm shadow-primary/40"
-                      : "inline-flex rounded-[22%] bg-muted-foreground/30 p-[2px]"
-                  }
-                >
-                  <WorkBuddyMark size={28} />
-                </span>
-                <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  WorkBuddy：{status?.running ? t("运行中") : t("未运行")} · 当前账号：{workbuddyCurrentName}
-                </span>
-              </span>
-              <span className="group relative inline-flex cursor-default">
-                <span
-                  className={
-                    codebuddyCnIde?.installed
-                      ? "inline-flex rounded-[22%] bg-primary p-[2px] shadow-sm shadow-primary/40"
-                      : "inline-flex rounded-[22%] bg-muted-foreground/30 p-[2px]"
-                  }
-                >
-                  <CodeBuddyCnIdeMark size={28} />
-                </span>
-                <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  CodeBuddy IDE：{codebuddyCnIde?.installed ? (codebuddyCnIde.running ? t("运行中") : t("已接入")) : t("未接入")} · 当前账号：{cnIdeCurrentName}
-                </span>
-              </span>
-              <span className="group relative inline-flex cursor-default">
-                <span
-                  className={
-                    codebuddyCli?.configured
-                      ? "inline-flex rounded-[22%] bg-primary p-[2px] shadow-sm shadow-primary/40"
-                      : "inline-flex rounded-[22%] bg-muted-foreground/30 p-[2px]"
-                  }
-                >
-                  <CodeBuddyMark size={28} />
-                </span>
-                <span className="pointer-events-none absolute right-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-md bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-lg ring-1 ring-black/5 group-hover:block">
-                  CodeBuddy CLI：{codebuddyCli?.migrationRequired ? t("需升级") : codebuddyCli?.configured ? t("已接入") : t("未接入")} · 当前账号：{codebuddyCurrentName}
-                </span>
-              </span>
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <div className="relative mb-6 overflow-visible rounded-2xl border border-border bg-muted/30 px-5 py-5 shadow-[0_6px_20px_rgba(15,23,42,.025)]">
-        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl">
-          <div className="absolute -right-12 -top-20 size-44 rounded-full border-[28px] border-slate-400/[0.035]" />
-        </div>
-        <div className="relative flex flex-wrap items-center gap-x-5 gap-y-4">
-          <div className="min-w-[190px] flex-1">
-            <h2 className="text-sm font-semibold text-foreground">{t("添加与迁移账号")}</h2>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              {t("当前目标版本：")}<span className="font-medium text-foreground">{editionLabel(editionTab)}</span>
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
+    <div className="mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 md:mb-5">
+        <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">{t("nav.accounts")}</h1>
+        <div className="flex flex-wrap items-center gap-2 max-md:[&_button]:text-[13px]" role="group" aria-label={t("添加与迁移账号")}>
+          <div className="flex items-center gap-0.5 max-sm:order-last">
             <DemoAction>
-              <Button
-                className="h-10 bg-primary px-4 text-primary-foreground shadow-sm hover:bg-primary/90"
-                onClick={() => setOauthOpen(true)}
-              >
-                <QrCode />扫码添加（{editionLabel(editionTab)}）
-              </Button>
-            </DemoAction>
-            <DemoAction>
-              <Button className="h-10 px-4" onClick={onImport} disabled={importing} variant="outline">
-                {importing ? <Loader2 className="animate-spin" /> : <Download />}
-                导入{editionLabel(editionTab)}账号
-              </Button>
-            </DemoAction>
-          </div>
-          <div className="flex items-center gap-1">
-            <DemoAction>
-              <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setImportOpen(true)} title={t("从备份文件导入账号")}>
+              <Button variant="ghost" size="sm" onClick={() => setImportOpen(true)} title={t("从备份文件导入账号")}>
                 <FileUp />{t("导入备份")}
               </Button>
             </DemoAction>
             <DemoAction>
-              <Button variant="ghost" size="sm" className="h-9 px-2.5" onClick={() => setExportOpen(true)} disabled={accounts.length === 0} title="导出账号备份">
+              <Button variant="ghost" size="sm" onClick={() => setExportOpen(true)} disabled={accounts.length === 0} title={t("导出账号")}>
                 <FileDown />{t("导出")}
               </Button>
             </DemoAction>
           </div>
+          <DemoAction>
+            <Button variant="outline" onClick={onImport} disabled={importing}>
+              {importing ? <Loader2 className="animate-spin" /> : <Download />}
+              {t("accounts.import", { edition })}
+            </Button>
+          </DemoAction>
+          <DemoAction>
+            <Button onClick={() => setOauthOpen(true)}>
+              <QrCode />{t("accounts.scan", { edition })}
+            </Button>
+          </DemoAction>
         </div>
-      </div>
+      </header>
+
+      <dl className="mb-5 grid divide-y rounded-xl border bg-card shadow-xs sm:grid-cols-3 sm:divide-x sm:divide-y-0 sm:py-4">
+        {products.map(({ name, Mark, account, active, state }) => (
+          <div key={name} className="flex min-w-0 items-center gap-3 px-4 max-sm:justify-between max-sm:py-2.5 sm:grid sm:grid-cols-[auto_1fr] sm:gap-x-3 sm:gap-y-1 lg:px-5">
+            <dt className="flex shrink-0 items-center gap-2 text-sm font-semibold sm:contents">
+              <span className="row-span-2 inline-flex"><Mark size={30} /></span>
+              <span>{name}</span>
+            </dt>
+            <dd className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+              <span className="inline-flex shrink-0 items-center gap-1.5"><StatusDot on={Boolean(active)} />{state}</span>
+              <span className="truncate border-l pl-2 text-foreground" title={account}>{account}</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -837,56 +799,21 @@ export default function AccountsPage() {
           </AlertDescription>
         </Alert>
       )}
-      <section className="mt-7 min-w-0" aria-labelledby="accounts-list-title">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 id="accounts-list-title" className="text-base font-semibold tracking-tight">{t("账号")}</h2>
-            {/* 档位切换：国内版 / 国际版 是两套独立登录态，分开展示 */}
-            <div
-              role="tablist"
-              aria-label={t("客户端版本")}
-              className="ml-1 inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted/40 p-0.5"
-            >
-              {EDITIONS.map((e) => {
-                const active = editionTab === e.value;
-                return (
-                  <button
-                    key={e.value}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => switchEditionTab(e.value)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                      active
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {t(e.label)}
-                    <span
-                      className={cn(
-                        "rounded-full px-1.5 text-[10px] tabular-nums",
-                        active ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground",
-                      )}
-                    >
-                      {editionCounts[e.value] ?? 0}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <Badge
-              variant="secondary"
-              className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none"
-              aria-label={t("{p0} 个账号", { p0: (editionAccounts.length) })}
-            >
-              {editionAccounts.length}
-            </Badge>
-          </div>
+      <Tabs value={editionTab} onValueChange={switchEditionTab} className="min-w-0 gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList aria-label={t("客户端版本")} className="h-10 gap-1 rounded-lg border bg-muted p-1">
+            {EDITIONS.map(({ value, label }) => (
+              <TabsTrigger key={value} value={value} className="h-8 gap-2 text-[13px] data-[state=active]:font-semibold">
+                {t(label)}
+                <span className={cn("min-w-5 rounded-md px-1.5 text-xs leading-5", editionTab === value && "bg-primary/10 text-primary")}>
+                  {editionCounts[value]}
+                </span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
           <TooltipProvider delayDuration={400}>
-            <div className="ml-auto flex items-center gap-1">
-              <div className="mr-1 flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className={cn("mr-2 flex items-center gap-2", editionTab === "international" && "hidden")}>
                 <label htmlFor="accounts-auto-checkin" className="cursor-pointer text-xs font-medium text-muted-foreground">
                   {t("自动签到")}
                 </label>
@@ -901,7 +828,7 @@ export default function AccountsPage() {
                 </DemoAction>
                 {autoCheckinSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动签到设置")} />}
               </div>
-              <div className="mr-1 flex items-center gap-2.5">
+              <div className={cn("flex items-center gap-2", editionTab === "international" && "hidden")}>
                 <label htmlFor="accounts-auto-travel" className="cursor-pointer text-xs font-medium text-muted-foreground">
                   {t("自动旅行")}
                 </label>
@@ -916,13 +843,13 @@ export default function AccountsPage() {
                 </DemoAction>
                 {autoTravelSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动旅行设置")} />}
               </div>
-              <Separator orientation="vertical" className="mx-2 h-5" />
+              {editionTab !== "international" && <Separator orientation="vertical" className="mx-1 data-[orientation=vertical]:h-5" />}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
-                    variant="ghost"
+                    variant="outline"
                     size="icon"
-                    className={cn("size-9 rounded-lg", compact && "bg-accent text-accent-foreground")}
+                    className="size-8 rounded-lg"
                     onClick={toggleCompact}
                     aria-label={compact ? t("切换为宽松模式") : t("切换为紧凑模式")}
                   >
@@ -936,12 +863,12 @@ export default function AccountsPage() {
                   <span>
                     <DemoAction>
                       <Button
-                        variant="ghost"
+                        variant="outline"
                         size="icon"
-                        className="size-9 rounded-lg"
+                        className="size-8 rounded-lg"
                         disabled={refreshingCredits || checkinAllRunning || editionAccounts.length === 0}
                         onClick={() => void onRefreshCredits()}
-                        aria-label={editionTab === "international" ? "刷新国际版账号积分" : "签到并刷新全部账号积分"}
+                        aria-label={editionTab === "international" ? t("国际版无签到接口，此处只刷新积分") : t("签到并刷新全部账号积分")}
                       >
                         <RefreshCw className={refreshingCredits || checkinAllRunning ? "animate-spin" : undefined} />
                       </Button>
@@ -959,6 +886,7 @@ export default function AccountsPage() {
             </div>
           </TooltipProvider>
         </div>
+        <TabsContent value={editionTab} className="min-w-0 rounded-xl focus-visible:ring-2 focus-visible:ring-ring/50">
         {/* 国际版能力说明：这些限制在后端也有对应的档位门控 */}
         {editionTab === "international" && accounts.length > 0 && (
           <p className="mb-3 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
@@ -969,18 +897,24 @@ export default function AccountsPage() {
           </p>
         )}
         {loading && accounts.length === 0 ? (
-          <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground">
-            <Loader2 className="animate-spin" />
+          <div role="status" className="flex items-center justify-center gap-2 rounded-xl border bg-card py-16 text-sm text-muted-foreground">
+            <Loader2 className="size-5 animate-spin text-primary" />
             {t("加载账号…")}
           </div>
         ) : editionAccounts.length === 0 ? (
-          <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
+          <div className="rounded-xl border border-dashed border-input bg-card px-4 py-14 text-center text-sm leading-6 text-muted-foreground">
+            <WorkBuddyMark size={36} className="mx-auto mb-3 flex" />
             {accounts.length === 0
               ? t("暂无账号。点击上方按钮导入本机账号或扫码登录。")
               : t("暂无{p0}账号。切换上方版本标签查看另一版本，或点击「导入{p1}账号」/「OAuth 扫码添加」。", { p0: (editionLabel(editionTab)), p1: (editionLabel(editionTab)) })}
           </div>
         ) : (
-          <div className={cn("grid min-w-0 items-start gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
+          <div className={cn(
+            "grid min-w-0 gap-3 md:gap-4",
+            compact
+              ? "grid-cols-[repeat(auto-fit,minmax(min(100%,292px),1fr))]"
+              : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]",
+          )}>
             {orderedAccounts.map((a) => (
               <AccountCard
                 key={a.id}
@@ -1013,7 +947,8 @@ export default function AccountsPage() {
             ))}
           </div>
         )}
-      </section>
+        </TabsContent>
+      </Tabs>
 
       <OAuthLoginDialog open={oauthOpen} onOpenChange={setOauthOpen} edition={editionTab} />
       <ExportAccountsDialog

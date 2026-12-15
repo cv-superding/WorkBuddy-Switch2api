@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation } from "react-router-dom";
-import { ArrowLeftRight, ArrowUp, Globe, HardDrive, MessagesSquare, Network, Settings, ShieldCheck, Sparkles, User } from "lucide-react";
+import { ArrowLeftRight, ArrowUp, ChartColumn, Globe, HardDrive, Menu, Network, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import * as api from "@/lib/api";
@@ -63,62 +63,63 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
 
   return (
     <>
-      <section className="mt-auto border-t border-sidebar-border px-2 pt-3 text-xs">
-        <div className="flex items-center gap-2 text-[13px] text-sidebar-foreground">
-          <StatusDot on={Boolean(running)} />
-          <span className="min-w-0 flex-1 truncate" title={currentLabel}>{currentLabel}</span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <span className="text-sidebar-foreground/50">v{version || "?"}</span>
-            {hasUpdate && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    size="icon"
-                    className="size-5 rounded-full p-0"
-                    aria-label={t("app.update")}
-                    onClick={() => setDialogOpen(true)}
-                  >
-                    <ArrowUp className="size-3" strokeWidth={2.5} aria-hidden="true" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top">{t("app.update")}</TooltipContent>
-              </Tooltip>
-            )}
-          </div>
+      <section className="mt-3 flex items-center gap-2 border-t border-sidebar-border px-2 pt-4 sm:max-[900px]:flex-col short-window:mt-2 short-window:pt-2" title={`${currentLabel} · v${version || "?"}`}>
+        <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full bg-sidebar-accent text-sm font-semibold text-sidebar-primary" aria-hidden>
+          {Array.from(currentLabel)[0]?.toUpperCase()}
+          <StatusDot on={Boolean(running)} className="absolute right-0 bottom-0 size-2 ring-2 ring-sidebar" />
+        </span>
+        <div className="min-w-0 flex-1 sm:max-[900px]:sr-only">
+          <div className="truncate text-[13px] font-medium">{currentLabel}</div>
+          <div className="text-xs text-muted-foreground tabular-nums">v{version || "?"}</div>
         </div>
+        {hasUpdate && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="outline" size="icon" className="size-7 rounded-lg text-primary" aria-label={t("app.update")} onClick={() => setDialogOpen(true)}>
+                <ArrowUp strokeWidth={2.25} aria-hidden />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top">{t("app.update")}</TooltipContent>
+          </Tooltip>
+        )}
       </section>
-      <UpdateInstallDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
-        update={info}
-      />
+      <UpdateInstallDialog open={dialogOpen} onOpenChange={setDialogOpen} update={info} />
     </>
   );
 }
 
-/** 路由 → 页面名，用于错误边界显示「哪个页面崩了」。 */
-const PAGE_LABEL_KEYS: Record<string, string> = {
-  "/": "nav.accounts",
-  "/token-stats": "nav.tokenStats",
-  "/credit-stats": "nav.creditStats",
-  "/api-proxy": "nav.proxyDomestic",
-  "/api-proxy/domestic": "nav.proxyDomestic",
-  "/api-proxy/international": "nav.proxyInternational",
-  "/cache-move": "nav.cacheMove",
-  "/update-guard": "nav.updateGuard",
-  "/settings": "nav.settings",
-};
-
-function pageLabelOf(path: string): string | undefined {
-  const key = PAGE_LABEL_KEYS[path];
-  return key ? t(key) : undefined;
-}
+const NAV_GROUPS = [
+  {
+    title: "nav.workspace",
+    items: [
+      { path: "/", label: "nav.accounts", icon: UsersRound },
+      { path: "/token-stats", label: "nav.tokenStats", icon: ChartColumn },
+      { path: "/credit-stats", label: "nav.creditStats", icon: Sparkles },
+    ],
+  },
+  {
+    title: "nav.services",
+    items: [
+      { path: "/api-proxy/domestic", label: "nav.proxyDomestic", icon: Network },
+      { path: "/api-proxy/international", label: "nav.proxyInternational", icon: Globe },
+    ],
+  },
+  {
+    title: "nav.tools",
+    items: [
+      { path: "/transfer", label: "nav.transfer", icon: ArrowLeftRight },
+      { path: "/cache-move", label: "nav.cacheMove", icon: HardDrive },
+      { path: "/update-guard", label: "nav.updateGuard", icon: ShieldCheck },
+    ],
+  },
+  { title: null, items: [{ path: "/settings", label: "nav.settings", icon: Settings }] },
+];
 
 function Layout() {
   const running = useAccountsStore((s) => s.status?.running);
   const { pathname } = useLocation();
-  const pageLabel = pageLabelOf(pathname);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const page = NAV_GROUPS.flatMap((group) => group.items).find((item) => item.path === pathname);
   useLang(); // 语言切换时整棵树重渲染
   const hasUnifiedTitleBar =
     api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
@@ -126,164 +127,60 @@ function Layout() {
   useWorkbuddyStatusRefresh();
 
   return (
-    <div className="flex h-screen min-h-0 overflow-hidden bg-background">
-      {hasUnifiedTitleBar ? (
-        <div
-          data-tauri-drag-region
-          className="fixed inset-x-0 top-0 z-50 h-8"
-          aria-hidden="true"
-        />
-      ) : null}
+    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">
+      {hasUnifiedTitleBar && <div data-tauri-drag-region className="fixed inset-x-0 top-0 z-50 h-8" aria-hidden />}
       <aside
         className={cn(
-          "flex min-h-0 w-[220px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 pb-4",
-          hasUnifiedTitleBar ? "pt-20" : "pt-4",
+          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2 sm:max-[900px]:w-16 sm:max-[900px]:px-2 min-[900px]:w-[192px] min-[1100px]:w-[214px]",
+          hasUnifiedTitleBar ? "pt-11" : "sm:pt-5 short-window:pt-2",
         )}
       >
-        <div className="flex items-center gap-2.5 px-1 pb-5">
-          <AppIconMark size={36} className="drop-shadow-sm" />
-          <div className="min-w-0">
-            <div
-              className="text-[13px] leading-[17px] tracking-[-0.01em] text-sidebar-foreground/90 break-words"
-              style={{
-                fontFamily: '"Bricolage Grotesque Variable", "SF Pro Display", ui-sans-serif, sans-serif',
-                fontWeight: 640,
-              }}
-            >
-              WorkBuddy-Switch2api
+        <div className="flex items-center gap-2.5 px-1 max-sm:py-2 sm:mb-6 sm:max-[900px]:justify-center short-window:mb-2" title={t("app.brand")}>
+          <AppIconMark size={38} />
+          <div className="min-w-0 sm:max-[900px]:sr-only">
+            <div className="font-display text-[17px] leading-5 font-bold tracking-tight">WorkBuddy</div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-display text-[13px] font-medium text-muted-foreground">Switch2api</span>
+              {demoModeEnabled && (
+                <Badge variant="secondary" className="rounded-sm border-0 bg-sidebar-accent px-1 py-0 text-[10px] text-sidebar-primary">
+                  {t("app.demoMode")}
+                </Badge>
+              )}
             </div>
-            {demoModeEnabled && (
-              <Badge variant="secondary" className="mt-1 h-5 border-0 px-1.5 text-[10px] text-sidebar-foreground/60 shadow-none">
-                {t("app.demoMode")}
-              </Badge>
-            )}
           </div>
+          <Button variant="ghost" size="icon" className="ml-auto sm:hidden" aria-expanded={menuOpen} aria-controls="app-nav" aria-label={t("app.mainNav")} onClick={() => setMenuOpen(!menuOpen)}>
+            {menuOpen ? <X /> : <Menu />}
+          </Button>
         </div>
-        <nav className="flex min-h-0 flex-1 flex-col gap-0.5" aria-label={t("app.mainNav")}>
-          <NavLink
-            to="/"
-            end
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <User className="size-4" />
-            {t("nav.accounts")}
-          </NavLink>
-          <NavLink to="/token-stats" className={({ isActive }) => cn("flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors", isActive ? "bg-foreground/[0.06] font-medium text-foreground" : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground")}><MessagesSquare className="size-4" />{t("nav.tokenStats")}</NavLink>
-          <NavLink
-            to="/credit-stats"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <Sparkles className="size-4" />
-            {t("nav.creditStats")}
-          </NavLink>
-          <NavLink
-            to="/api-proxy/domestic"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <Network className="size-4" />
-            {t("nav.proxyDomestic")}
-          </NavLink>
-          <NavLink
-            to="/api-proxy/international"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <Globe className="size-4" />
-            {t("nav.proxyInternational")}
-          </NavLink>
-          <NavLink
-            to="/transfer"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <ArrowLeftRight className="size-4" />
-            {t("nav.transfer")}
-          </NavLink>
-          <NavLink
-            to="/cache-move"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <HardDrive className="size-4" />
-            {t("nav.cacheMove")}
-          </NavLink>
-          <NavLink
-            to="/update-guard"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <ShieldCheck className="size-4" />
-            {t("nav.updateGuard")}
-          </NavLink>
-          <NavLink
-            to="/settings"
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
-                isActive
-                  ? "bg-foreground/[0.06] font-medium text-foreground"
-                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
-              )
-            }
-          >
-            <Settings className="size-4" />
-            {t("nav.settings")}
-          </NavLink>
-        </nav>
-        {api.isWebui() && !demoModeEnabled ? null : <UpdateCenter running={running} />}
+        <div id="app-nav" className={cn("min-h-0 flex-1 flex-col max-sm:pb-3 sm:flex", menuOpen ? "flex" : "hidden")}>
+          <nav className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain max-sm:gap-2 sm:max-[900px]:gap-3 short-window:gap-1.5" aria-label={t("app.mainNav")}>
+            {NAV_GROUPS.map(({ title, items }) => (
+              <div key={title ?? "settings"} className={cn("space-y-1 short-window:space-y-0.5", !title && "mt-auto")}>
+                {title && <div className="mb-2 hidden px-3 text-xs font-medium text-muted-foreground min-[900px]:block short-window:hidden">{t(title)}</div>}
+                {items.map(({ path, label, icon: Icon }) => (
+                  <Tooltip key={path}>
+                    <TooltipTrigger asChild>
+                      <NavLink
+                        to={path}
+                        end
+                        onClick={() => setMenuOpen(false)}
+                        className="flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary sm:max-[900px]:justify-center short-window:min-h-8 short-window:py-1.5"
+                      >
+                        <Icon className="size-[18px] shrink-0" strokeWidth={1.8} aria-hidden />
+                        <span className="sm:max-[900px]:sr-only">{t(label)}</span>
+                      </NavLink>
+                    </TooltipTrigger>
+                    <TooltipContent className="max-sm:hidden min-[900px]:hidden" side="right">{t(label)}</TooltipContent>
+                  </Tooltip>
+                ))}
+              </div>
+            ))}
+          </nav>
+          {(!api.isWebui() || demoModeEnabled) && <UpdateCenter running={running} />}
+        </div>
       </aside>
-      <main
-        className={cn(
-          "min-w-0 flex-1 overflow-y-auto bg-background overscroll-contain",
-          hasUnifiedTitleBar && "pt-16 [&>div]:pt-4",
-        )}
-      >
-        <PageErrorBoundary label={pageLabel}>
+      <main className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
+        <PageErrorBoundary label={page && t(page.label)}>
           <Outlet />
         </PageErrorBoundary>
       </main>

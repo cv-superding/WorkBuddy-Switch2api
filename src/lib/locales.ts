@@ -12,7 +12,15 @@ export type Dict = Record<string, string>;
 
 const zhCN: Dict = {
   // 侧栏 / 全局
+  "nav.workspace": "工作区",
+  "nav.services": "API 服务",
+  "nav.tools": "工具",
   "nav.accounts": "账号管理",
+  "accounts.scan": "扫码添加（{edition}）",
+  "accounts.import": "导入{edition}账号",
+  "accounts.packCount": "{count} 个积分包",
+  "accounts.points": "{amount} 积分",
+  "accounts.inUse": "{count} 个工具正在使用",
   "nav.tokenStats": "Token 统计",
   "nav.creditStats": "积分统计",
   "nav.proxyDomestic": "国内版 API 反代",
@@ -97,7 +105,15 @@ const zhCN: Dict = {
 };
 
 const en: Dict = {
+  "nav.workspace": "Workspace",
+  "nav.services": "API services",
+  "nav.tools": "Tools",
   "nav.accounts": "Accounts",
+  "accounts.scan": "Scan to add ({edition})",
+  "accounts.import": "Import {edition} account",
+  "accounts.packCount": "Credit packs: {count}",
+  "accounts.points": "{amount} credits",
+  "accounts.inUse": "Active in {count} tools",
   "nav.tokenStats": "Token usage",
   "nav.creditStats": "Credits",
   "nav.proxyDomestic": "API proxy · CN",
@@ -181,7 +197,15 @@ const en: Dict = {
 };
 
 const zhTW: Dict = {
+  "nav.workspace": "工作區",
+  "nav.services": "API 服務",
+  "nav.tools": "工具",
   "nav.accounts": "帳號管理",
+  "accounts.scan": "掃碼新增（{edition}）",
+  "accounts.import": "匯入{edition}帳號",
+  "accounts.packCount": "{count} 個積分包",
+  "accounts.points": "{amount} 積分",
+  "accounts.inUse": "{count} 個工具正在使用",
   "nav.tokenStats": "Token 統計",
   "nav.creditStats": "積分統計",
   "nav.proxyDomestic": "國內版 API 反向代理",
@@ -265,7 +289,15 @@ const zhTW: Dict = {
 };
 
 const ja: Dict = {
+  "nav.workspace": "ワークスペース",
+  "nav.services": "API サービス",
+  "nav.tools": "ツール",
   "nav.accounts": "アカウント",
+  "accounts.scan": "QR で追加（{edition}）",
+  "accounts.import": "{edition} アカウントをインポート",
+  "accounts.packCount": "クレジットパック：{count}",
+  "accounts.points": "{amount} ポイント",
+  "accounts.inUse": "{count} 個のツールで使用中",
   "nav.tokenStats": "トークン統計",
   "nav.creditStats": "クレジット",
   "nav.proxyDomestic": "API プロキシ（中国版）",
@@ -349,7 +381,15 @@ const ja: Dict = {
 };
 
 const ru: Dict = {
+  "nav.workspace": "Рабочая область",
+  "nav.services": "Сервисы API",
+  "nav.tools": "Инструменты",
   "nav.accounts": "Аккаунты",
+  "accounts.scan": "Добавить по QR ({edition})",
+  "accounts.import": "Импорт аккаунта ({edition})",
+  "accounts.packCount": "Пакеты: {count}",
+  "accounts.points": "Баллы: {amount}",
+  "accounts.inUse": "Инструменты: {count}",
   "nav.tokenStats": "Статистика токенов",
   "nav.creditStats": "Кредиты",
   "nav.proxyDomestic": "API-прокси (CN)",

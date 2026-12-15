@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactElement, type ReactNode } from "react";
-import { ArrowUpCircle, CircleCheck, ExternalLink, Loader2, RefreshCw, Save } from "lucide-react";
+import { ArrowUpCircle, CircleCheck, ExternalLink, Loader2, Monitor, Moon, RefreshCw, Save, Sun } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -899,8 +899,7 @@ function AppearanceCard() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
   const lang = useLang();
 
-  function onThemeChange(value: string) {
-    if (value !== "system" && value !== "light" && value !== "dark") return;
+  function onThemeChange(value: ThemePreference) {
     setThemePreference(value);
     setTheme(value);
   }
@@ -914,18 +913,29 @@ function AppearanceCard() {
         <SettingsFieldRow
           label={t("settings.appearance.theme")}
           description={t("settings.appearance.themeDesc")}
-          htmlFor="appearance-theme"
         >
-          <Select value={theme} onValueChange={onThemeChange}>
-            <SelectTrigger id="appearance-theme" size="sm" className="w-full sm:w-40" aria-label={t("settings.appearance.theme")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="system">{t("settings.appearance.system")}</SelectItem>
-              <SelectItem value="light">{t("settings.appearance.light")}</SelectItem>
-              <SelectItem value="dark">{t("settings.appearance.dark")}</SelectItem>
-            </SelectContent>
-          </Select>
+          <div role="radiogroup" aria-label={t("settings.appearance.theme")} className="flex w-full gap-1 rounded-lg bg-muted p-1 sm:w-auto">
+            {([
+              { value: "system", icon: Monitor },
+              { value: "light", icon: Sun },
+              { value: "dark", icon: Moon },
+            ] as const).map(({ value, icon: Icon }) => (
+              <label key={value} className="min-w-0 flex-1 cursor-pointer sm:flex-auto">
+                <input
+                  type="radio"
+                  name="appearance-theme"
+                  value={value}
+                  checked={theme === value}
+                  onChange={() => onThemeChange(value)}
+                  className="peer sr-only"
+                />
+                <span className="flex min-h-8 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground peer-checked:bg-card peer-checked:text-primary peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-ring">
+                  <Icon className="size-4 shrink-0 max-sm:hidden" aria-hidden />
+                  {t(`settings.appearance.${value}`)}
+                </span>
+              </label>
+            ))}
+          </div>
         </SettingsFieldRow>
 
         <SettingsFieldRow
