@@ -28,6 +28,14 @@ import { t, useLang } from "@/lib/i18n";
 
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
+  // 侧栏底部显示「当前登录的是哪个号」—— 切换后一眼能确认，不用翻账号页。
+  const currentLabel = useAccountsStore((s) => {
+    const c = s.status?.current;
+    const i = s.status?.currentInternational;
+    const name = (x: { nickname?: string | null; email?: string | null; uid?: string | null } | null | undefined) =>
+      x?.nickname || x?.email || x?.uid || "";
+    return name(c) || name(i) || "WorkBuddy";
+  });
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
 
@@ -58,7 +66,7 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
       <section className="mt-auto border-t border-sidebar-border px-2 pt-3 text-xs">
         <div className="flex items-center gap-2 text-[13px] text-sidebar-foreground">
           <StatusDot on={Boolean(running)} />
-          <span className="min-w-0 flex-1 truncate">WorkBuddy</span>
+          <span className="min-w-0 flex-1 truncate" title={currentLabel}>{currentLabel}</span>
           <div className="flex shrink-0 items-center gap-1.5">
             <span className="text-sidebar-foreground/50">v{version || "?"}</span>
             {hasUpdate && (
@@ -136,7 +144,7 @@ function Layout() {
           <AppIconMark size={36} className="drop-shadow-sm" />
           <div className="min-w-0">
             <div
-              className="truncate text-[15px] leading-5 tracking-[-0.02em] text-sidebar-foreground/90"
+              className="text-[13px] leading-[17px] tracking-[-0.01em] text-sidebar-foreground/90 break-words"
               style={{
                 fontFamily: '"Bricolage Grotesque Variable", "SF Pro Display", ui-sans-serif, sans-serif',
                 fontWeight: 640,

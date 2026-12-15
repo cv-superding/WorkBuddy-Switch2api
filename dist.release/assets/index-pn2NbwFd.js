@@ -1,0 +1,1 @@
+import{i}from"./index-XHnPpJR8.js";async function o(n,e){await i("plugin:opener|open_url",{url:n,with:e})}async function t(n){return i("plugin:opener|reveal_item_in_dir",{paths:typeof n=="string"?[n]:n})}export{o as openUrl,t as revealItemInDir};

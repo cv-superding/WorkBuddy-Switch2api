@@ -503,6 +503,7 @@ const extra2: Record<string, Dict> = {
 /** 第二批：设置页的按钮 / 日志 / 状态与权限引导。 */
 const extra: Record<string, Dict> = {
   "zh-CN": {
+    "settings.checkin.lazyDesc": "超过该小时数未刷新才主动刷新；0 表示每次都刷新",
     "settings.checkin.saveConfig": "保存配置",
     "settings.checkin.checkAll": "全部立即签到",
     "settings.checkin.loading": "加载配置中…",
@@ -525,6 +526,7 @@ const extra: Record<string, Dict> = {
     "settings.update.source": "公开更新源",
   },
   en: {
+    "settings.checkin.lazyDesc": "Only refresh after this many hours without one; 0 = always",
     "settings.checkin.saveConfig": "Save",
     "settings.checkin.checkAll": "Check in all now",
     "settings.checkin.loading": "Loading…",
@@ -547,6 +549,7 @@ const extra: Record<string, Dict> = {
     "settings.update.source": "Public update source",
   },
   "zh-TW": {
+    "settings.checkin.lazyDesc": "超過該小時數未重新整理才主動重新整理；0 表示每次都重新整理",
     "settings.checkin.saveConfig": "儲存設定",
     "settings.checkin.checkAll": "全部立即簽到",
     "settings.checkin.loading": "載入設定中…",
@@ -569,6 +572,7 @@ const extra: Record<string, Dict> = {
     "settings.update.source": "公開更新來源",
   },
   ja: {
+    "settings.checkin.lazyDesc": "この時間が経過したときだけ更新。0 は毎回更新",
     "settings.checkin.saveConfig": "保存",
     "settings.checkin.checkAll": "すべて今すぐチェックイン",
     "settings.checkin.loading": "読み込み中…",
@@ -591,6 +595,7 @@ const extra: Record<string, Dict> = {
     "settings.update.source": "公開更新元",
   },
   ru: {
+    "settings.checkin.lazyDesc": "Обновлять, только если прошло столько часов; 0 — всегда",
     "settings.checkin.saveConfig": "Сохранить",
     "settings.checkin.checkAll": "Отметить все сейчас",
     "settings.checkin.loading": "Загрузка…",

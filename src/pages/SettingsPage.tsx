@@ -228,7 +228,7 @@ function AutoCheckinCard() {
                 onChange={(e) => setNum("keepalive_days", e.target.value)}
               />
             </SettingsFieldRow>
-            <SettingsFieldRow label={t("settings.checkin.lazy")} description={t("settings.checkin.hours")} htmlFor="ac-lazy" operational>
+            <SettingsFieldRow label={t("settings.checkin.lazy")} description={t("settings.checkin.lazyDesc")} htmlFor="ac-lazy" operational>
               <Input
                 id="ac-lazy"
                 className="w-full sm:w-48"
