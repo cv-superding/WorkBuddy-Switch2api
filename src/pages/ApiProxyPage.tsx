@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Check, Copy, ListPlus, Loader2, RefreshCw, Save, Trash2, Users } from "lucide-react";
+import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -173,6 +173,77 @@ function EndpointSection({
           className="h-8 w-full sm:w-56"
           placeholder="留空 = 不鉴权"
         />
+      </div>
+
+      <div className="mx-4 border-b border-border/50 py-3 sm:mx-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <Label className="text-[13px] leading-4">额外 API Key（可限制模型）</Label>
+            <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
+              给不同客户端 / 人各一把，出问题单独撤销；每把可限定可用模型（支持 * 通配，留空 = 不限）。
+              主 Key 仍拥有全权限
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              onChange({
+                ...endpoint,
+                api_keys: [...(endpoint.api_keys ?? []), { key: "", note: "", models: [] }],
+              })
+            }
+          >
+            <Plus />
+            添加
+          </Button>
+        </div>
+        {(endpoint.api_keys ?? []).map((k, i) => (
+          <div key={i} className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Input
+              value={k.note}
+              onChange={(e) => {
+                const next = [...(endpoint.api_keys ?? [])];
+                next[i] = { ...k, note: e.target.value };
+                onChange({ ...endpoint, api_keys: next });
+              }}
+              className="h-8 w-full sm:w-32"
+              placeholder="备注"
+            />
+            <Input
+              value={k.key}
+              onChange={(e) => {
+                const next = [...(endpoint.api_keys ?? [])];
+                next[i] = { ...k, key: e.target.value };
+                onChange({ ...endpoint, api_keys: next });
+              }}
+              className="h-8 w-full sm:flex-1"
+              placeholder="key（自己起，如 sk-codex-...）"
+            />
+            <Input
+              value={k.models.join(", ")}
+              onChange={(e) => {
+                const next = [...(endpoint.api_keys ?? [])];
+                next[i] = { ...k, models: parseModels(e.target.value) };
+                onChange({ ...endpoint, api_keys: next });
+              }}
+              className="h-8 w-full sm:w-56"
+              placeholder="允许模型，如 deepseek*, *flash（留空不限）"
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="删除这把 Key"
+              onClick={() => {
+                const next = [...(endpoint.api_keys ?? [])];
+                next.splice(i, 1);
+                onChange({ ...endpoint, api_keys: next });
+              }}
+            >
+              <Trash2 />
+            </Button>
+          </div>
+        ))}
       </div>
 
       <div className="mx-4 flex flex-col items-stretch justify-between gap-2 border-b border-border/50 py-3 sm:mx-5 sm:flex-row sm:items-center">

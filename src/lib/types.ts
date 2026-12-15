@@ -202,6 +202,15 @@ export interface CheckinConfig {
   lazy_refresh_hours: number;
 }
 
+/** 受限 API Key：可限定可用模型（留空 = 不限），主 key 仍全权限。 */
+export interface ProxyApiKey {
+  key: string;
+  /** 备注，仅用于界面辨认。 */
+  note: string;
+  /** 允许的模型，支持 `*` 通配（`deepseek*` / `*flash`）；空数组 = 不限制。 */
+  models: string[];
+}
+
 /** OpenAI 兼容反代的配置。 */
 /** 一个版本的接入点：开关、监听地址、API Key、账号名单**全部独立**。 */
 export interface ProxyEndpoint {
@@ -210,6 +219,8 @@ export interface ProxyEndpoint {
   listen: string;
   /** 留空 = 不鉴权（只在监听 127.0.0.1 时才建议留空）。 */
   api_key: string;
+  /** 额外 API Key（每把可限定模型）；主 key 为空但这里非空也照样要求鉴权。 */
+  api_keys?: ProxyApiKey[];
   /** 参与**这个入口**反代的 uid；留空 = 该版本的全部账号。 */
   accounts: string[];
   /**

@@ -478,6 +478,23 @@ const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
 /// - 客户端按**端口**区分连哪一版，不再依赖「用模型名猜版本」；
 /// - 两边各用一把 key，便于分别授权 / 撤销；
 /// - `GET /v1/models` 只列本版本的模型，不会被另一版的模型误导。
+/// 额外的 API Key：每一把可以限定可用模型（留空 = 不限）。
+///
+/// 场景：多客户端 / 多人共用同一个反代入口 —— 给 Codex 一把只能看 `deepseek*` 的 key，
+/// 给朋友一把只放行某个模型的 key，出问题单独撤销，不用改主 key。
+/// 主 key（`Endpoint::api_key`）仍然有效且拥有全权限。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ApiKeyEntry {
+    #[serde(default)]
+    pub key: String,
+    /// 备注，只用于界面辨认（如「Codex」「同事」）。
+    #[serde(default)]
+    pub note: String,
+    /// 允许的模型：支持 `*` 通配（`deepseek*` / `*flash` / `*`）；**空 = 不限制**。
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Endpoint {
     #[serde(default)]
@@ -485,9 +502,12 @@ pub struct Endpoint {
     /// `host:port`。留空时由 [`ProxyConfig::resolved`] 补成该版本的默认端口。
     #[serde(default)]
     pub listen: String,
-    /// 留空 = 不鉴权（仅在 `127.0.0.1` 这类本机监听时才建议留空）。
+    /// 主 key：留空 = 不鉴权（仅在 `127.0.0.1` 这类本机监听时才建议留空）。拥有全权限。
     #[serde(default)]
     pub api_key: String,
+    /// 额外 key（可限定模型）；主 key 为空但这里有值也照样要求鉴权。
+    #[serde(default)]
+    pub api_keys: Vec<ApiKeyEntry>,
     /// 参与**这个入口**反代的 uid；留空 = 该版本的全部账号。
     ///
     /// 两个入口各存一份：国内版用哪几个号和国际版用哪几个号本来就是两个独立决定，
@@ -527,6 +547,7 @@ impl Default for Endpoint {
             enabled: false,
             listen: String::new(),
             api_key: String::new(),
+            api_keys: Vec::new(),
             accounts: Vec::new(),
             extra_models: Vec::new(),
             aliases: HashMap::new(),
@@ -2074,11 +2095,15 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "invalid api key"}}))).into_response()
 }
 
-/// 校验请求头里的 key。`api_key` 是**本入口自己的**那把，不是全局的。
-fn check_auth(headers: &HeaderMap, api_key: &str) -> bool {
-    let want = api_key.trim();
-    if want.is_empty() {
-        return true;
+/// 解析请求携带的 key 对应的权限：
+/// - `None`：拒绝（401）
+/// - `Some(None)`：主 key（全权限）或没有配置任何 key（匿名放行）
+/// - `Some(Some(entry))`：受限 key（见 [`ApiKeyEntry::models`]）
+fn auth_key<'a>(headers: &HeaderMap, ep: &'a Endpoint) -> Option<Option<&'a ApiKeyEntry>> {
+    let main = ep.api_key.trim();
+    let extras: Vec<&ApiKeyEntry> = ep.api_keys.iter().filter(|k| !k.key.trim().is_empty()).collect();
+    if main.is_empty() && extras.is_empty() {
+        return Some(None);
     }
     let presented = headers
         .get("authorization")
@@ -2087,7 +2112,40 @@ fn check_auth(headers: &HeaderMap, api_key: &str) -> bool {
         .trim()
         .trim_start_matches("Bearer ")
         .trim();
-    presented == want
+    if !main.is_empty() && presented == main {
+        return Some(None);
+    }
+    extras
+        .into_iter()
+        .find(|k| k.key.trim() == presented)
+        .map(Some)
+}
+
+/// 校验请求头里的 key（本入口自己的，不是全局的）。
+fn check_auth(headers: &HeaderMap, ep: &Endpoint) -> bool {
+    auth_key(headers, ep).is_some()
+}
+
+/// 模型是否在这把 key 的允许范围内。`entry` 为 None 表示主 key / 匿名 → 不限。
+/// 通配符只支持 `*` 前缀 / 后缀 / 全匹配（够用且不会写出性能陷阱）。
+fn model_allowed(entry: Option<&ApiKeyEntry>, model: &str) -> bool {
+    let Some(e) = entry else { return true };
+    if e.models.is_empty() {
+        return true;
+    }
+    e.models.iter().any(|p| {
+        let p = p.trim();
+        if p.is_empty() || p == "*" {
+            return true;
+        }
+        if let Some(pre) = p.strip_suffix('*') {
+            return model.starts_with(pre);
+        }
+        if let Some(post) = p.strip_prefix('*') {
+            return model.ends_with(post);
+        }
+        model == p
+    })
 }
 
 async fn healthz(State(st): State<AppState>) -> impl IntoResponse {
@@ -2428,12 +2486,18 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
 
 async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
     // 和 `/v1/chat/completions` 同一把钥匙：配了 key 就不该让人匿名枚举模型。
-    if !check_auth(&headers, &st.endpoint.api_key) {
+    if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
     match fetch_edition_models(&st.cfg, st.edition).await {
         Ok(catalog) => {
             let mut all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
+            // 受限 key 只列它允许的模型（别名也按其解析后的真实 ID 判定）
+            let key_entry = auth_key(&headers, &st.endpoint).flatten();
+            all.retain(|id| {
+                let real = resolve_model_alias(&st.endpoint.aliases, id);
+                model_allowed(key_entry, &real)
+            });
             // 别名也列进目录：客户端下拉里能直接选到它写死的那个名字。
             for alias in st.endpoint.aliases.keys() {
                 let alias = alias.trim();
@@ -3395,7 +3459,7 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(mut incoming): Json<Value>,
 ) -> Response {
-    if !check_auth(&headers, &st.endpoint.api_key) {
+    if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
     let want_stream = incoming
@@ -3446,6 +3510,16 @@ async fn chat_completions(
                     .into_response();
             }
         }
+    }
+
+    // 受限 API Key 的模型白名单：放在别名解析之后，按**真实模型 ID** 判定
+    // （客户端写别名 `gpt-4o`，白名单配 `deepseek*`，解析后是 deepseek-v4.1-flash，应当放行）。
+    if !model_allowed(auth_key(&headers, &st.endpoint).flatten(), &model) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("该 API Key 不允许使用模型 `{model}`")}})),
+        )
+            .into_response();
     }
 
     let session = session_key(&incoming);
@@ -4944,10 +5018,31 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("authorization", HeaderValue::from_static("Bearer sk-cn"));
 
-        assert!(check_auth(&h, ""), "留空 = 不鉴权");
-        assert!(check_auth(&h, "sk-cn"));
-        assert!(check_auth(&h, "  sk-cn  "), "容忍两侧空白");
-        assert!(!check_auth(&h, "sk-intl"), "另一入口的 key 不该放行");
+        let ep = |key: &str| Endpoint { api_key: key.to_string(), ..Endpoint::default() };
+
+        assert!(check_auth(&h, &ep("")), "留空 = 不鉴权");
+        assert!(check_auth(&h, &ep("sk-cn")));
+        assert!(check_auth(&h, &ep("  sk-cn  ")), "容忍两侧空白");
+        assert!(!check_auth(&h, &ep("sk-intl")), "另一入口的 key 不该放行");
+    }
+
+    /// 额外 key 也能过鉴权；只有配置了 key 才要求鉴权。
+    #[test]
+    fn extra_api_keys_pass_auth() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer sk-codex"));
+        let ep = Endpoint {
+            api_key: String::new(),
+            api_keys: vec![ApiKeyEntry {
+                key: "sk-codex".into(),
+                note: "Codex".into(),
+                models: vec!["deepseek*".into()],
+            }],
+            ..Endpoint::default()
+        };
+        assert!(check_auth(&h, &ep));
+        let bad = Endpoint { api_key: "sk-other".into(), ..ep.clone() };
+        assert!(!check_auth(&h, &bad));
     }
 
     /// 版本标识解析：前端传的是 key，也容忍几个常见别名。
@@ -5605,5 +5700,22 @@ mod tests {
         let plain = model_list_item("hy3", Edition::Domestic, &meta, &aliases);
         assert!(plain.get("alias_of").is_none());
         assert!(plain.get("context_length").is_none());
+    }
+
+    #[test]
+    fn api_key_model_allow_list_matches_globs() {
+        let e = ApiKeyEntry {
+            key: "k".into(),
+            note: String::new(),
+            models: vec!["deepseek*".into(), "*flash".into(), "glm-5.3".into()],
+        };
+        assert!(model_allowed(Some(&e), "deepseek-v4.1-flash"));
+        assert!(model_allowed(Some(&e), "hy3-flash"));
+        assert!(model_allowed(Some(&e), "glm-5.3"));
+        assert!(!model_allowed(Some(&e), "kimi-k3"));
+        // 空列表 = 不限；主 key / 匿名（None）= 不限
+        let open = ApiKeyEntry::default();
+        assert!(model_allowed(Some(&open), "kimi-k3"));
+        assert!(model_allowed(None, "kimi-k3"));
     }
 }
