@@ -1,5 +1,6 @@
 import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
   Columns3,
@@ -188,20 +189,24 @@ export default function AccountsPage() {
    * 混在一列里看会互相干扰（账号数、签到状态、可做的操作都不一样），
    * 所以按档位分开展示。默认国内版，持久化到 localStorage。
    */
-  const [editionTab, setEditionTab] = useState<string>(() => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [preferredEdition, setPreferredEdition] = useState(() => {
     try {
-      // `?tab=international` 直接落到国际版标签页（截图 / 演示用，和缓存迁移页 `?split=1` 一个约定）
-      const forced = new URLSearchParams(window.location.search).get("tab");
-      if (forced === "international" || forced === "domestic") return forced;
-      const saved = localStorage.getItem("wb-switch.edition-tab");
-      return saved === "international" ? "international" : "domestic";
+      return localStorage.getItem("wb-switch.edition-tab") === "international" ? "international" : "domestic";
     } catch {
       return "domestic";
     }
   });
+  const requested = new URLSearchParams(location.search).get("tab");
+  const editionTab = requested === "international" || requested === "domestic" ? requested : preferredEdition;
 
   function switchEditionTab(next: string) {
-    setEditionTab(next);
+    if (next !== "international" && next !== "domestic") return;
+    const params = new URLSearchParams(location.search);
+    params.set("tab", next);
+    navigate({ search: params.toString(), hash: location.hash }, { replace: true, state: location.state });
+    setPreferredEdition(next);
     try {
       localStorage.setItem("wb-switch.edition-tab", next);
     } catch {

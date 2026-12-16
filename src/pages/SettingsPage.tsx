@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { ArrowUpCircle, CircleCheck, ExternalLink, Loader2, Monitor, Moon, RefreshCw, Save, Sun } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
-import { getThemePreference, setThemePreference, type ThemePreference } from "@/lib/theme";
+import { getThemePreference, setThemePreference, subscribeTheme } from "@/lib/theme";
 import type {
   AutoRotateConfig,
   CheckinConfig,
@@ -895,14 +895,8 @@ function StartupCard() {
 }
 
 /** 外观：主题 + 界面语言（都持久化到 localStorage）。 */
-function AppearanceCard() {
-  const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
-  const lang = useLang();
-
-  function onThemeChange(value: ThemePreference) {
-    setThemePreference(value);
-    setTheme(value);
-  }
+function AppearanceCard({ lang }: { lang: Lang }) {
+  const theme = useSyncExternalStore(subscribeTheme, getThemePreference);
 
   return (
     <SettingsGroup
@@ -926,7 +920,7 @@ function AppearanceCard() {
                   name="appearance-theme"
                   value={value}
                   checked={theme === value}
-                  onChange={() => onThemeChange(value)}
+                  onChange={() => setThemePreference(value)}
                   className="peer sr-only"
                 />
                 <span className="flex min-h-8 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground peer-checked:bg-card peer-checked:text-primary peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-ring">
@@ -962,6 +956,7 @@ function AppearanceCard() {
 
 /** 设置页：自动签到配置 / 权限检测 / 更新配置。 */
 export default function SettingsPage() {
+  const lang = useLang();
   return (
     <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <header className="mb-10 sm:mb-12">
@@ -970,7 +965,7 @@ export default function SettingsPage() {
       </header>
 
       <div className="min-w-0 space-y-12">
-        <AppearanceCard />
+        <AppearanceCard lang={lang} />
         <PermissionCheckCard />
         <AutoCheckinCard />
         <AutoRotateCard />

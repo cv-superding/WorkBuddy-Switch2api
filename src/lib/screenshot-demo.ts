@@ -1,6 +1,6 @@
 import type {
   AccountMeta, AppStatus, AutoRotateConfig, CheckinConfig, CheckinLog,
-  CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CreditExpiry, CreditOfficialUsageModel, CreditStatistics,
+  CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CreditExpiry, CreditOfficialUsageModel, CreditOfficialUsageRequest, CreditStatistics,
   GithubConfig, ProxyConfig, ProxyModels, ProxyStatus, ProxyUsage, RotateLog, RotateStatus,
   TokenStatistics, TokenStatsGroup, TokenStatsSource, TokenStatsTotals, TravelConfig, TravelStatus,
   UsageBucket,
@@ -175,18 +175,25 @@ function distributeModels(seed: AccountUsageSeed, accountIndex: number) {
     for (let index = 0; index < remaining; index += 1) values[byFraction[index].index] += 1;
     return values;
   });
-  const creditSeries = seed.models.map((model) => {
-    const values = weights.map((weight) => Number(((model.credit * weight) / weightTotal).toFixed(2)));
-    const drift = Number((model.credit - values.reduce((sum, value) => sum + value, 0)).toFixed(2));
-    values[values.length - 1] = Number((values[values.length - 1] + drift).toFixed(2));
-    return values;
+  // 按累计请求数分配百分之一积分，尾差只会落在有请求的日期。
+  const creditSeries = seed.models.map((model, index) => {
+    const cents = Math.round(model.credit * 100);
+    let requests = 0;
+    let allocated = 0;
+    return countSeries[index].map((count) => {
+      requests += count;
+      const cumulative = model.requestCount ? Math.round(cents * requests / model.requestCount) : 0;
+      const credit = (cumulative - allocated) / 100;
+      allocated = cumulative;
+      return credit;
+    });
   });
   return Array.from({ length: 30 }, (_, dayIndex) => {
     const models = seed.models.map((model, modelIndex) => ({
       model: model.model,
       requestCount: countSeries[modelIndex][dayIndex],
       credit: creditSeries[modelIndex][dayIndex],
-    }));
+    })).filter((item) => item.requestCount > 0);
     return {
       date: localDate(29 - dayIndex),
       usage: Number(models.reduce((sum, model) => sum + model.credit, 0).toFixed(2)),
@@ -208,44 +215,39 @@ function sumModels(rows: { models: CreditOfficialUsageModel[] }[]): CreditOffici
   return [...totals.values()].sort((left, right) => right.credit - left.credit);
 }
 
-function visibleRequests(accountIndex: number) {
-  const account = accounts[accountIndex];
-  const seed = usageSeeds[accountIndex];
-  const hours = [16, 15, 17, 14, 1, 0, 3];
-  const flashCredits = [0.13, 0.04, 0.2, 1, 0.08, 3.99, 0.45, 8.5, 24.56];
-  const kimiCredits = [86.4, 103.2, 112.8, 128.4, 74.6];
-  const proCredits = [0.04, 0.13, 0.2, 0.45];
-  const weightedModels = seed.models.flatMap((model) =>
-    Array.from({ length: Math.max(1, Math.round((model.requestCount / seed.requestCount) * 100)) }, () => model.model),
-  );
+const DETAIL_LIMIT = 100;
 
-  return Array.from({ length: 100 }, (_, rowIndex) => {
-    const daysAgo = Math.floor(rowIndex / 8);
-    const hour = hours[(rowIndex + accountIndex * 2) % hours.length];
-    const minute = (rowIndex * 7 + accountIndex * 11) % 60;
-    const ts = new Date(atLocalTime(daysAgo, hour, minute));
-    const model = rowIndex < seed.models.length
-      ? seed.models[rowIndex].model
-      : weightedModels[rowIndex % weightedModels.length];
-    const credit = model === "hy3"
-      ? 0
-      : model === "kimi-k3-1"
-        ? kimiCredits[(rowIndex + accountIndex) % kimiCredits.length]
-        : model === "glm-5.2"
-          ? 33.63
-          : model === "deepseek-v4-pro"
-            ? proCredits[(rowIndex + accountIndex) % proCredits.length]
-            : flashCredits[(rowIndex + accountIndex * 3) % flashCredits.length];
-    return {
-      accountId: account.id,
-      accountName: account.nickname ?? account.email ?? account.id,
-      requestId: `demo-request-${String(accountIndex + 1).padStart(2, "0")}-${String(rowIndex + 1).padStart(4, "0")}`,
-      credit,
-      model,
-      client: rowIndex % 50 === 0 ? "CodeBuddyIDE" : "CLI",
-      requestTime: `${localDate(daysAgo)} ${String(ts.getHours()).padStart(2, "0")}:${String(ts.getMinutes()).padStart(2, "0")}:00`,
-    };
-  });
+function visibleRequests(daily: ReturnType<typeof distributeModels>, accountIndex: number) {
+  const account = accounts[accountIndex];
+  const requests: CreditOfficialUsageRequest[] = [];
+  const now = new Date();
+  const todayMinutes = now.getHours() * 60 + now.getMinutes();
+  for (let day = daily.length - 1; day >= 0 && requests.length < DETAIL_LIMIT; day--) {
+    const { date, models } = daily[day];
+    const minutes = day === daily.length - 1 ? todayMinutes : 24 * 60;
+    const rows = models.flatMap(({ model, requestCount, credit }) => {
+      const cents = Math.round(credit * 100);
+      return Array.from({ length: requestCount }, (_, index) => ({
+        model,
+        credit: (Math.floor(cents / requestCount) + (index < cents % requestCount ? 1 : 0)) / 100,
+        minute: Math.floor(minutes * (index + 0.5) / requestCount),
+      }));
+    });
+    rows.sort((left, right) => right.minute - left.minute);
+    for (const { minute, model, credit } of rows.slice(0, DETAIL_LIMIT - requests.length)) {
+      const index = requests.length;
+      requests.push({
+        accountId: account.id,
+        accountName: account.nickname ?? account.email ?? account.id,
+        requestId: `demo-request-${String(accountIndex + 1).padStart(2, "0")}-${String(index + 1).padStart(4, "0")}`,
+        credit,
+        model,
+        client: index % 50 === 0 ? "CodeBuddyIDE" : "CLI",
+        requestTime: `${date} ${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}:00`,
+      });
+    }
+  }
+  return requests;
 }
 
 function buildStatistics(): CreditStatistics {
@@ -320,9 +322,10 @@ function buildStatistics(): CreditStatistics {
       summary: { usageToday, usage7Days, usageThisMonth },
       daily,
       accounts: officialAccounts,
-      requests: accounts.flatMap((_, index) => visibleRequests(index)),
+      requests: accountDaily.flatMap(visibleRequests)
+        .sort((left, right) => right.requestTime.localeCompare(left.requestTime)),
       models: sumModels(daily),
-      detailLimitPerAccount: 100,
+      detailLimitPerAccount: DETAIL_LIMIT,
       errors: [],
     },
   };
@@ -650,12 +653,45 @@ function demoTokenSession(key: string, title: string, project: string, input: nu
   return { ...demoTokenGroup(key, input, output, cacheRead, cacheWrite, records), title, project, sessionId: keyParts[keyParts.length - 1] };
 }
 
+function sumTokenGroups(rows: TokenStatsGroup[]): TokenStatsTotals {
+  return rows.reduce((sum, row) => demoTokenTotals(
+    sum.input + row.input, sum.output + row.output, sum.cacheRead + row.cacheRead,
+    sum.cacheWrite + row.cacheWrite, sum.records + row.records,
+  ), demoTokenTotals(0, 0, 0, 0, 0));
+}
+
+function splitTokenModels(daily: TokenStatsGroup[]) {
+  const names = ["deepseek-v4-flash", "kimi-k3-1", "glm-5.2"];
+  const dailyByModel: Record<string, TokenStatsGroup[]> = Object.fromEntries(names.map((name) => [name, []]));
+  // 按调用轮换模型，小流量来源也能分到低频模型，且不会出现零次调用的消耗。
+  const rotation = [0, 0, 1, 0, 0, 2, 0, 0, 1, 0];
+  let call = 0;
+  for (const day of daily) {
+    const counts = names.map(() => 0);
+    for (let i = 0; i < day.records; i++) counts[rotation[call++ % rotation.length]]++;
+    let offset = 0;
+    counts.forEach((records, index) => {
+      if (!records) return;
+      // 按累计调用数取整，保证各模型的整数用量之和恰好等于当天总量。
+      const share = (value: number) =>
+        Math.round(value * (offset + records) / day.records) - Math.round(value * offset / day.records);
+      const cacheRead = share(day.cacheRead);
+      dailyByModel[names[index]].push(demoTokenGroup(
+        day.key, cacheRead + share(day.uncachedInput), share(day.output), cacheRead, share(day.cacheWrite), records,
+      ));
+      offset += records;
+    });
+  }
+  const models = names.map((key) => ({ key, ...sumTokenGroups(dailyByModel[key]) }));
+  return { models, dailyByModel };
+}
+
 function demoTokenSource(source: TokenStatsSource["source"], scale: number): TokenStatsSource {
   const daily = Array.from({ length: 14 }, (_, index) => {
     const wave = [0.62, 0.86, 1.1, 0.72, 1.3, 0.94, 0.38][index % 7] * scale;
     return demoTokenGroup(localDate(13 - index), Math.round(7_600_000 * wave), Math.round(480_000 * wave), Math.round(6_650_000 * wave), Math.round(95_000 * wave), Math.round(24 * wave));
   });
-  const summary = daily.reduce((sum, row) => demoTokenTotals(sum.input + row.input, sum.output + row.output, sum.cacheRead + row.cacheRead, sum.cacheWrite + row.cacheWrite, sum.records + row.records), demoTokenTotals(0, 0, 0, 0, 0));
+  const summary = sumTokenGroups(daily);
   const hours = Array.from({ length: 7 * 24 }, (_, index) => {
     const day = Math.floor(index / 24); const hour = index % 24;
     const active = Math.max(0.02, Math.exp(-Math.pow(hour - (day >= 5 ? 22 : 15), 2) / 22));
@@ -666,11 +702,7 @@ function demoTokenSource(source: TokenStatsSource["source"], scale: number): Tok
     demoTokenGroup("my-code-teams", 25_600_000 * scale, 1_650_000 * scale, 21_900_000 * scale, 260_000 * scale, Math.round(96 * scale)),
     demoTokenGroup("LetterTotTown", 11_900_000 * scale, 920_000 * scale, 9_700_000 * scale, 110_000 * scale, Math.round(51 * scale)),
   ];
-  const models = [
-    demoTokenGroup("deepseek-v4-flash", 56_400_000 * scale, 3_200_000 * scale, 49_100_000 * scale, 530_000 * scale, Math.round(210 * scale)),
-    demoTokenGroup("kimi-k3-1", 17_300_000 * scale, 1_140_000 * scale, 14_200_000 * scale, 180_000 * scale, Math.round(61 * scale)),
-    demoTokenGroup("glm-5.2", 6_600_000 * scale, 630_000 * scale, 5_400_000 * scale, 80_000 * scale, Math.round(24 * scale)),
-  ];
+  const { models, dailyByModel } = splitTokenModels(daily);
   const sessions = [
     demoTokenSession("wb-switch-rust · token-stats-dashboard", "完善 Token 统计仪表盘与本地用量分析", "wb-switch-rust", 18_700_000 * scale, 1_050_000 * scale, 16_100_000 * scale, 160_000 * scale, Math.round(72 * scale)),
     demoTokenSession("my-code-teams · settings-agent-acp", "设计 Agent 与 ACP 管理设置", "my-code-teams", 13_200_000 * scale, 890_000 * scale, 11_300_000 * scale, 120_000 * scale, Math.round(55 * scale)),
@@ -678,7 +710,7 @@ function demoTokenSource(source: TokenStatsSource["source"], scale: number): Tok
     demoTokenSession("wb-switch-rust · account-card-redesign", "统一账号卡片视觉和交互", "wb-switch-rust", 6_300_000 * scale, 410_000 * scale, 5_400_000 * scale, 50_000 * scale, Math.round(29 * scale)),
   ];
   const now = Date.now();
-  return { source, summary, models, projects, sessions, daily, hours, filesScanned: source === "workbuddy" ? 63 : source === "workbuddy-ai" ? 24 : source === "codebuddy-ide" ? 17 : 41, parseErrors: 0, coverageStartAt: now - 13 * 86_400_000, coverageEndAt: now };
+  return { source, summary, models, projects, sessions, daily, dailyByModel, hours, filesScanned: source === "workbuddy" ? 63 : source === "workbuddy-ai" ? 24 : source === "codebuddy-ide" ? 17 : 41, parseErrors: 0, coverageStartAt: now - 13 * 86_400_000, coverageEndAt: now };
 }
 
 function demoTokenStatistics(days?: number): TokenStatistics {

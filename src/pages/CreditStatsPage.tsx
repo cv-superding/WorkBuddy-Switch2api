@@ -1,4 +1,9 @@
-import { t } from "@/lib/i18n";
+import { getLang, t, useLang } from "@/lib/i18n";
+import { creditSelection, type CreditChartPoint } from "@/lib/credit-trend";
+import { createCreditStatsLoader, type CreditStatsAction } from "@/lib/credit-stats-loader";
+import { rangeBounds, type RangeKey } from "@/lib/stats-range";
+import { StatsDateRange, StatsRangePicker } from "@/components/stats-range";
+import { StatMetric, StatMetrics } from "@/components/stats-metrics";
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
 import { Bar, BarChart, CartesianGrid, Rectangle, XAxis, YAxis } from "recharts";
 import {
@@ -13,7 +18,6 @@ import {
   TrendingDown,
   Users,
   // XCircle, // 最近事件卡片隐藏后未使用
-  type LucideIcon,
 } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -43,41 +47,19 @@ import type {
   CreditOfficialUsageRequest,
   CreditResource,
   CreditStatsAccount,
-  CreditStatsDailyPoint,
   // CreditStatsEvent, // 最近事件卡片隐藏后未使用
   CreditStatistics,
 } from "@/lib/types";
 import { useAccountsStore } from "@/stores/accounts";
 
-type RangeKey = "30d" | "today" | "7d" | "month";
-
-const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
-  { key: "30d", label: t("近 30 天") },
-  { key: "today", label: t("今天") },
-  { key: "7d", label: t("近 7 天") },
-  { key: "month", label: t("本月") },
-];
-
-function dateKey(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function dateDaysAgo(days: number): string {
-  const date = new Date();
-  date.setHours(12, 0, 0, 0);
-  date.setDate(date.getDate() - days);
-  return dateKey(date);
-}
-
 function formatCredits(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(value);
+  return new Intl.NumberFormat(getLang(), { maximumFractionDigits: 2 }).format(value);
 }
 
 function formatDateTime(ts: number | null | undefined): string {
   if (ts === null || ts === undefined) return "—";
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(getLang(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -87,7 +69,7 @@ function formatDateTime(ts: number | null | undefined): string {
 
 function formatDate(ts: number | null | undefined): string {
   if (ts === null || ts === undefined) return "—";
-  return new Date(ts).toLocaleDateString("zh-CN", {
+  return new Date(ts).toLocaleDateString(getLang(), {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -148,7 +130,7 @@ function AccountFilterMenu({
           <>
             <DropdownMenuItem onSelect={() => onAccountFilterChange(null)}>
               <Users className="size-3.5 shrink-0" />
-              所有账号
+              {t("所有账号")}
               {!effectiveFilter && <Check className="ml-auto size-3.5 shrink-0" />}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
@@ -174,36 +156,6 @@ function officialAccountFor(
   accountId: string,
 ): CreditOfficialUsageAccount | undefined {
   return officialUsage?.accounts.find((account) => account.accountId === accountId);
-}
-
-function chartPoints(daily: CreditStatsDailyPoint[], range: RangeKey) {
-  const today = dateKey(new Date());
-  const firstDate = range === "today" ? today : range === "7d" ? dateDaysAgo(6) : dateDaysAgo(29);
-  return daily.filter((point) => {
-    if (range === "month") {
-      return point.date.startsWith(`${today.slice(0, 7)}-`);
-    }
-    return point.date >= firstDate && point.date <= today;
-  });
-}
-
-function rangeUsage(
-  summary: CreditStatistics["summary"] | CreditOfficialUsage["summary"],
-  daily: CreditStatsDailyPoint[],
-  range: RangeKey,
-): number {
-  switch (range) {
-    case "today":
-      return summary.usageToday;
-    case "7d":
-      return summary.usage7Days;
-    case "month":
-      return summary.usageThisMonth;
-    case "30d":
-      return daily
-        .filter((point) => point.date >= dateDaysAgo(29) && point.date <= dateKey(new Date()))
-        .reduce((sum, point) => sum + point.usage, 0);
-  }
 }
 
 /* 最近事件卡片隐藏后 checkinLabel 一并停用。恢复时取消本注释。
@@ -241,34 +193,6 @@ function resourceName(resource: CreditResource): string {
   return resource.packageName || resource.packageCode || t("未命名资源包");
 }
 
-function StatMetric({
-  icon: Icon,
-  label,
-  value,
-  divided = false,
-}: {
-  icon: LucideIcon;
-  label: string;
-  value: string;
-  divided?: boolean;
-}) {
-  return (
-    <div
-      className={`flex min-w-0 flex-col items-center justify-center px-4 py-5 text-center sm:py-3 ${
-        divided ? "sm:border-l sm:border-border/60" : ""
-      }`}
-    >
-      <div className="flex max-w-full items-center justify-center gap-2 text-[13px] font-medium leading-5 text-muted-foreground">
-        <Icon className="size-4 shrink-0 stroke-[1.75]" aria-hidden="true" />
-        <span className="truncate">{label}</span>
-      </div>
-      <div className="mt-3 max-w-full truncate text-[26px] font-semibold leading-8 tracking-[-0.025em] text-foreground tabular-nums" style={{ fontFamily: '"Bricolage Grotesque Variable", "SF Pro Display", ui-sans-serif, sans-serif' }}>
-        {value}
-      </div>
-    </div>
-  );
-}
-
 /** 模型趋势共享数据色板；颜色由浅色/深色主题 token 提供。 */
 const MODEL_COLORS = [
   "var(--data-series-emerald)",
@@ -280,19 +204,15 @@ const MODEL_COLORS = [
   "var(--data-series-sky)",
   "var(--data-series-lime)",
 ];
-const MAX_MODELS = 5;
-const OTHER_MODEL = t("其他");
 
-interface ModelChartPoint {
-  date: string;
-  total: number;
-  [model: string]: number | string;
+function modelLabel(model: string) {
+  return model === "—" ? t("未知模型") : model;
 }
 
 type CreditBarShapeProps = ComponentProps<typeof Rectangle> & {
   segmentKey: string;
   seriesKeys: string[];
-  payload?: ModelChartPoint;
+  payload?: CreditChartPoint;
   value?: number | [number, number];
 };
 
@@ -337,34 +257,18 @@ function CreditBarShape({
   );
 }
 
-/** 从官方 daily（全量按模型聚合）构建层叠数据；模型按总消耗取前 N，其余并入「其他」。 */
-function buildStackedChart(
-  daily: CreditStatsDailyPoint[],
-): { models: string[]; points: ModelChartPoint[] } {
-  const modelTotals = new Map<string, number>();
-  for (const point of daily) {
-    for (const model of point.models ?? []) {
-      modelTotals.set(model.model, (modelTotals.get(model.model) ?? 0) + model.credit);
-    }
-  }
-  const topModels = [...modelTotals.entries()]
-    .sort((left, right) => right[1] - left[1])
-    .slice(0, MAX_MODELS)
-    .map(([model]) => model);
-
-  const points: ModelChartPoint[] = daily.map((point) => {
-    const entry: ModelChartPoint = { date: point.date, total: point.usage };
-    for (const model of point.models ?? []) {
-      const key = topModels.includes(model.model) ? model.model : OTHER_MODEL;
-      entry[key] = (typeof entry[key] === "number" ? entry[key] : 0) + model.credit;
-    }
-    return entry;
-  });
-  const models = [...topModels];
-  if (points.some((point) => point[OTHER_MODEL] !== undefined)) {
-    models.push(OTHER_MODEL);
-  }
-  return { models, points };
+/** 趋势和模型分类各自保存筛选条件，共用相同的日期与账号口径。 */
+function useCreditFilter(source: CreditStatistics | CreditOfficialUsage) {
+  const [accountId, setAccountId] = useState<string | null>(null);
+  const [range, setRange] = useState<RangeKey>("30d");
+  const bounds = rangeBounds(range);
+  const selection = creditSelection(source, accountId, bounds);
+  const accountProps = {
+    accounts: source.accounts,
+    accountFilter: selection.account?.accountId ?? null,
+    onAccountFilterChange: setAccountId,
+  };
+  return { ...selection, bounds, accountProps, rangeProps: { value: range, onChange: setRange } };
 }
 
 function TrendChart({
@@ -374,119 +278,56 @@ function TrendChart({
   stats: CreditStatistics;
   officialUsage?: CreditOfficialUsage;
 }) {
-  /** null = 所有账号汇总；本卡片独立，不影响其他卡片 */
-  const [accountFilter, setAccountFilter] = useState<string | null>(null);
-  /** 本卡片独立的时间范围，不影响其他卡片 */
-  const [range, setRange] = useState<RangeKey>("30d");
   const official = isOfficialUsageAvailable(officialUsage) ? officialUsage : undefined;
-  const officialAvailable = Boolean(official);
-  const filterAccounts = official ? official.accounts : stats.accounts;
-  const activeFilterAccount =
-    accountFilter && filterAccounts.some((account) => account.accountId === accountFilter)
-      ? filterAccounts.find((account) => account.accountId === accountFilter)
-      : undefined;
-  const effectiveFilter = activeFilterAccount?.accountId ?? null;
-  const officialAccount = effectiveFilter ? officialAccountFor(official, effectiveFilter) : undefined;
-  const localAccount = effectiveFilter
-    ? stats.accounts.find((account) => account.accountId === effectiveFilter)
-    : undefined;
-  // 选中账号时切到该账号的逐日数据与汇总；否则用全部账号的聚合
-  const daily = official
-    ? (officialAccount ? officialAccount.daily ?? [] : official.daily)
-    : (localAccount ? localAccount.daily ?? [] : stats.daily);
-  const summary = official
-    ? (officialAccount
-        ? {
-            usageToday: officialAccount.usageToday ?? 0,
-            usage7Days: officialAccount.usage7Days ?? 0,
-            usageThisMonth: officialAccount.usageThisMonth ?? 0,
-          }
-        : official.summary)
-    : (localAccount
-        ? {
-            usageToday: localAccount.usageToday,
-            usage7Days: localAccount.usage7Days,
-            usageThisMonth: localAccount.usageThisMonth,
-          }
-        : stats.summary);
-  const basePoints = chartPoints(daily, range);
-  const hasDataSource = officialAvailable || Boolean(stats.coverageStartAt);
-
-  // 官方 daily 带全量模型聚合 → 层叠柱（按模型）；否则单层「本地观察」柱
-  const hasModelDetail = (official?.daily ?? []).some((point) => (point.models?.length ?? 0) > 0);
-  const stacked = official && hasModelDetail ? buildStackedChart(basePoints) : null;
-  const chartData: ModelChartPoint[] = stacked
-    ? stacked.points
-    : basePoints.map((point) => ({ date: point.date, total: point.usage }));
-
-  // 单层本地数据实际使用 `total` 字段；官方数据才按模型名称分层。
-  const series = stacked ? stacked.models : ["total"];
+  const { accountProps, rangeProps, bounds, unavailable, series, points, total } = useCreditFilter(official ?? stats);
+  const hasDataSource = Boolean(official || stats.coverageStartAt);
+  const seriesKeys = series.map(({ key }) => key);
   const chartConfig: ChartConfig = {};
-  for (const model of series) {
-    chartConfig[model] = {
-      label: model === "total" ? "总消耗" : model,
-      ...(stacked
-        ? { color: MODEL_COLORS[series.indexOf(model) % MODEL_COLORS.length] }
-        : { color: "var(--data-series-emerald)" }),
+  const labels: Record<string, string> = {
+    total: t("总消耗"),
+    other: t("其他"),
+    unassigned: t("未分配"),
+  };
+  series.forEach(({ key, model }, index) => {
+    chartConfig[key] = {
+      label: model !== undefined ? modelLabel(model) : labels[key],
+      color: MODEL_COLORS[index % MODEL_COLORS.length],
     };
-  }
+  });
 
-  const hasObservedUsage = chartData.some((point) => point.total > 0);
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="trend-chart-title">
-      <div className="px-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
         <h2 id="trend-chart-title" className="text-[13px] font-medium leading-5">
-          {officialAvailable ? t("官方积分消耗") : t("本地观察积分消耗")}
+          {official ? t("官方积分消耗") : t("本地观察积分消耗")}
         </h2>
+        <StatsDateRange bounds={bounds} />
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
-        <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-            <CardDescription className="min-w-0 text-xs">
-              {officialAvailable
-                ? t("来自 WorkBuddy 官方请求用量 · {p0} 至 {p1}", { p0: (official?.rangeStart), p1: (official?.rangeEnd) })
-                : t("只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。")}
-            </CardDescription>
-            <div className="flex max-w-full flex-wrap items-center gap-1.5">
-              <AccountFilterMenu
-                accounts={filterAccounts}
-                accountFilter={effectiveFilter}
-                onAccountFilterChange={setAccountFilter}
-                ariaLabel={t("按账号筛选趋势")}
-              />
-              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label={t("趋势范围")}>
-                {RANGE_OPTIONS.map((option) => (
-                  <button
-                    key={option.key}
-                    type="button"
-                    className={`cursor-pointer rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-                      range === option.key
-                        ? "bg-background font-medium text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                    onClick={() => setRange(option.key)}
-                    aria-pressed={range === option.key}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+        <CardHeader className="gap-2 px-4 pt-3 pb-0 sm:px-5">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <AccountFilterMenu {...accountProps} ariaLabel={t("按账号筛选趋势")} />
+            <StatsRangePicker {...rangeProps} label={t("趋势范围")} />
           </div>
+          {!official && (
+            <CardDescription className="text-xs">
+              {t("只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。")}
+            </CardDescription>
+          )}
         </CardHeader>
         <CardContent className="min-w-0 px-4 pt-3 pb-4 sm:px-5">
         {!hasDataSource ? (
           <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
             {t("尚无积分快照。首次成功采集后，统计会从该时刻开始累计。")}
           </div>
-        ) : chartData.length === 0 ? (
+        ) : points.length === 0 ? (
           <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-            {t("当前口径暂无可展示的观察数据。")}
+            {unavailable ? t("该账号官方用量暂不可用。") : t("当前口径暂无可展示的观察数据。")}
           </div>
         ) : (
           <>
-            <ChartContainer config={chartConfig} className="h-56 w-full">
-              <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+            <ChartContainer config={chartConfig} className="h-56 w-full short-window:h-44">
+              <BarChart data={points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                 <CartesianGrid vertical={false} strokeDasharray="3 3" />
                 <XAxis
                   dataKey="date"
@@ -502,48 +343,51 @@ function TrendChart({
                     <ChartTooltipContent
                       labelFormatter={(_, payload) => {
                         const item = Array.isArray(payload) ? payload[0] : payload;
-                        return t("{p0} 消耗", { p0: (formatChartDate(String(item?.payload?.date ?? ""))) });
+                        return t("{p0} 消耗 {p1} 积分", {
+                          p0: item?.payload?.date,
+                          p1: formatCredits(item?.payload?.total),
+                        });
                       }}
                     />
                   }
                 />
-                {series.map((model, index) => (
+                {seriesKeys.map((key) => (
                   <Bar
-                    key={model}
-                    dataKey={model}
+                    key={key}
+                    dataKey={key}
                     stackId="usage"
-                    fill={stacked ? MODEL_COLORS[index % MODEL_COLORS.length] : "var(--color-total)"}
+                    fill={`var(--color-${key})`}
                     stroke="var(--background)"
                     strokeWidth={2}
                     maxBarSize={28}
-                    shape={<CreditBarShape segmentKey={model} seriesKeys={series} />}
+                    shape={<CreditBarShape segmentKey={key} seriesKeys={seriesKeys} />}
                     isAnimationActive={false}
                   />
                 ))}
               </BarChart>
             </ChartContainer>
-            {stacked && (
+            {seriesKeys[0] !== "total" && (
               <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
-                {stacked.models.map((model, index) => (
-                  <span key={model} className="inline-flex items-center gap-1.5">
-                    <span className="h-2 w-2 shrink-0 rounded-[2px]" style={{ backgroundColor: MODEL_COLORS[index % MODEL_COLORS.length] }} aria-hidden="true" />
-                    {model}
+                {seriesKeys.map((key) => (
+                  <span key={key} className="inline-flex min-w-0 items-center gap-1.5">
+                    <span className="h-2 w-2 shrink-0 rounded-[2px]" style={{ backgroundColor: chartConfig[key].color }} aria-hidden="true" />
+                    <span className="truncate">{chartConfig[key].label}</span>
                   </span>
                 ))}
               </div>
             )}
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>
-                {hasObservedUsage
-                  ? t("当前口径合计 {p0} 积分", { p0: (formatCredits(rangeUsage(summary, daily, range))) })
-                  : officialAvailable
+              <span className="font-medium text-foreground tabular-nums">
+                {total > 0
+                  ? t("合计 {p0} 积分", { p0: formatCredits(total) })
+                  : official
                     ? t("官方已返回明细，当前范围暂无积分消耗")
                     : t("已采集快照，暂未观察到余额下降")}
               </span>
-              <span>{officialAvailable ? t("数据更新于 {p0}", { p0: (formatDateTime(official?.collectedAt ?? stats.generatedAt)) }) : t("数据覆盖至 {p0}", { p0: (formatDate(stats.generatedAt)) })}</span>
+              <span>{official ? t("数据更新于 {p0}", { p0: formatDateTime(official.collectedAt ?? stats.generatedAt) }) : t("数据覆盖至 {p0}", { p0: formatDate(stats.generatedAt) })}</span>
             </div>
             <p className="sr-only">
-              {chartData.map((point) => t("{p0} 消耗 {p1} 积分", { p0: (point.date), p1: (formatCredits(point.total)) })).join("；")}
+              {points.map((point) => t("{p0} 消耗 {p1} 积分", { p0: point.date, p1: formatCredits(point.total) })).join(" · ")}
             </p>
           </>
         )}
@@ -707,26 +551,28 @@ function ResourceBreakdown({ credit, loading }: { credit?: CreditExpiry; loading
   );
 }
 
-function ModelBreakdownRows({ models }: { models: CreditOfficialUsageModel[] }) {
-  const totalCredit = models.reduce((sum, model) => sum + model.credit, 0);
-  const totalRequests = models.reduce((sum, model) => sum + model.requestCount, 0);
+function ModelBreakdownRows({ models, totalCredit, totalRequests }: {
+  models: CreditOfficialUsageModel[];
+  totalCredit: number;
+  totalRequests: number;
+}) {
 
   return (
     <div className="space-y-3">
       {models.slice(0, 8).map((model) => {
         const ratio = totalCredit > 0 ? model.credit / totalCredit : totalRequests > 0 ? model.requestCount / totalRequests : 0;
         const percent = ratio * 100;
-        const label = model.model === "—" ? "未知模型" : model.model;
+        const label = modelLabel(model.model);
         return (
           <div key={model.model} className="min-w-0">
-            <div className="flex min-w-0 items-center justify-between gap-3 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
               <span className="min-w-0 truncate font-medium" title={label}>
                 {label}
               </span>
-              <span className="shrink-0 text-muted-foreground">
-                {formatCredits(model.credit)} 积分 · {formatCredits(model.requestCount)} 次
+              <span className="text-muted-foreground tabular-nums">
+                {t("{p0} 积分 · {p1} 次请求", { p0: formatCredits(model.credit), p1: formatCredits(model.requestCount) })}
                 <span className="ml-1.5 font-medium text-foreground">
-                  {percent < 0.05 ? "<0.1%" : `${percent.toFixed(1)}%`}
+                  {percent > 0 && percent < 0.05 ? "<0.1%" : `${percent.toFixed(1)}%`}
                 </span>
               </span>
             </div>
@@ -745,93 +591,43 @@ function ModelBreakdown({
 }: {
   officialUsage: CreditOfficialUsage;
 }) {
-  /** null = 所有账号汇总；本卡片独立，不影响其他卡片 */
-  const [accountFilter, setAccountFilter] = useState<string | null>(null);
-  /** 本卡片独立的时间范围，不影响其他卡片 */
-  const [range, setRange] = useState<RangeKey>("30d");
-  const filterAccounts = officialUsage.accounts;
-  const activeFilterAccount =
-    accountFilter && filterAccounts.some((account) => account.accountId === accountFilter)
-      ? filterAccounts.find((account) => account.accountId === accountFilter)
-      : undefined;
-  const effectiveFilter = activeFilterAccount?.accountId ?? null;
-  // 按选中账号 + 时间范围，从逐日模型聚合求和（全量，不受明细条数上限影响）
-  const basePoints = chartPoints(
-    effectiveFilter ? activeFilterAccount?.daily ?? [] : officialUsage.daily,
-    range,
-  );
-  const rangeModelMap = new Map<string, { requestCount: number; credit: number }>();
-  for (const point of basePoints) {
-    for (const item of point.models ?? []) {
-      const entry = rangeModelMap.get(item.model) ?? { requestCount: 0, credit: 0 };
-      entry.requestCount += item.requestCount;
-      entry.credit += item.credit;
-      rangeModelMap.set(item.model, entry);
-    }
-  }
-  const models = [...rangeModelMap.entries()]
-    .map(([model, value]) => ({ model, requestCount: value.requestCount, credit: value.credit }))
-    .sort(
-      (a, b) =>
-        b.credit - a.credit ||
-        b.requestCount - a.requestCount ||
-        a.model.localeCompare(b.model),
-    );
-  const totalCredit = models.reduce((sum, model) => sum + model.credit, 0);
+  const { accountProps, rangeProps, bounds, unavailable, models, total, unassigned } = useCreditFilter(officialUsage);
   const totalRequests = models.reduce((sum, model) => sum + model.requestCount, 0);
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="model-breakdown-title">
-      <div className="px-1">
-        <h2 id="model-breakdown-title" className="text-[13px] font-medium leading-5">{t("按模型分类")}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <h2 id="model-breakdown-title" className="flex items-center gap-2 text-[13px] font-medium leading-5">
+          {t("按模型分类")}
+          {models.length > 0 && <Badge variant="outline">{t("{p0} 个模型", { p0: models.length })}</Badge>}
+        </h2>
+        <StatsDateRange bounds={bounds} />
       </div>
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardHeader className="gap-0 px-4 pt-3 pb-0 sm:px-5">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <Badge variant="outline" className="shrink-0">
-              {models.length} 个模型
-            </Badge>
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
-              <AccountFilterMenu
-                accounts={filterAccounts}
-                accountFilter={effectiveFilter}
-                onAccountFilterChange={setAccountFilter}
-                ariaLabel={t("按账号筛选模型分类")}
-              />
-              <div className="flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" aria-label={t("模型分类时间范围")}>
-                {RANGE_OPTIONS.map((option) => (
-                  <button
-                    key={option.key}
-                    type="button"
-                    className={`rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-                      range === option.key
-                        ? "bg-background font-medium text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                    onClick={() => setRange(option.key)}
-                    aria-pressed={range === option.key}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <AccountFilterMenu {...accountProps} ariaLabel={t("按账号筛选模型分类")} />
+            <StatsRangePicker {...rangeProps} label={t("模型分类时间范围")} />
           </div>
         </CardHeader>
-        {models.length === 0 ? (
-        <CardContent className="px-4 py-8 text-center text-sm text-muted-foreground sm:px-5">
-          {activeFilterAccount && !activeFilterAccount.ok ? t("该账号官方用量暂不可用。") : t("官方暂无可用的模型消耗明细。")}
-        </CardContent>
-      ) : (
         <CardContent className="px-4 pt-3 pb-4 sm:px-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>共 {formatCredits(totalRequests)} 次请求</span>
-            <span className="font-medium text-foreground">合计 {formatCredits(totalCredit)} 积分</span>
-          </div>
-          <ModelBreakdownRows models={models} />
+          {(models.length > 0 || total > 0) && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+              <span>{unassigned > 0
+                ? t("未分配 {p0} 积分（缺少模型明细）", { p0: formatCredits(unassigned) })
+                : t("共 {p0} 次请求", { p0: formatCredits(totalRequests) })}</span>
+              <span className="font-medium text-foreground">{t("合计 {p0} 积分", { p0: formatCredits(total) })}</span>
+            </div>
+          )}
+          {models.length === 0 ? (
+            <p className="py-5 text-center text-sm text-muted-foreground">
+              {unavailable ? t("该账号官方用量暂不可用。") : t("官方暂无可用的模型消耗明细。")}
+            </p>
+          ) : (
+            <ModelBreakdownRows models={models} totalCredit={total} totalRequests={totalRequests} />
+          )}
           {models.length > 8 && <p className="mt-3 text-[11px] text-muted-foreground">{t("已展示消耗最高的 8 个模型，其余模型仍计入上方合计。")}</p>}
         </CardContent>
-      )}
       </Card>
     </section>
   );
@@ -917,7 +713,10 @@ function OfficialUsageBreakdown({
         <div className="flex items-start gap-2 border-b bg-amber-500/[0.06] px-4 py-2.5 text-xs text-amber-800 sm:px-5">
           <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
           <span>
-            仅展示最近 {officialUsage.detailLimitPerAccount} 条请求明细；合计使用官方返回的全部 {formatCredits(totalRequests)} 条请求。
+            {t("每个账号仅展示最近 {p0} 条请求明细，合计包含全部 {p1} 次请求。", {
+              p0: formatCredits(officialUsage.detailLimitPerAccount),
+              p1: formatCredits(totalRequests),
+            })}
           </span>
         </div>
       )}
@@ -1170,94 +969,50 @@ function UnselectedRecentEvents({ events }: { events: CreditStatsEvent[] }) {
 }
 */
 
-/** 当前会话内共用一份统计数据；只有「刷新统计」才会重新采集。 */
-let cachedStatistics: CreditStatistics | null = null;
-let statisticsInflight: Promise<CreditStatistics> | null = null;
-
-/** 进入统计页时距上次刷新超过此时长（ms）则自动触发一次刷新统计 */
-const STATISTICS_AUTO_REFRESH_MS = 30 * 60 * 1000;
-
-/** 最近一次「刷新统计」完成的时刻（会话级，0 = 从未刷新过） */
-let lastStatisticsRefreshAt = 0;
-
-function rememberStatistics(next: CreditStatistics): CreditStatistics {
-  cachedStatistics = next;
-  return next;
-}
-
-function loadCachedStatistics(refresh: boolean): Promise<CreditStatistics> {
-  if (!refresh && cachedStatistics) return Promise.resolve(cachedStatistics);
-  if (!refresh && statisticsInflight) return statisticsInflight;
-  const pending = api.getCreditStatistics(refresh).then(rememberStatistics);
-  statisticsInflight = pending;
-  return pending.finally(() => {
-    if (statisticsInflight === pending) statisticsInflight = null;
-  });
-}
+/** 打开页面时复用 30 分钟内的统计。演示模式不触发自动刷新。 */
+const statistics = createCreditStatsLoader(async (refresh) => {
+  await useAccountsStore.getState().fetchAll();
+  const { error, accounts, refreshCredits } = useAccountsStore.getState();
+  if (error) throw new Error(error);
+  if (refresh && accounts.length > 0) {
+    await refreshCredits(accounts.map((account) => account.id));
+  }
+  return api.getCreditStatistics(refresh);
+}, api.isDemoMode() ? Infinity : 30 * 60 * 1000);
 
 export default function CreditStatsPage() {
-  const {
-    accounts,
-    creditMap,
-    creditLoadingMap,
-    fetchAll,
-    refreshCredits,
-  } = useAccountsStore();
-  const [stats, setStats] = useState<CreditStatistics | null>(cachedStatistics);
-  const [loading, setLoading] = useState(!cachedStatistics);
+  useLang();
+  const { accounts, creditMap, creditLoadingMap } = useAccountsStore();
+  const [stats, setStats] = useState(statistics.current);
+  const [loading, setLoading] = useState(!statistics.current);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(
-    async (refresh = false) => {
-      if (!refresh && cachedStatistics) {
-        setStats(cachedStatistics);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-      setLoading(true);
-      setError(null);
-      try {
-        await fetchAll();
-        const accountState = useAccountsStore.getState();
-        if (accountState.error) {
-          throw new Error(accountState.error);
-        }
-        const currentAccounts = accountState.accounts;
-        const ids = currentAccounts.map((account) => account.id);
-        if (refresh && ids.length > 0) {
-          await refreshCredits(ids);
-        }
-        setStats(await loadCachedStatistics(refresh));
-        if (refresh) lastStatisticsRefreshAt = Date.now();
-      } catch (cause) {
-        setError(api.asError(cause));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [fetchAll, refreshCredits],
-  );
+  const load = useCallback(async (action: CreditStatsAction) => {
+    setLoading(true);
+    setError(null);
+    try {
+      setStats(await statistics.load(action));
+    } catch (cause) {
+      setError(api.asError(cause));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    // 已有会话缓存且距上次刷新超过 30 分钟时，进入页面自动刷新一次统计
-    const autoRefresh =
-      !api.isDemoMode() &&
-      cachedStatistics !== null &&
-      Date.now() - lastStatisticsRefreshAt >= STATISTICS_AUTO_REFRESH_MS;
-    void load(autoRefresh);
+    void load("open");
   }, [load]);
 
   const officialUsage = stats?.officialUsage;
   const official = isOfficialUsageAvailable(officialUsage) ? officialUsage : undefined;
 
   return (
-    <div className="mx-auto w-full max-w-[1180px] min-w-0 px-4 py-6 sm:px-8 sm:py-9">
-      <header className="mb-10 flex min-w-0 flex-wrap items-start justify-between gap-4 sm:mb-12">
-        <div className="min-w-0">
-          <h1 className="text-[28px] font-semibold tracking-tight">{t("积分统计")}</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}
+    <div className="mx-auto w-full max-w-[1180px] min-w-0 px-4 py-6 sm:px-8 sm:py-9 short-window:px-5 short-window:py-4">
+      <header className="mb-10 flex min-w-0 flex-wrap items-start justify-between gap-4 sm:mb-12 short-window:mb-4 short-window:items-center short-window:gap-2">
+        <div className="min-w-0 short-window:flex short-window:flex-wrap short-window:items-baseline short-window:gap-x-3">
+          <h1 className="text-[28px] font-semibold tracking-tight short-window:text-[22px]">{t("积分统计")}</h1>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground short-window:mt-0 short-window:text-xs">
+            {t("数据更新于 {p0}", { p0: stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—" })}
           </p>
         </div>
         <DemoAction>
@@ -1265,11 +1020,11 @@ export default function CreditStatsPage() {
             className="shrink-0"
             variant="outline"
             size="sm"
-            onClick={() => void load(true)}
+            onClick={() => void load("refresh")}
             disabled={loading}
           >
             {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            刷新统计
+            {t("刷新统计")}
           </Button>
         </DemoAction>
       </header>
@@ -1280,7 +1035,7 @@ export default function CreditStatsPage() {
           <AlertTitle>{t("统计加载失败")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
             <span>{error}</span>
-            <Button size="sm" variant="outline" onClick={() => void load()}>
+            <Button size="sm" variant="outline" onClick={() => void load("retry")} disabled={loading}>
               {t("重试")}
             </Button>
           </AlertDescription>
@@ -1293,12 +1048,12 @@ export default function CreditStatsPage() {
           {t("正在采集账号积分并加载统计…")}
         </div>
       ) : stats ? (
-        <div className="min-w-0 space-y-12">
+        <div className="min-w-0 space-y-12 short-window:space-y-5">
           {accounts.length === 0 && (
             <Alert>
               <CircleAlert />
               <AlertTitle>{t("暂无当前账号")}</AlertTitle>
-              <AlertDescription>{t("可以先去账号管理导入或登录账号；历史事件仍会保留在下方最近事件中。")}</AlertDescription>
+              <AlertDescription>{t("请先在账号管理中导入或登录账号。")}</AlertDescription>
             </Alert>
           )}
 
@@ -1306,7 +1061,7 @@ export default function CreditStatsPage() {
             <Alert variant="warning">
               <CircleAlert />
               <AlertTitle>
-                {officialUsage.status === "partial" ? "部分账号官方用量未同步" : "官方用量暂不可用"}
+                {officialUsage.status === "partial" ? t("部分账号官方用量未同步") : t("官方用量暂不可用")}
               </AlertTitle>
               <AlertDescription>
                 {officialUsage.status === "partial"
@@ -1322,7 +1077,7 @@ export default function CreditStatsPage() {
           )}
 
           <Card className="min-w-0 gap-0 overflow-hidden rounded-2xl bg-card/70 py-0 shadow-none" aria-label={t("积分总览")}>
-            <CardContent className="grid min-w-0 grid-cols-1 divide-y divide-border/60 p-0 sm:grid-cols-4 sm:divide-y-0 sm:py-5">
+            <StatMetrics>
               <StatMetric
                 icon={Sparkles}
                 label={t("剩余积分")}
@@ -1332,21 +1087,18 @@ export default function CreditStatsPage() {
                 icon={TrendingDown}
                 label={t("今日消耗")}
                 value={formatCredits(official ? official.summary.usageToday : stats.summary.usageToday)}
-                divided
               />
               <StatMetric
                 icon={CalendarDays}
                 label={t("近 7 天消耗")}
                 value={formatCredits(official ? official.summary.usage7Days : stats.summary.usage7Days)}
-                divided
               />
               <StatMetric
                 icon={CalendarRange}
                 label={t("本月消耗")}
                 value={formatCredits(official ? official.summary.usageThisMonth : stats.summary.usageThisMonth)}
-                divided
               />
-            </CardContent>
+            </StatMetrics>
           </Card>
 
           {!official && !stats.coverageStartAt && stats.events.some((event) => event.kind === "checkin") && (

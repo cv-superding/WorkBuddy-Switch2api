@@ -7,7 +7,7 @@ function isThemePreference(value: string | null): value is ThemePreference {
   return value === "system" || value === "light" || value === "dark";
 }
 
-export function getThemePreference(): ThemePreference {
+function readThemePreference(): ThemePreference {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     if (isThemePreference(stored)) return stored;
@@ -22,6 +22,18 @@ export function getThemePreference(): ThemePreference {
   return "system";
 }
 
+let current = readThemePreference();
+const listeners = new Set<() => void>();
+
+export function getThemePreference(): ThemePreference {
+  return current;
+}
+
+export function subscribeTheme(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function applyTheme(preference: ThemePreference) {
   const dark =
     preference === "dark" ||
@@ -29,22 +41,38 @@ export function applyTheme(preference: ThemePreference) {
   document.documentElement.classList.toggle("dark", dark);
 }
 
+function updateTheme(preference: ThemePreference) {
+  const changed = current !== preference;
+  current = preference;
+  applyTheme(current);
+  if (changed) listeners.forEach((listener) => listener());
+}
+
 export function setThemePreference(preference: ThemePreference) {
   try {
     localStorage.setItem(THEME_STORAGE_KEY, preference);
     localStorage.removeItem(LEGACY_DARK_STORAGE_KEY);
   } catch {
-    // 存储不可用时仍立即应用当前选择。
+    // 存储不可用时，本次会话仍保留手动选择。
   }
-  applyTheme(preference);
+  updateTheme(preference);
 }
 
 export function watchSystemTheme() {
   const media = window.matchMedia("(prefers-color-scheme: dark)");
   const onChange = () => {
-    if (getThemePreference() === "system") applyTheme("system");
+    if (current === "system") applyTheme(current);
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== THEME_STORAGE_KEY && event.key !== LEGACY_DARK_STORAGE_KEY) return;
+    if (event.storageArea !== localStorage) return;
+    updateTheme(readThemePreference());
   };
 
   media.addEventListener("change", onChange);
-  return () => media.removeEventListener("change", onChange);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    media.removeEventListener("change", onChange);
+    window.removeEventListener("storage", onStorage);
+  };
 }

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
-import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation } from "react-router-dom";
-import { ArrowLeftRight, ArrowUp, ChartColumn, Globe, HardDrive, Menu, Network, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeftRight, ArrowUp, ChartColumn, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import * as api from "@/lib/api";
@@ -10,8 +10,6 @@ import ApiProxyPage from "@/pages/ApiProxyPage";
 import TransferPage from "@/pages/TransferPage";
 import CacheMovePage from "@/pages/CacheMovePage";
 import UpdateGuardPage from "@/pages/UpdateGuardPage";
-import CreditStatsPage from "@/pages/CreditStatsPage";
-import TokenStatsPage from "@/pages/TokenStatsPage";
 import SettingsPage from "@/pages/SettingsPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { PageErrorBoundary } from "@/components/error-boundary";
@@ -25,6 +23,48 @@ import { useCreditAutoRefresh } from "@/lib/use-credit-auto-refresh";
 import { useWorkbuddyStatusRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { useAccountsStore } from "@/stores/accounts";
 import { t, useLang } from "@/lib/i18n";
+
+const CreditStatsPage = lazy(() => import("@/pages/CreditStatsPage").catch(statsLoadFailed));
+const TokenStatsPage = lazy(() => import("@/pages/TokenStatsPage").catch(statsLoadFailed));
+
+function statsLoadFailed(error: unknown) {
+  console.error("[StatsPage] 统计页面加载失败", error);
+  return { default: StatsLoadError };
+}
+
+function StatsLoadError() {
+  const navigate = useNavigate();
+  // 浏览器会缓存失败的模块请求，整页刷新可重置后再拉新部署的分块。
+  function retryPage() {
+    window.location.reload();
+  }
+
+  return (
+    <div role="alert" className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-6 text-center">
+      <CircleAlert className="size-8 text-destructive" aria-hidden />
+      <h2 className="font-semibold">{t("统计页面加载失败")}</h2>
+      <p className="text-sm text-muted-foreground">{t("重试将重新载入当前页面。")}</p>
+      <div className="flex gap-2">
+        <Button onClick={retryPage}>
+          <RotateCcw className="size-4" aria-hidden />
+          {t("重试")}
+        </Button>
+        <Button variant="outline" onClick={() => navigate("/")}>
+          {t("返回账号管理")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function RouteLoading() {
+  return (
+    <div role="status" className="flex min-h-[60vh] items-center justify-center gap-2 p-6 text-sm text-muted-foreground">
+      <Loader2 className="size-4 animate-spin" aria-hidden />
+      {t("加载中…")}
+    </div>
+  );
+}
 
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
@@ -121,6 +161,9 @@ function Layout() {
   const [menuOpen, setMenuOpen] = useState(false);
   const page = NAV_GROUPS.flatMap((group) => group.items).find((item) => item.path === pathname);
   useLang(); // 语言切换时整棵树重渲染
+  useEffect(() => {
+    void useAccountsStore.getState().refreshStatus();
+  }, []);
   const hasUnifiedTitleBar =
     api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
   useCreditAutoRefresh();
@@ -181,7 +224,9 @@ function Layout() {
       </aside>
       <main className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
         <PageErrorBoundary label={page && t(page.label)}>
-          <Outlet />
+          <Suspense fallback={<RouteLoading />}>
+            <Outlet />
+          </Suspense>
         </PageErrorBoundary>
       </main>
     </div>
@@ -199,7 +244,7 @@ export default function App() {
 
   return (
     <TooltipProvider delayDuration={250}>
-      <Router>
+      <Router useTransitions={false}>
         <Routes>
           <Route element={<Layout />}>
             <Route path="/" element={<AccountsPage />} />

@@ -275,12 +275,22 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
         if !matches!(role, "system" | "developer" | "assistant") {
             continue;
         }
+        // 提前算成 bool：后面要 get_mut(item)，不能再持有 role 的借用。
+        let is_system_prompt = matches!(role, "system" | "developer");
         let Some(content) = item.get_mut("content") else {
             continue;
         };
         match content {
             Value::String(s) => {
                 let mut next = s.clone();
+                // 先摘 DSH 工具指导段（按空行整段判断），再做单点替换；
+                // 顺序反了的话裸 @ 变全角 ＠ 会破坏段落锚点。
+                if is_system_prompt {
+                    if let Some(v) = strip_dsh_tool_guidance(&next) {
+                        next = v;
+                        hits += 1;
+                    }
+                }
                 if let Some(v) = strip_identity_declarations(&next) {
                     next = v;
                     hits += 1;
@@ -301,6 +311,12 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
                     else {
                         continue;
                     };
+                    if is_system_prompt {
+                        if let Some(v) = strip_dsh_tool_guidance(&next) {
+                            next = v;
+                            hits += 1;
+                        }
+                    }
                     if let Some(v) = strip_identity_declarations(&next) {
                         next = v;
                         hits += 1;
@@ -318,6 +334,81 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
     if hits > 0 {
         degraded.push(format!("国内版渠道指纹清洗 {hits} 处"));
     }
+}
+
+/// DSH（DeepSeek Harness）部署指令里会被国内版 11128 判成「非官方渠道」的
+/// **文件工具指导段落**（issue #9）。
+///
+/// 上游按「指令文本指纹」识别第三方 agent 框架：persona + read / apply_patch /
+/// glob / grep 等文件工具说明会被拦；任务跟踪 / Bash / CUA 等其余段落放行。
+/// 因此按空行切段、整段摘掉命中的指导段，保留 persona 与其余段落。
+///
+/// 强特征（DSH 特有的措辞）命中至少一段才动手，避免误伤普通系统提示词里
+/// 只写了「Read a file before editing」之类通用句子的情况。
+const DSH_TOOL_STRONG_MARKERS: &[(&str, &str)] = &[
+    (
+        "tokens prefixed with",
+        "are paths the user explicitly referenced",
+    ),
+    ("non-zero exits are reported as", "[exit code: n]"),
+    ("use the read tool", "not shell commands like cat"),
+    ("prefer apply_patch over separate edit calls", ""),
+    ("use the glob tool", "not shell find"),
+    ("use the grep tool", "not shell grep"),
+];
+
+/// 弱特征：只有与强特征同时出现（说明整条 system 就是 DSH 的部署指令）才摘。
+const DSH_TOOL_WEAK_MARKERS: &[(&str, &str)] = &[
+    ("read an existing file before overwriting it with write", ""),
+    ("read a file before editing it unless you just created", ""),
+];
+
+fn matches_tool_marker(paragraph_lower: &str, markers: &[(&str, &str)]) -> bool {
+    markers.iter().any(|(anchor, extra)| {
+        paragraph_lower.contains(anchor) && (extra.is_empty() || paragraph_lower.contains(extra))
+    })
+}
+
+fn is_dsh_tool_guidance(paragraph: &str) -> bool {
+    let lower = paragraph.to_ascii_lowercase();
+    matches_tool_marker(&lower, DSH_TOOL_STRONG_MARKERS)
+        || matches_tool_marker(&lower, DSH_TOOL_WEAK_MARKERS)
+}
+
+/// 摘掉 DSH 文件工具指导段落，返回 `None` 表示没有命中（原样放行）。
+///
+/// 只在整条 system 至少命中一段强特征时才处理；摘完为空则不动（不能把
+/// system prompt 整条清空）。
+fn strip_dsh_tool_guidance(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n");
+    let paragraphs: Vec<&str> = normalized.split("\n\n").collect();
+    let has_strong = paragraphs.iter().any(|p| {
+        matches_tool_marker(&p.to_ascii_lowercase(), DSH_TOOL_STRONG_MARKERS)
+    });
+    if !has_strong {
+        return None;
+    }
+    let mut dropped = 0usize;
+    let kept: Vec<&str> = paragraphs
+        .into_iter()
+        .filter(|p| {
+            if is_dsh_tool_guidance(p) {
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if dropped == 0 {
+        return None;
+    }
+    let cleaned = kept.join("\n\n");
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 /// 工具描述同样在扫描范围内（`tools[].function.description`）。
@@ -5609,6 +5700,57 @@ mod tests {
         assert_eq!(msgs[0]["content"], "You are DeepSeek. Be brief.");
         assert_eq!(msgs[1]["content"], "DeepSeek Harness 是什么？", "用户内容不该被改");
         assert!(degraded.iter().any(|d| d == "aggressive-normalize"));
+    }
+
+    /// issue #9：DSH 部署指令里的文件工具指导段会触发国内版 11128，
+    /// 必须整段摘掉；persona 与其余放行段落（后台任务 / Bash / CUA）要原样保留。
+    #[test]
+    fn domestic_strips_dsh_file_tool_guidance() {
+        let system = "You are a coding agent powered by the hy4flash-free model.\n\n\
+            Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root.\n\n\
+            Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on.\n\n\
+            Use the read tool - not shell commands like cat, sed, head, or tail - to inspect text files.\n\n\
+            Read an existing file before overwriting it with write and prefer edit for targeted changes.\n\n\
+            Read a file before editing it unless you just created or edited it in this session.\n\n\
+            Prefer apply_patch over separate edit calls for changes across files or separated regions.\n\n\
+            Use the glob tool - not shell find - to discover files by path pattern.\n\n\
+            Use the grep tool - not shell grep or rg - to search file contents.\n\n\
+            Track every background job id you start. You are notified in-session when a job finishes.\n\n\
+            Use cua to observe and operate native applications.";
+        let incoming = json!({
+            "model": "hy4flash-free",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "请解释 @ 的用法"},
+            ],
+        });
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        let sys = out["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.starts_with("You are a coding agent powered by the hy4flash-free model."), "persona 要保留: {sys}");
+        assert!(!sys.contains("Use the read tool"), "read 工具指导要摘掉: {sys}");
+        assert!(!sys.contains("apply_patch"), "apply_patch 指导要摘掉: {sys}");
+        assert!(!sys.contains("glob tool"), "glob 指导要摘掉: {sys}");
+        assert!(!sys.contains("grep tool"), "grep 指导要摘掉: {sys}");
+        assert!(!sys.contains("Tokens prefixed with @"), "@ 路径说明要摘掉: {sys}");
+        assert!(sys.contains("Track every background job id"), "后台任务段要保留: {sys}");
+        assert!(sys.contains("Use cua to observe"), "CUA 段要保留: {sys}");
+        assert_eq!(out["messages"][1]["content"], "请解释 @ 的用法", "user 内容不能动");
+
+        // 国际版不做这套清洗。
+        let mut d2 = Vec::new();
+        let intl = build_upstream_body(&incoming, Edition::International, &mut d2);
+        assert!(intl["messages"][0]["content"].as_str().unwrap().contains("Use the read tool"));
+    }
+
+    /// 普通系统提示词里的通用句子（没有 DSH 强特征）不能被误摘。
+    #[test]
+    fn strip_dsh_guidance_ignores_plain_prompts() {
+        let plain = "You are a helpful assistant.\n\nRead a file before editing it unless you just created it.";
+        assert!(strip_dsh_tool_guidance(plain).is_none(), "普通提示词应原样放行");
+        assert!(strip_dsh_tool_guidance("Use the read tool to inspect files.").is_none(), "单句不是 DSH 部署指令");
+        let only_tools = "Use the read tool - not shell commands like cat.\n\nUse the glob tool - not shell find.";
+        assert!(strip_dsh_tool_guidance(only_tools).is_none(), "摘空时不能动");
     }
 
     #[test]
