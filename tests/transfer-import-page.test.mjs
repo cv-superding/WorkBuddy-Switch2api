@@ -149,6 +149,19 @@ test("a failed replacement preview leaves no import action for the previous pack
   assert.equal(button(tree, "开始导入"), undefined);
 });
 
+test("deselecting all sessions imports configuration without implicitly selecting every session", async (t) => {
+  const view = await setup(t);
+  const tree = await view.ready();
+  button(tree, "全不选").props.onClick();
+  button(view.render(), "开始导入").props.onClick();
+  assert.equal(view.imports.length, 1);
+  const options = view.imports[0].args[1];
+  assert.deepEqual(options.sessionIds, []);
+  assert.equal(options.applySessions, false, "an empty selection must not mean all sessions");
+  assert.equal(options.applyBlobs, false, "unselected sessions must not bring their attachments");
+  assert.equal(options.applyConfig, true);
+});
+
 test("a migration import locks its package, target, options, and session selection and submits once", async (t) => {
   const view = await setup(t);
   const tree = await view.ready();

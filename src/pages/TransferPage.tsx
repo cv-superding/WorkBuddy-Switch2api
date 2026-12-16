@@ -625,8 +625,8 @@ function ImportPanel() {
         preview.path,
         {
           sessionIds: [...picked],
-          applySessions: true,
-          applyBlobs: true,
+          applySessions: picked.size > 0,
+          applyBlobs: picked.size > 0,
           applyConfig: opt.config,
           applyDb: opt.db,
           applyCredentials: opt.credentials,

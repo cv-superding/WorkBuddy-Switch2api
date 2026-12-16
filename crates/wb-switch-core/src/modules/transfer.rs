@@ -1715,6 +1715,10 @@ impl Default for ImportOptions {
     }
 }
 
+fn imports_session(opts: &ImportOptions, picked: &BTreeSet<String>, sid: &str) -> bool {
+    opts.apply_sessions && (picked.is_empty() || picked.contains(sid))
+}
+
 /// 往表里补行。返回 (新增, 跳过)。
 fn insert_rows(
     conn: &rusqlite::Connection,
@@ -1830,7 +1834,7 @@ pub fn import_bundle(
                 if !opts.apply_sessions {
                     continue;
                 }
-                if !picked.is_empty() && !picked.contains(&sid) {
+                if !imports_session(opts, &picked, &sid) {
                     continue;
                 }
                 // 会话已存在且不覆盖 → 只补缺失的附属文件。
@@ -2047,7 +2051,7 @@ pub fn import_bundle(
                 .filter_map(|r| r.split('/').next())
                 .collect::<BTreeSet<_>>()
             {
-                if !picked.is_empty() && !picked.contains(sid) {
+                if !imports_session(opts, &picked, sid) {
                     continue;
                 }
                 if let Ok(mut row) = z.read_json(&format!("sessions/{sid}/row.json")) {
@@ -2703,6 +2707,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+
+    #[test]
+    fn disabled_session_import_excludes_files_and_rows_even_with_an_empty_selection() {
+        let opts = ImportOptions { apply_sessions: false, ..Default::default() };
+        assert!(!imports_session(&opts, &BTreeSet::new(), "session-a"));
+        let picked = BTreeSet::from(["session-a".to_string()]);
+        assert!(!imports_session(&opts, &picked, "session-a"));
+    }
+
+    #[test]
+    fn enabled_session_import_preserves_all_or_explicit_selection() {
+        let opts = ImportOptions::default();
+        assert!(imports_session(&opts, &BTreeSet::new(), "session-a"));
+        let picked = BTreeSet::from(["session-a".to_string()]);
+        assert!(imports_session(&opts, &picked, "session-a"));
+        assert!(!imports_session(&opts, &picked, "session-b"));
+    }
 
     #[test]
     fn slug_matches_client_convention() {
