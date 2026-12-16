@@ -417,6 +417,7 @@ export const UI_EN: Record<string, string> = {
   "正在移入回收站…（文件多的时候要等一会）": "Moving to Recycle Bin… (may take a while for many files)",
   "正在等待扫码授权，请在浏览器完成操作…": "Waiting for QR authorization — finish in the browser…",
   "正在解析…": "Parsing…",
+  "迁移包预览与当前选择不一致，请重新选择迁移包。": "The package preview does not match the current selection. Please select the migration package again.",
   "正在读取备份体积…": "Reading backup size…",
   "正在读取状态…": "Reading status…",
   "正在连接公开 Release 更新源…": "Connecting to the public Release feed…",

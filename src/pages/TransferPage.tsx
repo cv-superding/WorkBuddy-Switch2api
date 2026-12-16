@@ -525,10 +525,70 @@ function ImportPanel() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<TransferImportResult | null>(null);
   const [opt, setOpt] = useState({ overwrite: false, credentials: false, config: true, db: true });
+  const editionRef = useRef(edition);
+  const zipRef = useRef(zipPath);
+  const previewRef = useRef<TransferPreview | null>(null);
+  const requestVersion = useRef(0);
+  const loadingRef = useRef(false);
+  const busyRef = useRef(false);
 
-  async function chooseAndPreview() {
+  useEffect(() => () => { requestVersion.current += 1; }, []);
+
+  function clearPreview() {
+    previewRef.current = null;
+    setPreview(null);
+    setPicked(new Set());
     setError(null);
     setResult(null);
+  }
+
+  async function loadPreview(path: string, ed: string) {
+    const version = ++requestVersion.current;
+    const current = () => version === requestVersion.current &&
+      editionRef.current === ed && zipRef.current === path;
+    clearPreview();
+    loadingRef.current = true;
+    setLoading(true);
+    try {
+      const next = await api.transferPreview(path, ed);
+      if (!current()) return;
+      if (!next.ok || next.path !== path || next.target.edition !== ed) {
+        throw new Error(t("迁移包预览与当前选择不一致，请重新选择迁移包。"));
+      }
+      previewRef.current = next;
+      setPreview(next);
+      setPicked(new Set(next.sessions.map((session) => session.sid)));
+    } catch (e) {
+      if (current()) setError(api.asError(e));
+    } finally {
+      if (current()) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
+    }
+  }
+
+  function changeEdition(next: string) {
+    if (next === editionRef.current || busyRef.current) return;
+    requestVersion.current += 1;
+    editionRef.current = next;
+    setEdition(next);
+    clearPreview();
+    if (zipRef.current) void loadPreview(zipRef.current, next);
+    else {
+      loadingRef.current = false;
+      setLoading(false);
+    }
+  }
+
+  async function chooseAndPreview() {
+    if (busyRef.current || loadingRef.current) return;
+    const version = ++requestVersion.current;
+    clearPreview();
+    zipRef.current = "";
+    setZipPath("");
+    loadingRef.current = true;
+    setLoading(true);
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const path = await open({
@@ -536,28 +596,33 @@ function ImportPanel() {
         multiple: false,
         filters: [{ name: t("迁移包"), extensions: ["zip"] }],
       });
-      if (!path || typeof path !== "string") return;
+      if (version !== requestVersion.current || !path || typeof path !== "string") return;
+      zipRef.current = path;
       setZipPath(path);
-      setLoading(true);
-      const p = await api.transferPreview(path, edition);
-      setPreview(p);
-      setPicked(new Set(p.sessions.map((s) => s.sid)));
+      await loadPreview(path, editionRef.current);
     } catch (e) {
-      setError(api.asError(e));
-      setPreview(null);
+      if (version === requestVersion.current) setError(api.asError(e));
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   }
 
   async function doImport() {
-    if (!zipPath) return;
+    if (busyRef.current || loadingRef.current || !preview || previewRef.current !== preview ||
+        !preview.ok || preview.path !== zipRef.current || preview.target.edition !== editionRef.current ||
+        (!picked.size && !opt.config)) return;
+    const version = requestVersion.current;
+    const target = editionRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setResult(null);
     try {
       const res = await api.transferImport(
-        zipPath,
+        preview.path,
         {
           sessionIds: [...picked],
           applySessions: true,
@@ -568,14 +633,15 @@ function ImportPanel() {
           overwrite: opt.overwrite,
           shareSessions: true,
         },
-        edition,
+        target,
       );
-      transferScans.invalidate(edition);
-      setResult(res);
+      transferScans.invalidate(target);
+      if (version === requestVersion.current) setResult(res);
     } catch (e) {
-      setError(api.asError(e));
+      if (version === requestVersion.current) setError(api.asError(e));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (version === requestVersion.current) setBusy(false);
     }
   }
 
@@ -584,8 +650,8 @@ function ImportPanel() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
-        <EditionPicker value={edition} onChange={setEdition} />
-        <Button size="sm" onClick={() => void chooseAndPreview()} disabled={loading}>
+        <EditionPicker value={edition} onChange={changeEdition} disabled={busy} />
+        <Button size="sm" onClick={() => void chooseAndPreview()} disabled={loading || busy}>
           {loading ? (
             <Loader2 className="size-3.5 animate-spin" />
           ) : (
@@ -604,6 +670,13 @@ function ImportPanel() {
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
         </Alert>
+      ) : null}
+
+      {loading ? (
+        <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" aria-hidden />
+          {t("正在解析…")}
+        </div>
       ) : null}
 
       {!zipPath && !loading ? (
@@ -682,6 +755,7 @@ function ImportPanel() {
                   <Button
                     variant="ghost"
                     size="sm"
+                    disabled={loading || busy}
                     onClick={() =>
                       setPicked(
                         picked.size === preview.sessions.length
@@ -698,6 +772,7 @@ function ImportPanel() {
                     <Row
                       key={x.sid}
                       checked={picked.has(x.sid)}
+                      disabled={loading || busy}
                       onToggle={() =>
                         setPicked((prev) => {
                           const next = new Set(prev);
@@ -738,24 +813,28 @@ function ImportPanel() {
                       label={t("配置")}
                       desc={t("{p0} 类，逐文件补缺、JSON 递归合并（本地已有的键保留）", { p0: (s.config.length) })}
                       checked={opt.config}
+                      disabled={loading || busy}
                       onChange={(v) => setOpt((o) => ({ ...o, config: v }))}
                     />
                     <Field
                       label={t("数据库")}
                       desc={t("会话 / 定时任务 / 工作区索引")}
                       checked={opt.db}
+                      disabled={loading || busy}
                       onChange={(v) => setOpt((o) => ({ ...o, db: v }))}
                     />
                     <Field
                       label={t("覆盖已存在")}
                       desc={t("默认关：只补本地缺的，已有的不动")}
                       checked={opt.overwrite}
+                      disabled={loading || busy}
                       onChange={(v) => setOpt((o) => ({ ...o, overwrite: v }))}
                     />
                     <Field
                       label={t("写入账号凭证")}
                       desc={t("会覆盖当前档位的登录状态")}
                       checked={opt.credentials}
+                      disabled={loading || busy}
                       onChange={(v) => setOpt((o) => ({ ...o, credentials: v }))}
                     />
                   </div>
@@ -766,7 +845,7 @@ function ImportPanel() {
                 <CardContent className="space-y-3 p-4">
                   <Button
                     className="w-full"
-                    disabled={busy || (!picked.size && !opt.config)}
+                    disabled={loading || busy || (!picked.size && !opt.config)}
                     onClick={() => void doImport()}
                   >
                     {busy ? (

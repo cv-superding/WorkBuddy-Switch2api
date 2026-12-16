@@ -39,7 +39,7 @@ export async function loadFrontend(t) {
     ["frontend:entry", `
       export { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
       export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
-      export { ExportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
+      export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
       export { calls, mockApi } from "frontend:api";
       export { createHookDriver, setLocation } from ${JSON.stringify(hooks)};
@@ -69,11 +69,15 @@ export async function loadFrontend(t) {
       export const getCreditExpiry = (...args) => call("getCreditExpiry", args, () => ({ ok: false }));
       export const getCreditStatistics = (...args) => call("getCreditStatistics", args);
       export const transferScan = (...args) => call("transferScan", args);
+      export const transferPickOpen = (...args) => call("transferPickOpen", args);
+      export const transferPreview = (...args) => call("transferPreview", args);
+      export const transferImport = (...args) => call("transferImport", args);
       export const asError = (error) => error.message;
       export const isDemoMode = () => false;
       export const isDesktop = () => false;
       export const isWebui = () => true;
     `],
+    ["frontend:dialog", 'export { transferPickOpen as open } from "frontend:api";'],
     ["frontend:i18n", "export const t = value => value; export const useLang = () => {};"],
     ["frontend:store-hook", `
       import { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
@@ -89,6 +93,7 @@ export async function loadFrontend(t) {
     envFile: false,
     esbuild: { jsx: "automatic" },
     resolve: { alias: [
+      { find: "@tauri-apps/plugin-dialog", replacement: "frontend:dialog" },
       { find: "@/lib/api", replacement: "frontend:api" },
       { find: "@/lib/i18n", replacement: "frontend:i18n" },
       { find: "@/lib/demo-mode", replacement: "frontend:demo" },
@@ -132,7 +137,12 @@ export async function loadFrontend(t) {
         for (const edit of edits.reverse()) code = code.slice(0, edit.start) + edit.text + code.slice(edit.end);
         // Expose only in tests; production exports and routing stay unchanged.
         if (filename === `${source}/App.tsx`) code += "\nexport { Layout, UpdateCenter };\n";
-        if (filename === `${source}/pages/TransferPage.tsx`) code += "\nexport { ExportPanel };\n";
+        if (filename === `${source}/pages/TransferPage.tsx`) {
+          // runnerImport closes after evaluating the entry; preload the external dialog seam.
+          code = 'import * as fixtureDialog from "frontend:dialog";\n' +
+            code.replaceAll('await import("@tauri-apps/plugin-dialog")', "fixtureDialog");
+          code += "\nexport { ExportPanel, ImportPanel };\n";
+        }
         return { code, map: null };
       },
     }],
