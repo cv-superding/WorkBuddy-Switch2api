@@ -159,11 +159,15 @@ struct WorkspaceInfo {
 /// 列出可导出的工作区：以数据库里的 `sessions.cwd` 为准分组，
 /// 再补上 `projects/` 下存在但数据库里没有 cwd 的目录。
 fn list_workspaces(edition: Edition) -> Vec<WorkspaceInfo> {
+    list_workspaces_in(&edition.data_dir())
+}
+
+fn list_workspaces_in(data_dir: &Path) -> Vec<WorkspaceInfo> {
     use rusqlite::Connection;
     let mut by_slug: BTreeMap<String, WorkspaceInfo> = BTreeMap::new();
 
     // 1) 数据库里的会话按 cwd 归组
-    let db = workbuddy_db_path_for(edition);
+    let db = data_dir.join("workbuddy.db");
     if db.is_file() {
         if let Ok(conn) = Connection::open_with_flags(
             &db,
@@ -196,7 +200,7 @@ fn list_workspaces(edition: Edition) -> Vec<WorkspaceInfo> {
     }
 
     // 2) projects/ 下的目录（可能包含数据库里没有的）
-    let pd = projects_dir(edition);
+    let pd = data_dir.join("projects");
     if pd.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&pd) {
             for entry in rd.flatten() {
@@ -250,6 +254,66 @@ fn short_title(cwd_or_slug: &str) -> String {
     } else {
         s
     }
+}
+
+type ScanResult = Result<Value, String>;
+type ScanReceiver = tokio::sync::watch::Receiver<Option<ScanResult>>;
+
+#[derive(Default)]
+struct ScanTasks {
+    in_flight: std::sync::Mutex<BTreeMap<PathBuf, ScanReceiver>>,
+}
+
+impl ScanTasks {
+    async fn scan(
+        self: &std::sync::Arc<Self>,
+        data_dir: PathBuf,
+        scan: impl FnOnce() -> Value + Send + 'static,
+    ) -> ScanResult {
+        let mut receiver = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(receiver) = in_flight.get(&data_dir) {
+                receiver.clone()
+            } else {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                in_flight.insert(data_dir.clone(), receiver.clone());
+                let tasks = std::sync::Arc::clone(self);
+                // 独立于调用者等待任务：切页取消等待也不能再启动一轮相同扫描。
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(scan)
+                        .await
+                        .map_err(|e| format!("迁移扫描任务异常：{e}"));
+                    // 只合并正在运行的扫描；完成后清除，下一次显式刷新仍读取磁盘。
+                    tasks
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&data_dir);
+                    let _ = sender.send(Some(result));
+                });
+                receiver
+            }
+        };
+        loop {
+            if let Some(result) = receiver.borrow().clone() {
+                return result;
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| "迁移扫描任务未返回结果".to_string())?;
+        }
+    }
+}
+
+/// 异步入口：递归目录统计和 SQLite 等待都只能在阻塞线程池执行。
+/// 按数据目录合并同版本并发请求，不缓存已完成结果或混用不同版本/沙箱。
+pub async fn scan_exportable_async(edition: Edition) -> Result<Value, String> {
+    static TASKS: std::sync::OnceLock<std::sync::Arc<ScanTasks>> = std::sync::OnceLock::new();
+    TASKS
+        .get_or_init(|| std::sync::Arc::new(ScanTasks::default()))
+        .scan(edition.data_dir(), move || scan_exportable(edition))
+        .await
 }
 
 /// 扫描结果（给前端渲染导出选项）。
@@ -2356,6 +2420,173 @@ fn blob_exists(blobs: &Path, hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ScanFixture(PathBuf);
+
+    impl ScanFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("wb-scan-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("projects/demo")).unwrap();
+            std::fs::write(root.join("projects/demo/session.jsonl"), b"{}\n").unwrap();
+            let conn = rusqlite::Connection::open(root.join("workbuddy.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (cwd TEXT, deleted_at TEXT);
+                 INSERT INTO sessions VALUES ('/demo', NULL);",
+            )
+            .unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for ScanFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_blocking_io_does_not_run_on_the_async_runtime_thread() {
+        let fixture = ScanFixture::new();
+        let root = fixture.0.clone();
+        let runtime_thread = std::thread::current().id();
+        let tasks = Arc::new(ScanTasks::default());
+        let result = tasks
+            .scan(root.clone(), move || {
+                let (bytes, files) = dir_stats(&root.join("projects"), 100);
+                json!({
+                    "offThread": std::thread::current().id() != runtime_thread,
+                    "bytes": bytes,
+                    "files": files,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["bytes"], 3);
+        assert_eq!(
+            result["offThread"], true,
+            "recursive scan blocked the runtime thread"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_database_wait_does_not_starve_the_task_releasing_its_lock() {
+        let fixture = ScanFixture::new();
+        let root = fixture.0.clone();
+        let conn = rusqlite::Connection::open(root.join("workbuddy.db")).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let tasks = Arc::new(ScanTasks::default());
+        let scan = tasks.scan(root.clone(), move || {
+            let workspaces = list_workspaces_in(&root);
+            json!({"sessions": workspaces.iter().map(|w| w.session_count).sum::<usize>()})
+        });
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            conn.execute_batch("COMMIT").unwrap();
+        };
+        let (result, ()) = tokio::join!(biased; scan, release);
+        assert_eq!(
+            result.unwrap()["sessions"], 1,
+            "database timeout hid the locked session row"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_concurrent_requests_share_one_traversal_but_later_requests_are_fresh() {
+        let fixture = ScanFixture::new();
+        let root = fixture.0.clone();
+        let tasks = Arc::new(ScanTasks::default());
+        let traversals = Arc::new(AtomicUsize::new(0));
+        let scan = || {
+            let traversals = Arc::clone(&traversals);
+            let root = root.clone();
+            move || {
+                traversals.fetch_add(1, Ordering::SeqCst);
+                let (bytes, files) = dir_stats(&root.join("projects"), 100);
+                json!({"bytes": bytes, "files": files})
+            }
+        };
+        let (first, second) = tokio::join!(
+            tasks.scan(root.clone(), scan()),
+            tasks.scan(root.clone(), scan()),
+        );
+        assert_eq!(first.as_ref().unwrap()["files"], 1);
+        assert_eq!(first, second);
+        assert_eq!(
+            traversals.load(Ordering::SeqCst), 1,
+            "overlapping requests scanned twice"
+        );
+
+        std::fs::write(root.join("projects/demo/new.jsonl"), b"{}\n").unwrap();
+        let refreshed = tasks.scan(root.clone(), scan()).await.unwrap();
+        assert_eq!(
+            refreshed["files"], 2,
+            "completed scans must not become a stale cache"
+        );
+        assert_eq!(traversals.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_cancelled_waiter_does_not_start_a_second_scan() {
+        let fixture = ScanFixture::new();
+        let root = fixture.0.clone();
+        let tasks = Arc::new(ScanTasks::default());
+        let traversals = Arc::new(AtomicUsize::new(0));
+        let scan_root = root.clone();
+        let count = Arc::clone(&traversals);
+        let mut first = Box::pin(tasks.scan(root.clone(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            json!(dir_stats(&scan_root.join("projects"), 100).1)
+        }));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        drop(first);
+        let second = tasks
+            .scan(root, || panic!("cancelled request lost its running scan"))
+            .await
+            .unwrap();
+        assert_eq!(second, 1);
+        assert_eq!(traversals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_worker_failure_is_reported_and_does_not_prevent_retry() {
+        let fixture = ScanFixture::new();
+        let tasks = Arc::new(ScanTasks::default());
+        let failed = tasks
+            .scan(fixture.0.clone(), || panic!("synthetic scan failure"))
+            .await;
+        assert!(failed.is_err());
+        let root = fixture.0.clone();
+        let retried = tasks
+            .scan(root.clone(), move || {
+                json!(dir_stats(&root.join("projects"), 100).1)
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_different_data_dirs_do_not_share_results() {
+        let domestic = ScanFixture::new();
+        let international = ScanFixture::new();
+        std::fs::write(international.0.join("projects/demo/extra.jsonl"), b"{}\n").unwrap();
+        let tasks = Arc::new(ScanTasks::default());
+        let domestic_root = domestic.0.clone();
+        let international_root = international.0.clone();
+        let (domestic, international) = tokio::join!(
+            tasks.scan(domestic_root.clone(), move || {
+                json!(dir_stats(&domestic_root.join("projects"), 100).1)
+            }),
+            tasks.scan(international_root.clone(), move || {
+                json!(dir_stats(&international_root.join("projects"), 100).1)
+            }),
+        );
+        assert_eq!(domestic.unwrap(), 1);
+        assert_eq!(international.unwrap(), 2);
+    }
 
     #[test]
     fn importing_old_rows_uses_defaults_for_new_columns() {

@@ -411,6 +411,7 @@ export const UI_EN: Record<string, string> = {
   "正在处理中，请勿关闭窗口": "Working — don't close the window",
   "正在打包，大包可能要几十秒…": "Packing — large packages may take a while…",
   "正在扫描数据目录…": "Scanning data directory…",
+  "扫描在后台进行，数据较多时需要一些时间，可以切换到其他页面。": "Scanning runs in the background. Large data sets may take a while; you can switch to another page.",
   "正在扫描本地会话日志…": "Scanning local session logs…",
   "正在按官方状态派发或领取": "Dispatching or claiming per official state",
   "正在移入回收站…（文件多的时候要等一会）": "Moving to Recycle Bin… (may take a while for many files)",

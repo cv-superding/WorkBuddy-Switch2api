@@ -793,11 +793,12 @@ fn opt_str_list(v: &Value, keys: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
-/// GET /api/transfer/scan —— 列出可以导出的工作区、会话数与各类数据的体积。
+/// 列出可以导出的工作区、会话数与各类数据的体积。
+/// 递归扫描 / SQLite 等待在阻塞线程池执行，同版本并发请求共享正在运行的扫描。
 #[tauri::command]
-pub fn transfer_scan(edition: Option<String>) -> Value {
+pub async fn transfer_scan(edition: Option<String>) -> Result<Value, String> {
     let edition = edition.as_deref().map(parse_lenient).unwrap_or_default();
-    transfer::scan_exportable(edition)
+    transfer::scan_exportable_async(edition).await
 }
 
 // ---------------------------------------------------------------- 缓存迁移

@@ -22,6 +22,20 @@ export function useRef(initial) {
   return slot(() => ({ current: initial }));
 }
 
+export function useMemo(factory, dependencies) {
+  const state = slot(() => ({}));
+  if (!dependencies || !state.dependencies ||
+      dependencies.some((value, index) => !Object.is(value, state.dependencies[index]))) {
+    state.value = factory();
+    state.dependencies = dependencies;
+  }
+  return state.value;
+}
+
+export function useCallback(callback, dependencies) {
+  return useMemo(() => callback, dependencies);
+}
+
 export function useEffect(effect, dependencies) {
   const driver = active;
   const state = slot(() => ({}));
@@ -74,6 +88,10 @@ export function useLocation() {
 
 export function useNavigate() {
   return () => {};
+}
+
+export function useSearchParams() {
+  return [new URLSearchParams(location.search), () => {}];
 }
 
 export const BrowserRouter = () => null;

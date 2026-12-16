@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import * as api from "@/lib/api";
+import { createTransferScanLoader } from "@/lib/transfer-scan-loader";
 import type {
   TransferExportResult,
   TransferImportResult,
@@ -69,9 +70,11 @@ const EDITIONS = [
 function EditionPicker({
   value,
   onChange,
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
+  disabled?: boolean;
 }) {
   return (
     <div className="inline-flex rounded-lg border border-border bg-muted/30 p-0.5">
@@ -80,6 +83,7 @@ function EditionPicker({
           key={e.key}
           type="button"
           onClick={() => onChange(e.key)}
+          disabled={disabled}
           className={cn(
             "rounded-md px-3 py-1 text-xs transition-colors",
             value === e.key
@@ -163,10 +167,13 @@ function Stat({ label, value }: { label: string; value: string }) {
 // 导出
 // ---------------------------------------------------------------------------
 
+const transferScans = createTransferScanLoader(api.transferScan, 30_000);
+
 function ExportPanel() {
   const [edition, setEdition] = useState<string>("domestic");
-  const [scan, setScan] = useState<TransferScan | null>(null);
-  const [loading, setLoading] = useState(false);
+  const editionRef = useRef(edition);
+  const [scan, setScan] = useState<TransferScan | null>(() => transferScans.current(edition));
+  const [loading, setLoading] = useState(() => !transferScans.current(edition));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<TransferExportResult | null>(null);
@@ -181,24 +188,41 @@ function ExportPanel() {
     credentials: false,
   });
 
-  const load = useCallback(async (ed: string) => {
+  const requestVersion = useRef(0);
+  const load = useCallback(async (ed: string, refresh = false) => {
+    const version = ++requestVersion.current;
+    const current = () => version === requestVersion.current && editionRef.current === ed;
     setLoading(true);
     setError(null);
     setResult(null);
     try {
-      const s = await api.transferScan(ed);
+      const s = await transferScans.load(ed, refresh);
+      if (!current()) return;
       setScan(s);
       setPicked(new Set());
     } catch (e) {
-      setError(api.asError(e));
+      if (current()) setError(api.asError(e));
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void load(edition);
+    return () => { requestVersion.current += 1; };
   }, [edition, load]);
+
+  function changeEdition(next: string) {
+    if (next === edition || busy) return;
+    editionRef.current = next;
+    requestVersion.current += 1;
+    setEdition(next);
+    setScan(transferScans.current(next));
+    setPicked(new Set());
+    setError(null);
+    setResult(null);
+    setLoading(true);
+  }
 
   const list = useMemo(() => {
     const ws = scan?.workspaces ?? [];
@@ -249,7 +273,7 @@ function ExportPanel() {
     });
 
   async function doExport() {
-    if (picked.size === 0) return;
+    if (picked.size === 0 || loading || busy || scan?.edition !== edition) return;
     setBusy(true);
     setError(null);
     setResult(null);
@@ -288,19 +312,19 @@ function ExportPanel() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <EditionPicker value={edition} onChange={setEdition} />
+          <EditionPicker value={edition} onChange={changeEdition} disabled={busy} />
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void load(edition)}
-            disabled={loading}
+            onClick={() => void load(edition, true)}
+            disabled={loading || busy}
           >
             {loading ? (
               <Loader2 className="size-3.5 animate-spin" />
             ) : (
               <RefreshCw className="size-3.5" />
             )}
-            重新扫描
+            {t("重新扫描")}
           </Button>
         </div>
         {scan ? (
@@ -317,10 +341,13 @@ function ExportPanel() {
         </Alert>
       ) : null}
 
-      {loading && !scan ? (
-        <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
-          <Loader2 className="size-4 animate-spin" />
-          {t("正在扫描数据目录…")}
+      {loading ? (
+        <div role="status" className={cn("flex items-center gap-2 text-sm text-muted-foreground", !scan && "py-10")}>
+          <Loader2 className="size-4 animate-spin" aria-hidden />
+          <div>
+            <div>{t("正在扫描数据目录…")}</div>
+            <p className="mt-1 text-xs">{t("扫描在后台进行，数据较多时需要一些时间，可以切换到其他页面。")}</p>
+          </div>
         </div>
       ) : null}
 
@@ -343,6 +370,7 @@ function ExportPanel() {
                   <Button
                     variant="ghost"
                     size="sm"
+                    disabled={loading || busy}
                     onClick={() =>
                       setPicked(
                         picked.size === list.length
@@ -365,6 +393,7 @@ function ExportPanel() {
                         key={w.slug}
                         checked={picked.has(w.slug)}
                         onToggle={() => toggle(w.slug)}
+                        disabled={loading || busy}
                       >
                         <div className="min-w-0 flex-1">
                           <div className="truncate" title={wsLabel(w)}>
@@ -432,7 +461,7 @@ function ExportPanel() {
                   </div>
                   <Button
                     className="w-full"
-                    disabled={picked.size === 0 || busy}
+                    disabled={picked.size === 0 || loading || busy}
                     onClick={() => void doExport()}
                   >
                     {busy ? (
@@ -541,6 +570,7 @@ function ImportPanel() {
         },
         edition,
       );
+      transferScans.invalidate(edition);
       setResult(res);
     } catch (e) {
       setError(api.asError(e));
