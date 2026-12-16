@@ -199,6 +199,7 @@ pub fn run() {
             commands::set_launch_at_login_enabled,
             commands::get_proxy_config,
             commands::save_proxy_config,
+            commands::save_proxy_edition_config,
             commands::get_proxy_status,
             commands::set_account_group,
             commands::get_proxy_usage,

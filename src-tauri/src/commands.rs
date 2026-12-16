@@ -667,8 +667,33 @@ pub fn get_proxy_config() -> Result<Value, String> {
 pub fn save_proxy_config(config: Value) -> Result<Value, String> {
     let cfg: proxy::ProxyConfig =
         serde_json::from_value(config).map_err(|e| format!("配置格式不正确：{e}"))?;
-    proxy::save_proxy_config(&cfg)?;
-    let outcomes: Vec<Value> = proxy::apply_config(&cfg)
+    proxy_save_response(proxy::save_and_apply_proxy_config(&cfg)?)
+}
+
+/// Edition-scoped patch: preserve every other endpoint and distinguish an omitted proxy from null.
+#[tauri::command]
+pub fn save_proxy_edition_config(request: tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
+        return Err("配置格式不正确：需要 JSON".to_string());
+    };
+    let edition = match body.get("edition").and_then(Value::as_str) {
+        Some("domestic") => wb_switch_core::modules::edition::Edition::Domestic,
+        Some("international") => wb_switch_core::modules::edition::Edition::International,
+        _ => return Err("版本必须是 domestic 或 international".to_string()),
+    };
+    let endpoint: proxy::Endpoint = serde_json::from_value(
+        body.get("endpoint").cloned().ok_or("缺少 endpoint 配置")?
+    ).map_err(|e| format!("配置格式不正确：{e}"))?;
+    let upstream = body.get("upstream_proxy").map(|value| {
+        if value.is_null() { Ok(None) } else {
+            value.as_str().map(|v| Some(v.to_string())).ok_or_else(|| "出网代理必须是字符串或 null".to_string())
+        }
+    }).transpose()?;
+    proxy_save_response(proxy::save_proxy_edition_config_with_upstream(edition, endpoint, upstream)?)
+}
+
+fn proxy_save_response(results: Vec<(wb_switch_core::modules::edition::Edition, Result<(), String>)>) -> Result<Value, String> {
+    let outcomes: Vec<Value> = results
         .iter()
         .map(|(edition, r)| {
             json!({

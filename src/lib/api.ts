@@ -23,6 +23,7 @@ import type {
   OAuthPollResult,
   OAuthStartResult,
   ProxyConfig,
+  ProxyEndpoint,
   ProxyModels,
   ProxyStatus,
   ProxyUsage,
@@ -217,6 +218,7 @@ const ROUTES: Record<string, Route> = {
   // 缺了这条就等于常驻反代配不起来。
   get_proxy_config: { method: "GET", path: "/api/proxy/config" },
   save_proxy_config: { method: "POST", path: "/api/proxy/config" },
+  save_proxy_edition_config: { method: "POST", path: "/api/proxy/config/edition" },
   get_proxy_status: { method: "GET", path: "/api/proxy/status" },
   get_proxy_usage: { method: "GET", path: "/api/proxy/usage" },
   reset_proxy_usage: { method: "POST", path: "/api/proxy/usage/reset" },
@@ -298,7 +300,6 @@ const CACHEABLE_READS = new Set([
   "get_checkin_logs",
   "get_rotate_logs",
   "get_proxy_config",
-  "get_proxy_status",
   "get_credit_statistics",
   "get_token_statistics",
   "list_sessions",
@@ -317,6 +318,7 @@ const CACHEABLE_READS = new Set([
  */
 const LIVE_READS = new Set([
   "get_status",
+  "get_proxy_status",
   "get_editions",
   "get_checkin_status",
   "get_travel_status",
@@ -336,6 +338,8 @@ const LIVE_READS = new Set([
 
 type ReadCacheEntry = { at: number; value: unknown };
 const readCache = new Map<string, ReadCacheEntry>();
+// In-flight reads may outlive writes. Only the generation that started a read may publish it.
+let readGeneration = 0;
 
 function readCacheKey(cmd: string, args?: Record<string, unknown>): string {
   return args && Object.keys(args).length > 0 ? `${cmd}::${JSON.stringify(args)}` : cmd;
@@ -343,6 +347,7 @@ function readCacheKey(cmd: string, args?: Record<string, unknown>): string {
 
 /** 手动让读缓存失效（一般不需要 —— 写命令会自动清）。 */
 export function invalidateApiCache(): void {
+  readGeneration += 1;
   readCache.clear();
 }
 
@@ -350,7 +355,7 @@ function dispatch<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return isWebui() ? httpCall<T>(cmd, args) : invoke<T>(cmd, args);
 }
 
-async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = false): Promise<T> {
   if (demoModeEnabled) {
     if (cmd === "get_credit_statistics" && args?.refresh === true) {
       throw new Error(DEMO_UNAVAILABLE_MESSAGE);
@@ -362,28 +367,37 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   // 不在两个名单里的命令一律当成**写操作** → 清空缓存。
   // 🔴 方向只敢选这一边：多清一次只是损失缓存收益，少清一次会让人看到旧数据。
   if (!CACHEABLE_READS.has(cmd)) {
-    if (!LIVE_READS.has(cmd)) readCache.clear();
-    return dispatch<T>(cmd, args);
+    if (LIVE_READS.has(cmd)) return dispatch<T>(cmd, args);
+    invalidateApiCache();
+    try {
+      return await dispatch<T>(cmd, args);
+    } finally {
+      // Also discard reads made while the write was pending, even if the write failed.
+      invalidateApiCache();
+    }
   }
 
+  const generation = readGeneration;
   const key = readCacheKey(cmd, args);
   const hit = readCache.get(key);
   const age = hit ? Date.now() - hit.at : Number.POSITIVE_INFINITY;
   // 带 refresh:true 的是用户**显式点刷新**，必须真的去后端问一次 —— 否则「点了没反应」。
-  const forceFresh = args?.refresh === true;
+  const forceFresh = fresh || args?.refresh === true;
 
   if (!forceFresh && hit && age <= FRESH_MS) return hit.value as T;
 
   if (!forceFresh && hit && age <= STALE_MS) {
     // 先给页面旧数据（立刻渲染），后台刷新留给下一次。
     void dispatch<T>(cmd, args)
-      .then((value) => readCache.set(key, { at: Date.now(), value }))
+      .then((value) => {
+        if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
+      })
       .catch(() => {});
     return hit.value as T;
   }
 
   const value = await dispatch<T>(cmd, args);
-  readCache.set(key, { at: Date.now(), value });
+  if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
   return value;
 }
 
@@ -676,8 +690,8 @@ export function getCheckinLogs(): Promise<{ logs: CheckinLog[] }> {
 
 // ------------------------------------------------------------------ API 反代
 
-export function getProxyConfig(): Promise<ProxyConfig> {
-  return call("get_proxy_config");
+export function getProxyConfig(fresh = false): Promise<ProxyConfig> {
+  return call("get_proxy_config", undefined, fresh);
 }
 
 export function saveProxyConfig(config: ProxyConfig): Promise<{
@@ -687,6 +701,22 @@ export function saveProxyConfig(config: ProxyConfig): Promise<{
   endpoints: Array<{ edition: string; label: string; ok: boolean; error: string | null }>;
 }> {
   return call("save_proxy_config", { config: config as unknown as Record<string, unknown> });
+}
+
+/** Merge and apply only this edition. Omitted upstream_proxy preserves the latest shared setting. */
+export function saveProxyEditionConfig(
+  edition: "domestic" | "international",
+  endpoint: ProxyEndpoint,
+  upstreamProxy?: string | null,
+): Promise<{
+  ok: boolean;
+  running: boolean;
+  endpoints: Array<{ edition: string; label: string; ok: boolean; error?: string | null }>;
+}> {
+  return call("save_proxy_edition_config", {
+    edition, endpoint,
+    ...(upstreamProxy !== undefined ? { upstream_proxy: upstreamProxy } : {}),
+  });
 }
 
 export function getProxyStatus(): Promise<ProxyStatus> {
@@ -759,10 +789,21 @@ export function getAutoRotateConfig(): Promise<AutoRotateConfig> {
   return call("get_auto_rotate_config");
 }
 
+async function saveFlatConfig<T>(command: string, config: T): Promise<T> {
+  const webui = isWebui();
+  const result = await call<T | { ok: boolean; config?: T; error?: string; message?: string }>(command, { config });
+  // Tauri returns the config directly; HTTP also supports older flat responses.
+  if (webui && result && typeof result === "object" && "ok" in result) {
+    const envelope = result as { ok: boolean; config?: T; error?: string; message?: string };
+    if (!envelope.ok) throw new Error(envelope.error || envelope.message || t("保存失败"));
+    if (envelope.config === undefined) throw new Error(t("保存结果缺少配置"));
+    return envelope.config;
+  }
+  return result as T;
+}
+
 export function saveAutoRotateConfig(config: AutoRotateConfig): Promise<AutoRotateConfig> {
-  return call("save_auto_rotate_config", {
-    config: config as unknown as Record<string, unknown>,
-  });
+  return saveFlatConfig("save_auto_rotate_config", config);
 }
 
 export function getRotateStatus(): Promise<RotateStatus> {
@@ -790,9 +831,7 @@ export function getGithubConfig(): Promise<GithubConfig> {
 }
 
 export function saveGithubConfig(config: GithubConfig): Promise<GithubConfig> {
-  return call("save_github_config", {
-    config: config as unknown as Record<string, unknown>,
-  });
+  return saveFlatConfig("save_github_config", config);
 }
 
 export function checkUpdate(proxy?: string, force?: boolean): Promise<UpdateInfo> {
@@ -865,13 +904,13 @@ export function transferImport(
 // ---------------------------------------------------------------------------
 
 /** 只读体检：目录体积、目标盘空间、是否有进程占着。 */
-export function cacheMovePlan(dest?: string): Promise<CacheMovePlan> {
-  return call("cache_move_plan", { dest });
+export function cacheMovePlan(dest?: string, options?: { fresh?: boolean }): Promise<CacheMovePlan> {
+  return call("cache_move_plan", { dest }, options?.fresh);
 }
 
 /** 只读验证：当前联接状态 + 遗留备份。 */
-export function cacheMoveVerify(): Promise<CacheVerifyResult> {
-  return call("cache_move_verify");
+export function cacheMoveVerify(options?: { fresh?: boolean }): Promise<CacheVerifyResult> {
+  return call("cache_move_verify", undefined, options?.fresh);
 }
 
 /**

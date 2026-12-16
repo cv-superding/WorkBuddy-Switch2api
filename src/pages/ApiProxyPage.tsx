@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
@@ -94,17 +94,34 @@ function groupAccounts(accounts: AccountMeta[]): AccountGroup[] {
  * 刻意**不带自己的外框** —— 它渲染在页面那张 `Card` 里面，再套一层边框只会
  * 显得嵌套。分隔线由各行自己给，和页面里其它设置行保持一致。
  */
+type EndpointDraft = Omit<ProxyEndpoint, "aliases" | "extra_models" | "api_keys"> & {
+  aliases: string;
+  extra_models: string;
+  api_keys: Array<{ key: string; note: string; models: string }>;
+};
+type ConfigDraft = Omit<ProxyConfig, "domestic" | "international"> & {
+  domestic: EndpointDraft;
+  international: EndpointDraft;
+};
+function endpointDraft(ep: ProxyEndpoint): EndpointDraft {
+  return { ...ep, aliases: formatAliases(ep.aliases), extra_models: ep.extra_models.join(", "),
+    api_keys: (ep.api_keys ?? []).map((key) => ({ ...key, models: key.models.join(", ") })) };
+}
+
 function EndpointSection({
   edition,
   endpoint,
   status,
   onChange,
+  disabled,
 }: {
   edition: "domestic" | "international";
-  endpoint: ProxyEndpoint;
+  endpoint: EndpointDraft;
   status?: ProxyEndpointStatus;
-  onChange: (next: ProxyEndpoint) => void;
+  onChange: (next: EndpointDraft) => void;
+  disabled: boolean;
 }) {
+  const busy = disabled;
   const label = edition === "domestic" ? "国内版" : "国际版";
   const hint =
     edition === "domestic"
@@ -131,7 +148,7 @@ function EndpointSection({
           </div>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">{hint}</p>
         </div>
-        <Switch
+        <Switch disabled={busy}
           id={`proxy-enabled-${edition}`}
           checked={endpoint.enabled}
           onCheckedChange={(v) => onChange({ ...endpoint, enabled: v })}
@@ -148,7 +165,7 @@ function EndpointSection({
             {t("建议保持 127.0.0.1；只有受信任的内网才改成 0.0.0.0")}
           </p>
         </div>
-        <Input
+        <Input disabled={busy}
           id={`proxy-listen-${edition}`}
           value={endpoint.listen}
           onChange={(e) => onChange({ ...endpoint, listen: e.target.value })}
@@ -166,7 +183,7 @@ function EndpointSection({
             留空 = 不鉴权；设置后客户端需带 Authorization: Bearer &lt;key&gt;
           </p>
         </div>
-        <Input
+        <Input disabled={busy}
           id={`proxy-key-${edition}`}
           type="password"
           value={endpoint.api_key}
@@ -185,13 +202,13 @@ function EndpointSection({
               主 Key 仍拥有全权限
             </p>
           </div>
-          <Button
+          <Button disabled={busy}
             size="sm"
             variant="outline"
             onClick={() =>
               onChange({
                 ...endpoint,
-                api_keys: [...(endpoint.api_keys ?? []), { key: "", note: "", models: [] }],
+                api_keys: [...(endpoint.api_keys ?? []), { key: "", note: "", models: "" }],
               })
             }
           >
@@ -201,7 +218,7 @@ function EndpointSection({
         </div>
         {(endpoint.api_keys ?? []).map((k, i) => (
           <div key={i} className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-            <Input
+            <Input disabled={busy}
               value={k.note}
               onChange={(e) => {
                 const next = [...(endpoint.api_keys ?? [])];
@@ -211,7 +228,7 @@ function EndpointSection({
               className="h-8 w-full sm:w-32"
               placeholder={t("备注")}
             />
-            <Input
+            <Input disabled={busy}
               value={k.key}
               onChange={(e) => {
                 const next = [...(endpoint.api_keys ?? [])];
@@ -221,17 +238,17 @@ function EndpointSection({
               className="h-8 w-full sm:flex-1"
               placeholder={t("key（自己起，如 sk-codex-...）")}
             />
-            <Input
-              value={k.models.join(", ")}
+            <Input disabled={busy}
+              value={k.models}
               onChange={(e) => {
                 const next = [...(endpoint.api_keys ?? [])];
-                next[i] = { ...k, models: parseModels(e.target.value) };
+                next[i] = { ...k, models: e.target.value };
                 onChange({ ...endpoint, api_keys: next });
               }}
               className="h-8 w-full sm:w-56"
               placeholder={t("允许模型，如 deepseek*, *flash（留空不限）")}
             />
-            <Button
+            <Button disabled={busy}
               size="icon"
               variant="ghost"
               aria-label={t("删除这把 Key")}
@@ -257,10 +274,10 @@ function EndpointSection({
             /v1/models 里，并跳过「模型属于另一版」的拦截
           </p>
         </div>
-        <Input
+        <Input disabled={busy}
           id={`proxy-extra-${edition}`}
-          value={endpoint.extra_models.join(", ")}
-          onChange={(e) => onChange({ ...endpoint, extra_models: parseModels(e.target.value) })}
+          value={endpoint.extra_models}
+          onChange={(e) => onChange({ ...endpoint, extra_models: e.target.value })}
           className="h-8 w-full sm:w-56"
           placeholder={t("如 deepseek-v4.1-flash")}
         />
@@ -276,10 +293,10 @@ function EndpointSection({
             gpt-4o=deepseek-v4.1-flash）。命中后先改名再放行，别名会出现在 /v1/models
           </p>
         </div>
-        <Input
+        <Input disabled={busy}
           id={`proxy-alias-${edition}`}
-          value={formatAliases(endpoint.aliases)}
-          onChange={(e) => onChange({ ...endpoint, aliases: parseAliases(e.target.value) })}
+          value={endpoint.aliases}
+          onChange={(e) => onChange({ ...endpoint, aliases: e.target.value })}
           className="h-8 w-full sm:w-56"
           placeholder="gpt-4o=deepseek-v4.1-flash"
         />
@@ -295,7 +312,7 @@ function EndpointSection({
             没有观察记录的账号按「未知」放行
           </p>
         </div>
-        <Input
+        <Input disabled={busy}
           id={`proxy-floor-${edition}`}
           type="number"
           min={0}
@@ -316,7 +333,9 @@ function parseAliases(s: string): Record<string, string> {
     const parts = pair.split(/[=:：]/, 2);
     const from = parts[0]?.trim();
     const to = parts[1]?.trim();
-    if (from && to) out[from] = to;
+    if (!pair.trim()) continue;
+    if (!from || !to) throw new Error(t("模型别名格式无效，请使用 名称=模型ID"));
+    out[from] = to;
   }
   return out;
 }
@@ -333,6 +352,18 @@ function parseModels(s: string): string[] {
     .split(/[,，、\s]+/)
     .map((x) => x.trim())
     .filter(Boolean);
+}
+
+function normalizedListen(raw: string, edition: "domestic" | "international"): string {
+  const listen = raw.trim() || (edition === "domestic" ? "127.0.0.1:7863" : "127.0.0.1:7864");
+  const match = /^(\[[0-9a-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/.exec(listen);
+  const validIp = match && (match[1].startsWith("[")
+    ? (() => { try { return new URL(`http://${match[1]}`).hostname.startsWith("["); } catch { return false; } })()
+    : match[1].split(".").every((part) => Number(part) <= 255 && (part === "0" || !part.startsWith("0"))));
+  if (!match || !validIp || Number(match[2]) < 1 || Number(match[2]) > 65535) {
+    throw new Error(t("监听地址无效，请填写 IP:端口（1–65535）"));
+  }
+  return listen;
 }
 
 function editionLabelOf(a: AccountMeta): string {
@@ -398,12 +429,24 @@ export default function ApiProxyPage({
   edition: "domestic" | "international";
 }) {
   const [params] = useSearchParams();
-  const [cfg, setCfg] = useState<ProxyConfig | null>(null);
+  const [cfg, setCfg] = useState<ConfigDraft | null>(null);
+  const [accountMode, setAccountMode] = useState<"all" | "selected">("all");
+  const [upstreamDirty, setUpstreamDirty] = useState(false);
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<"config" | "status" | "accounts" | "usage", string>>>({});
+  const [usageLoading, setUsageLoading] = useState(false);
+  const busyRef = useRef(false);
+  const lifecycle = useRef(0);
+  const configEpoch = useRef(0);
+  const statusEpoch = useRef(0);
+  const accountsEpoch = useRef(0);
+  const usageEpoch = useRef(0);
   const [st, setSt] = useState<ProxyStatus | null>(null);
   const [accounts, setAccounts] = useState<AccountMeta[]>([]);
   const [usage, setUsage] = useState<ProxyUsage | null>(null);
   const [saving, setSaving] = useState(false);
   const [resettingUsage, setResettingUsage] = useState(false);
+  const [clearOpen, setClearOpen] = useState(false);
+  const busy = saving || resettingUsage;
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   // 「获取模型ID」：拉一次模型列表，弹窗展示 + 一键复制
   const [models, setModels] = useState<ProxyModels | null>(null);
@@ -412,7 +455,10 @@ export default function ApiProxyPage({
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
-    void load();
+    lifecycle.current += 1;
+    setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
+    setLoadErrors({}); setClearOpen(false);
+    void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
     // 截图/演示用：?models=1 直接展开模型列表（和迁移页的 ?tab=import 一个路子）
     if (params.get("models") === "1") void fetchModels();
     // 🔴 依赖 `edition`，不能是空数组。
@@ -422,49 +468,84 @@ export default function ApiProxyPage({
     // 会**复用同一个实例**（同类型同位置）⇒ 空依赖的 effect 不会再跑，
     // 于是切过去看到的还是上一版的数据，必须手点「刷新」才对 —— 用户实测就是这个症状。
     // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => { lifecycle.current += 1; };
   }, [edition]);
 
-  async function load() {
+  function loadError(area: keyof typeof loadErrors, error?: unknown) {
+    setLoadErrors((prev) => ({ ...prev, [area]: error === undefined ? undefined : api.asError(error) }));
+  }
+  async function loadConfig() {
+    const run = ++configEpoch.current, life = lifecycle.current;
     try {
-      const [c, s, list, u] = await Promise.all([
-        api.getProxyConfig(),
-        api.getProxyStatus(),
-        api.getAccounts(),
-        api.getProxyUsage(edition),
-      ]);
-      setCfg(c);
-      setSt(s);
-      setAccounts(list.accounts);
-      setUsage(u);
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    }
+      const c = await api.getProxyConfig(true);
+      if (life !== lifecycle.current || run !== configEpoch.current) return;
+      setCfg({ ...c, domestic: endpointDraft(c.domestic), international: endpointDraft(c.international) });
+      setAccountMode(c[edition].accounts.length ? "selected" : "all");
+      setUpstreamDirty(false); loadError("config");
+    } catch (e) { if (life === lifecycle.current && run === configEpoch.current) loadError("config", e); }
+  }
+  async function loadStatus() {
+    const run = ++statusEpoch.current, life = lifecycle.current;
+    try {
+      const value = await api.getProxyStatus();
+      if (life === lifecycle.current && run === statusEpoch.current) { setSt(value); loadError("status"); }
+    } catch (e) { if (life === lifecycle.current && run === statusEpoch.current) loadError("status", e); }
+  }
+  async function loadAccounts() {
+    const run = ++accountsEpoch.current, life = lifecycle.current;
+    try {
+      const value = await api.getAccounts();
+      if (life === lifecycle.current && run === accountsEpoch.current) { setAccounts(value.accounts); loadError("accounts"); }
+    } catch (e) { if (life === lifecycle.current && run === accountsEpoch.current) loadError("accounts", e); }
+  }
+  async function loadUsage() {
+    const run = ++usageEpoch.current, life = lifecycle.current;
+    setUsageLoading(true);
+    try {
+      const value = await api.getProxyUsage(edition);
+      if (life === lifecycle.current && run === usageEpoch.current) { setUsage(value); loadError("usage"); }
+    } catch (e) { if (life === lifecycle.current && run === usageEpoch.current) loadError("usage", e); }
+    finally { if (life === lifecycle.current && run === usageEpoch.current) setUsageLoading(false); }
   }
 
   async function save() {
-    if (!cfg) return;
-    setSaving(true);
-    setMsg(null);
+    if (!cfg || busyRef.current) return;
+    busyRef.current = true;
+    setSaving(true); setMsg(null);
+    const life = lifecycle.current;
     try {
-      const res = await api.saveProxyConfig(cfg);
-      // 本页只管自己这一版 —— 另一版的结果不该在这里报（那边有它自己的页面）。
-      const mine = res.endpoints.find((e) => e.edition === edition);
-      if (mine && !mine.ok) {
-        setMsg({ type: "err", text: t("已保存，但{p0}入口未启动：{p1}", { p0: (mine.label), p1: (mine.error) }) });
-      } else if (mine?.ok) {
-        setMsg({ type: "ok", text: t("已保存，{p0}入口已启动", { p0: (mine.label) }) });
-      } else {
-        setMsg({ type: "ok", text: t("已保存（本入口未启用）") });
+      if (accountMode === "selected" && !cfg[edition].accounts.length) {
+        throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
-      setSt(await api.getProxyStatus());
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    } finally {
-      setSaving(false);
-    }
+      const draft = cfg[edition];
+      const snapshot: ProxyEndpoint = {
+        ...draft, listen: normalizedListen(draft.listen, edition),
+        accounts: accountMode === "all" ? [] : [...draft.accounts],
+        aliases: parseAliases(draft.aliases), extra_models: parseModels(draft.extra_models),
+        api_keys: draft.api_keys.map((key) => ({ ...key, models: parseModels(key.models) })),
+      };
+      const res = upstreamDirty
+        ? await api.saveProxyEditionConfig(edition, snapshot, cfg.upstream_proxy?.trim() || null)
+        : await api.saveProxyEditionConfig(edition, snapshot);
+      if (life !== lifecycle.current) return;
+      const outcome = res.endpoints?.find((ep) => ep.edition === edition);
+      if (!res.ok || !outcome) throw new Error(t("保存结果缺少当前版本的生效状态，请刷新状态确认"));
+      setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(snapshot) } : prev);
+      setUpstreamDirty(false);
+      const failed = res.endpoints.filter((ep) => !ep.ok);
+      if (failed.length) {
+        setMsg({ type: "err", text: failed.map((ep) => t("已保存，但{p0}入口未启动：{p1}", { p0: ep.label || ep.edition, p1: ep.error ?? t("未知原因") })).join("；") });
+      } else {
+        setMsg({ type: "ok", text: t("已保存并生效") });
+      }
+      await loadStatus();
+    } catch (e) { if (life === lifecycle.current) setMsg({ type: "err", text: api.asError(e) }); }
+    finally { busyRef.current = false; setSaving(false); }
   }
 
   function toggleAccount(uid: string, on: boolean) {
+    if (busyRef.current) return;
+    setAccountMode("selected");
     const next = new Set(ep?.accounts ?? []);
     if (on) next.add(uid);
     else next.delete(uid);
@@ -503,7 +584,7 @@ export default function ApiProxyPage({
   const epStatus = st?.endpoints.find((e) => e.edition === edition);
   /** 本页只关心**这一版**的账号 —— 另一版的号在这个入口上根本用不了。 */
   const editionAccounts = accounts.filter((a) => (a.edition ?? "domestic") === edition);
-  const allAccounts = (ep?.accounts.length ?? 0) === 0;
+  const allAccounts = accountMode === "all";
   const groups = groupAccounts(editionAccounts);
 
   /** 改本页那个入口的字段。
@@ -511,7 +592,8 @@ export default function ApiProxyPage({
    * 两个入口是独立的，写回时必须指明改的是哪一边。用 `{ ...cfg, [edition]: ... }`
    * 这种计算属性在 TS 里会退化成索引签名、丢掉类型，所以显式分两支写。
    */
-  function patchEndpoint(patch: Partial<ProxyEndpoint>) {
+  function patchEndpoint(patch: Partial<EndpointDraft>) {
+    if (busyRef.current) return;
     setCfg((prev) =>
       prev
         ? {
@@ -526,18 +608,37 @@ export default function ApiProxyPage({
     );
   }
 
+  function setUpstreamProxy(value: string) {
+    if (busyRef.current) return;
+    setCfg((prev) => prev ? { ...prev, upstream_proxy: value } : prev);
+    setUpstreamDirty(true);
+  }
+  function setAllAccounts(on: boolean) {
+    if (busyRef.current) return;
+    setAccountMode(on ? "all" : "selected");
+    patchEndpoint({ accounts: on ? [] : editionAccounts.map((a) => a.uid).filter((uid): uid is string => !!uid) });
+  }
+  function selectProxyGroup() {
+    if (busyRef.current) return;
+    setAccountMode("selected");
+    patchEndpoint({ accounts: editionAccounts.filter((a) => a.group === "proxy").map((a) => a.uid).filter((uid): uid is string => !!uid) });
+  }
+  function requestClearUsage() {
+    if (!busyRef.current) setClearOpen(true);
+  }
   async function onResetUsage() {
-    setResettingUsage(true);
+    if (busyRef.current || !clearOpen) return;
+    busyRef.current = true; setResettingUsage(true);
+    const life = lifecycle.current;
+    ++usageEpoch.current;
     try {
-      // 只清**本页这一版**的统计，别把另一版的也清了。
       await api.resetProxyUsage(edition);
-      setUsage(await api.getProxyUsage(edition));
+      if (life !== lifecycle.current) return;
+      setClearOpen(false);
       setMsg({ type: "ok", text: t("本页的用量统计已清空") });
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    } finally {
-      setResettingUsage(false);
-    }
+      await loadUsage();
+    } catch (e) { if (life === lifecycle.current) setMsg({ type: "err", text: api.asError(e) }); }
+    finally { busyRef.current = false; setResettingUsage(false); }
   }
 
   return (
@@ -549,11 +650,25 @@ export default function ApiProxyPage({
         </p>
       </header>
 
+      {Object.entries(loadErrors).map(([area, error]) => error ? (
+        <Alert key={area} className="mb-3">
+          <AlertDescription className="flex items-center justify-between gap-3">
+            <span>{t("加载失败")} · {area}: {error}</span>
+            <Button disabled={busy} size="sm" variant="outline" onClick={() => {
+              if (busyRef.current) return;
+              return area === "config" ? loadConfig() : area === "status" ? loadStatus() : area === "accounts" ? loadAccounts() : loadUsage();
+            }}>{t("重试")}</Button>
+          </AlertDescription>
+        </Alert>
+      ) : null)}
+
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardContent className="space-y-0 p-0">
           {cfg ? (
             <>
+              <fieldset disabled={busy} className="min-w-0">
               <EndpointSection
+                disabled={busy}
                 edition={edition}
                 endpoint={cfg[edition]}
                 status={epStatus}
@@ -570,23 +685,26 @@ export default function ApiProxyPage({
                     <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">
                       {t("反代请求上游时走这个代理。")}<span className="font-medium text-foreground">留空 = 直连</span>
                       {t("，且不会跟随系统环境变量里的 HTTP_PROXY。")}
+                      {t("此设置由两版共享；保存仅应用本版，另一版下次应用配置时生效。")}
                     </p>
                   </div>
                   <Button
                     variant="outline"
                     size="sm"
+                    disabled={busy}
                     className="h-8 shrink-0"
                     onClick={() =>
-                      setCfg({ ...cfg, upstream_proxy: "http://127.0.0.1:7897" })
+                      setUpstreamProxy("http://127.0.0.1:7897")
                     }
                   >
                     {t("填 7897")}
                   </Button>
                 </div>
                 <Input
+                  disabled={busy}
                   className="mt-2 h-8 font-mono text-xs"
                   value={cfg.upstream_proxy ?? ""}
-                  onChange={(e) => setCfg({ ...cfg, upstream_proxy: e.target.value })}
+                  onChange={(e) => setUpstreamProxy(e.target.value)}
                   placeholder={t("http://127.0.0.1:7897（留空则直连）")}
                 />
               </div>
@@ -599,13 +717,10 @@ export default function ApiProxyPage({
                   </p>
                 </div>
                 <Switch
+                  disabled={busy}
                   id="proxy-all"
                   checked={allAccounts}
-                  onCheckedChange={(v) =>
-                    patchEndpoint({
-                      accounts: v ? [] : editionAccounts.map((a) => a.uid ?? "").filter(Boolean),
-                    })
-                  }
+                  onCheckedChange={setAllAccounts}
                   aria-label={t("使用全部账号")}
                 />
               </div>
@@ -620,15 +735,8 @@ export default function ApiProxyPage({
                       variant="outline"
                       size="sm"
                       className="h-8"
-                      onClick={() =>
-                        patchEndpoint({
-                          accounts: editionAccounts
-                            .filter((a) => a.group === "proxy")
-                            .map((a) => a.uid ?? "")
-                            .filter(Boolean),
-                        })
-                      }
-                      disabled={!editionAccounts.some((a) => a.group === "proxy")}
+                      onClick={selectProxyGroup}
+                      disabled={busy || !editionAccounts.some((a) => a.group === "proxy")}
                     >
                       <Users className="size-3.5" />
                       {t("只选「反代API」分组")}
@@ -667,7 +775,7 @@ export default function ApiProxyPage({
                               <Switch
                                 checked={(ep?.accounts ?? []).includes(uid)}
                                 onCheckedChange={(v) => toggleAccount(uid, v)}
-                                disabled={!uid}
+                                disabled={busy || !uid}
                                 aria-label={t("参与反代")}
                               />
                             </div>
@@ -702,7 +810,7 @@ export default function ApiProxyPage({
                     variant="outline"
                     size="sm"
                     onClick={() => void fetchModels()}
-                    disabled={loadingModels}
+                    disabled={busy || loadingModels}
                     title={t("拉一次可用模型列表，客户端 model 字段照着填")}
                   >
                     {loadingModels ? (
@@ -712,12 +820,13 @@ export default function ApiProxyPage({
                     )}
                     获取模型ID
                   </Button>
-                  <Button size="sm" onClick={() => void save()} disabled={saving}>
+                  <Button size="sm" onClick={save} disabled={busy}>
                     {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
                     保存
                   </Button>
                 </div>
               </div>
+              </fieldset>
             </>
           ) : (
             <div className="px-5 py-6 text-sm text-muted-foreground">{t("加载中…")}</div>
@@ -742,18 +851,19 @@ export default function ApiProxyPage({
               variant="ghost"
               size="sm"
               className="h-8 px-2.5"
-              onClick={() => void load()}
+              onClick={() => { if (!busyRef.current) return loadUsage(); }}
+              disabled={busy}
               aria-label={t("刷新用量")}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw className={cn("size-3.5", usageLoading && "animate-spin")} />
               {t("刷新")}
             </Button>
             <Button
               variant="ghost"
               size="sm"
               className="h-8 px-2.5 text-destructive"
-              onClick={() => void onResetUsage()}
-              disabled={resettingUsage}
+              onClick={requestClearUsage}
+              disabled={busy}
             >
               {resettingUsage ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
               清空
@@ -837,6 +947,21 @@ export default function ApiProxyPage({
       <p className="mt-6 px-1 text-xs leading-5 text-muted-foreground/70">
         {t("提示：如果开了梯子（系统代理），客户端连 127.0.0.1 失败时先设置")} <code className="rounded bg-muted px-1">no_proxy=127.0.0.1,localhost</code>。
       </p>
+
+      {clearOpen ? (
+        <Dialog open onOpenChange={(open) => { if (!busyRef.current) setClearOpen(open); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("清空{p0}用量统计", { p0: label })}</DialogTitle>
+              <DialogDescription>{t("将清空{p0}的本地用量统计，此操作不可恢复。另一版不受影响。", { p0: label })}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button disabled={busy} variant="outline" onClick={() => { if (!busyRef.current) setClearOpen(false); }}>{t("取消")}</Button>
+              <Button disabled={busy} variant="destructive" onClick={onResetUsage}>{t("确认清空")}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
         <DialogContent className="max-w-2xl">

@@ -35,6 +35,9 @@ use super::edition::{edition_of, Edition};
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
 
+#[path = "proxy_config.rs"]
+mod proxy_config;
+
 const CONFIG_FILE: &str = "proxy.json";
 const DEFAULT_CLIENT_VERSION: &str = "5.5.4";
 const DEFAULT_CLI_VERSION: &str = "2.137.1";
@@ -862,6 +865,10 @@ fn config_path() -> std::path::PathBuf {
 
 /// 读配置。**能识别并自动迁移 v1 的扁平格式**。
 pub fn load_proxy_config() -> ProxyConfig {
+    proxy_config::locked(|| load_proxy_config_unlocked(true))
+}
+
+fn load_proxy_config_unlocked(migrate: bool) -> ProxyConfig {
     let path = config_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return ProxyConfig::default().resolved();
@@ -901,8 +908,10 @@ pub fn load_proxy_config() -> ProxyConfig {
     match migrated {
         Ok(cfg) => {
             eprintln!("[反代] 检测到旧版配置，已迁移为「国内版 / 国际版」两个独立入口");
-            if let Err(e) = save_proxy_config(&cfg) {
-                eprintln!("[反代] 迁移结果写回失败：{e}");
+            if migrate {
+                if let Err(e) = write_proxy_config(&cfg) {
+                    eprintln!("[反代] 迁移结果写回失败：{e}");
+                }
             }
             cfg
         }
@@ -913,7 +922,51 @@ pub fn load_proxy_config() -> ProxyConfig {
     }
 }
 
+fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
+    let mut cfg = cfg.clone().resolved();
+    for edition in Edition::ALL {
+        let ep = cfg.endpoint_mut(edition);
+        ep.listen = proxy_config::normalize_listen(&ep.listen, default_listen_of(edition))?;
+    }
+    Ok(cfg)
+}
+
+/// Legacy full-config persistence remains available, sharing the same lock as edition patches.
 pub fn save_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
+    let cfg = validated_config(cfg)?;
+    proxy_config::locked(|| write_proxy_config(&cfg))
+}
+
+pub fn save_and_apply_proxy_config(cfg: &ProxyConfig) -> Result<Vec<(Edition, Result<(), String>)>, String> {
+    let cfg = validated_config(cfg)?;
+    proxy_config::update(|| Ok(cfg), |_| Ok(()), write_proxy_config, apply_config_unlocked)
+}
+
+pub fn save_proxy_edition_config(edition: Edition, endpoint: Endpoint) -> Result<Vec<(Edition, Result<(), String>)>, String> {
+    save_proxy_edition_config_with_upstream(edition, endpoint, None)
+}
+
+/// Omitted shared proxy preserves its latest value; Some(None) explicitly selects direct access.
+pub fn save_proxy_edition_config_with_upstream(
+    edition: Edition,
+    mut endpoint: Endpoint,
+    upstream_proxy: Option<Option<String>>,
+) -> Result<Vec<(Edition, Result<(), String>)>, String> {
+    // Validate before even reading/migrating configuration: invalid input has no disk/runtime effects.
+    endpoint.listen = proxy_config::normalize_listen(&endpoint.listen, default_listen_of(edition))?;
+    proxy_config::update(
+        || Ok(load_proxy_config_unlocked(false)),
+        |cfg| {
+            *cfg.endpoint_mut(edition) = endpoint;
+            if let Some(upstream) = upstream_proxy { cfg.upstream_proxy = upstream; }
+            Ok(())
+        },
+        write_proxy_config,
+        |cfg| vec![(edition, apply_endpoint(cfg, edition))],
+    )
+}
+
+fn write_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
     let path = config_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -4621,6 +4674,28 @@ pub fn stop_proxy_server() {
 /// 刻意做成「逐版本返回」而不是一个总的 Result：国际版没账号属于常态，
 /// 不该因此让国内版也起不来，更不该让「保存配置」这个动作整体失败。
 pub fn apply_config(cfg: &ProxyConfig) -> Vec<(Edition, Result<(), String>)> {
+    let cfg = match validated_config(cfg) {
+        Ok(cfg) => cfg,
+        Err(error) => return vec![(Edition::Domestic, Err(error))],
+    };
+    proxy_config::locked(|| apply_config_unlocked(&cfg))
+}
+
+fn apply_endpoint(cfg: &ProxyConfig, edition: Edition) -> Result<(), String> {
+    let mut endpoint = cfg.endpoint(edition).clone();
+    endpoint.listen = proxy_config::normalize_listen(&endpoint.listen, default_listen_of(edition))?;
+    // Remove only the target runtime. Never drain the other edition's listener.
+    let runtime = runtimes().lock().map_err(|e| e.to_string())?.remove(&edition);
+    if let Some(mut runtime) = runtime {
+        if let Some(tx) = runtime.shutdown.take() { let _ = tx.send(()); }
+        if let Some(thread) = runtime.thread.take() { let _ = thread.join(); }
+    }
+    if !endpoint.enabled { return Ok(()); }
+    let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
+    start_endpoint(edition, endpoint, pool, Arc::new(cfg.clone()))
+}
+
+fn apply_config_unlocked(cfg: &ProxyConfig) -> Vec<(Edition, Result<(), String>)> {
     stop_proxy_server();
     let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
     let cfg = Arc::new(cfg.clone());
