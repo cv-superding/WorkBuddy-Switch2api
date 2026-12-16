@@ -24,6 +24,14 @@ use crate::modules::session;
 /// 切换进度回调（宿主注入，如 Tauri `app.emit` 或 HTTP 进度缓存）。
 pub type ProgressFn = Box<dyn Fn(&str) + Send + Sync>;
 
+// All hosts share this flag, so unmounting a desktop dialog cannot start a second switch.
+static SWITCH_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn acquire_switch_guard() -> Result<crate::modules::config::RunFlagGuard<'static>, String> {
+    crate::modules::config::RunFlagGuard::try_acquire(&SWITCH_RUNNING)
+        .ok_or_else(|| "已有切换任务进行中".to_string())
+}
+
 /// 切换账号（国内版）。保留旧签名，调用点无需改动。
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
@@ -55,6 +63,7 @@ pub fn switch_account_in_edition(
     copy_session_ids: &[String],
     edition: Edition,
 ) -> Result<Value, String> {
+    let _guard = acquire_switch_guard()?;
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
         if let Some(p) = progress_fn {
@@ -192,4 +201,36 @@ pub fn switch_account_in_edition(
         result["sessionShare"] = s;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire_switch_guard;
+
+    #[test]
+    fn switch_guard_rejects_a_second_host_task_and_releases_after_drop() {
+        let guard = acquire_switch_guard().expect("the first host acquires the switch operation");
+        let concurrent = std::thread::spawn(|| acquire_switch_guard().is_err())
+            .join()
+            .unwrap();
+        assert!(
+            concurrent,
+            "desktop and WebUI must share the same core operation lock"
+        );
+        drop(guard);
+        assert!(
+            acquire_switch_guard().is_ok(),
+            "completion releases the lock"
+        );
+
+        let failed: Result<(), &str> = (|| {
+            let _guard = acquire_switch_guard().unwrap();
+            Err("synthetic failure before any client operation")
+        })();
+        assert!(failed.is_err());
+        assert!(
+            acquire_switch_guard().is_ok(),
+            "an early failure releases the lock"
+        );
+    }
 }
