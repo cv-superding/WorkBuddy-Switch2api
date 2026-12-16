@@ -44,6 +44,9 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 use crate::modules::{config, edition::Edition};
+
+#[path = "update_guard_state.rs"]
+mod guard_state;
 // ⚠️ 只在 Windows 上用得到。写成条件导入是必须的 —— 非 Windows 上多一个未使用的
 // import，CI 的 `-D warnings` 就会直接把 mac/linux 构建打挂（v1.0.4 栽过一次）。
 #[cfg(target_os = "windows")]
@@ -997,10 +1000,15 @@ pub fn status() -> GuardStatus {
         .iter()
         .filter(|i| i.startup_update != Some(false))
         .count() as u32;
-    // 三件都满足才算「防护生效」：更新源黑洞 + 没有安装还开着启动静默更新
-    // + 暂存目录已冻结（挡住「把新下载的包装进去」这条路）。
-    let disabled =
-        env_disabled && installs_needing_patch == 0 && cache_frozen && !installs.is_empty();
+    // 必须发现安装，且每层防护全部满足：更新源黑洞 + 启动静默更新全关
+    // + 暂存目录已冻结 + 没有仍可被应用的活动更新包（冻结不会隔离已有包）。
+    let disabled = guard_state::fully_disabled(
+        env_disabled,
+        installs_needing_patch,
+        cache_frozen,
+        cache_active,
+        !installs.is_empty(),
+    );
 
     GuardStatus {
         supported,

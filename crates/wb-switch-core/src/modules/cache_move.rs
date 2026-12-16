@@ -35,6 +35,12 @@ use std::path::{Path, PathBuf};
 
 use crate::modules::{edition::Edition, process};
 
+#[path = "cache_move_safety.rs"]
+mod safety;
+
+// One process-wide gate shared by run/rollback/cleanup, never acquired by their helpers.
+static CACHE_OPERATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 不属于任何一个 Edition、但应用会读的家目录目录。
 const EXTRA_DIRS: [(&str, &str); 1] = [(".workbuddy-key-fallback", "凭据回退目录")];
 
@@ -1000,6 +1006,10 @@ fn migrate_one(
 
 /// 执行迁移。`only` 为空表示全部参与条目。
 pub fn run(targets: Vec<MoveTarget>, progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
+    safety::with_operation_gate(&CACHE_OPERATION_GATE, || run_inner(targets, progress))
+}
+
+fn run_inner(targets: Vec<MoveTarget>, progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
     if !cfg!(target_os = "windows") {
         return Err("缓存迁移目前只支持 Windows（依赖 NTFS 目录联接）。".to_string());
     }
@@ -1149,6 +1159,10 @@ pub fn run(targets: Vec<MoveTarget>, progress: Option<&dyn Fn(Progress)>) -> Res
 
 /// 回滚：删联接 + 把最近的 `.moved-*` 改名回来。
 pub fn rollback(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
+    safety::with_operation_gate(&CACHE_OPERATION_GATE, || rollback_inner(progress))
+}
+
+fn rollback_inner(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
     if !cfg!(target_os = "windows") {
         return Err("缓存迁移目前只支持 Windows。".to_string());
     }
@@ -1175,6 +1189,7 @@ pub fn rollback(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
     let total = list.len() as u32;
     let mut logs: Vec<StepLog> = Vec::new();
     let mut restored: Vec<String> = Vec::new();
+    let mut unrecovered = false;
 
     for (i, (name, label, _)) in list.iter().enumerate() {
         let src = home.join(name);
@@ -1198,8 +1213,32 @@ pub fn rollback(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
                 "是联接但找不到 .moved-* 备份，跳过（需人工处理）".to_string(),
             ),
             Some(backup) => {
-                remove_junction(&src);
-                match std::fs::rename(&backup, &src) {
+                let result = safety::restore_backup_with(
+                    &src,
+                    &backup,
+                    |source| {
+                        std::fs::read_link(source)
+                            .map_err(|e| format!("读取 {} 的原联接目标失败：{e}", source.display()))
+                    },
+                    |source| {
+                        remove_junction(source);
+                        match std::fs::symlink_metadata(source) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(format!("无法确认联接已移除：{e}")),
+                            Ok(_) => Err(format!("联接仍存在：{}", source.display())),
+                        }
+                    },
+                    |backup, source| std::fs::rename(backup, source).map_err(|e| e.to_string()),
+                    |source, target| {
+                        make_junction(source, target)?;
+                        if is_reparse(source) {
+                            Ok(())
+                        } else {
+                            Err("mklink 返回成功，但未检测到重建的联接".to_string())
+                        }
+                    },
+                );
+                match result {
                     Ok(()) => {
                         restored.push(name.clone());
                         push_log(
@@ -1209,19 +1248,40 @@ pub fn rollback(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> {
                             format!("已恢复 {}", backup.to_string_lossy()),
                         );
                     }
-                    Err(e) => push_log(
-                        &mut logs,
-                        label,
-                        false,
-                        format!("删了联接但恢复备份失败：{e}"),
-                    ),
+                    Err(failure) => {
+                        unrecovered |= failure.partial;
+                        push_log(&mut logs, label, false, failure.message);
+                    }
                 }
             }
         }
     }
 
-    emit(progress, "done", "回滚完成", total, total, 100);
-    Ok(json!({ "ok": true, "restored": restored, "logs": logs }))
+    let failures: Vec<String> = logs
+        .iter()
+        .filter(|log| !log.ok)
+        .map(|log| log.message.clone())
+        .collect();
+    let outcome = safety::rollback_outcome(restored.len(), &failures, unrecovered);
+    emit(
+        progress,
+        "done",
+        if outcome.ok {
+            "回滚完成"
+        } else {
+            "回滚未完成，请查看日志"
+        },
+        total,
+        total,
+        100,
+    );
+    Ok(json!({
+        "ok": outcome.ok,
+        "restored": restored,
+        "logs": logs,
+        "error": outcome.error,
+        "partial": outcome.partial,
+    }))
 }
 
 // ---------------------------------------------------------------- 回收站
@@ -1616,13 +1676,22 @@ pub fn list_backups() -> Vec<Value> {
 }
 
 /// 删除备份目录。只接受显式传入的、通过安全校验的路径。
-/// `permanent = false`：先试「整目录丢回收站」，失败回退逐条删（可还原）。
-/// `permanent = true`：跳过回收站，直接逐条永久删除（不可还原，但不用再清空回收站）。
+/// `permanent = false`：只尝试「整目录丢回收站」，失败保留剩余备份并报错。
+/// `permanent = true`：只有用户明确选择才逐条永久删除，绝不从回收站失败自动降级。
 ///
-/// 为什么永久删除不做「一次 shell 调用」的快路径：`SHFileOperation` **不支持超过
-/// MAX_PATH(260) 的路径**，而真机上这棵树里就有 261 字符的路径 —— 回收站那条路
-/// 就是在它身上失败的（用户实测：进度条走到了逐条删的回退分支）。
+/// 永久删除不走 shell 快路径：`SHFileOperation` 不支持超过 MAX_PATH(260) 的路径。
+/// 回收站遇到长路径失败时必须报错，不能扩大用户授权为不可恢复的删除。
 pub fn cleanup(
+    paths: &[String],
+    permanent: bool,
+    progress: Option<&dyn Fn(Progress)>,
+) -> Result<Value, String> {
+    safety::with_operation_gate(&CACHE_OPERATION_GATE, || {
+        cleanup_inner(paths, permanent, progress)
+    })
+}
+
+fn cleanup_inner(
     paths: &[String],
     permanent: bool,
     progress: Option<&dyn Fn(Progress)>,
@@ -1646,39 +1715,19 @@ pub fn cleanup(
             continue;
         }
 
-        // 永久删除时不需要「清空回收站才释放空间」那句 —— 日志里分开写。
-        // 快路径：整棵目录丢进回收站（`permanent` 时跳过，直接永久删）。
-        let fast: Result<(), String> = {
-            #[cfg(windows)]
-            {
-                if permanent {
-                    Err("按用户选择：不走回收站".to_string())
-                } else {
+        let result = safety::cleanup_backup_with(
+            permanent,
+            || {
+                #[cfg(windows)]
+                {
                     move_to_recycle_bin(&p)
                 }
-            }
-            #[cfg(not(windows))]
-            {
-                Err(if permanent {
-                    "按用户选择：不走回收站".to_string()
-                } else {
-                    "非 Windows 平台不支持回收站".to_string()
-                })
-            }
-        };
-
-        match fast {
-            Ok(()) => {
-                removed.push(raw.clone());
-                push_log(
-                    &mut logs,
-                    raw,
-                    true,
-                    "已移入回收站（可以在回收站里还原；清空回收站之后空间才真正释放）".to_string(),
-                );
-            }
-            Err(why) => {
-                // 回退：逐条删。慢，但有进度、单条失败也不会把整棵带停。
+                #[cfg(not(windows))]
+                {
+                    Err("非 Windows 平台不支持回收站".to_string())
+                }
+            },
+            || {
                 let base = (i as f64) / (total as f64) * 100.0;
                 let span = 100.0 / (total as f64);
                 let tick = |done: u64, all: u64| {
@@ -1694,26 +1743,35 @@ pub fn cleanup(
                     );
                 };
                 tick(0, 0);
-
-                match force_remove_dir_all(&p, &tick) {
-                    Ok((files, bytes, acl_fixed)) => {
-                        removed.push(raw.clone());
-                        let mut msg = format!("已彻底删除（{} 个文件 / {}）", files, human(bytes));
-                        if acl_fixed > 0 {
-                            msg.push_str(&format!(
-                                "；其中 {acl_fixed} 个原先被加了「拒绝删除」保护，已解除后删除"
-                            ));
-                        }
-                        push_log(&mut logs, raw, true, msg);
-                    }
-                    // 这里已经是「具体哪个路径失败」的完整原因
-                    Err(e) => push_log(&mut logs, raw, false, format!("{why}；逐条删除也没成功：{e}")),
-                }
+                force_remove_dir_all(&p, &tick)
+            },
+        );
+        match result {
+            Ok(safety::CleanupOutcome::Recycled) => {
+                removed.push(raw.clone());
+                push_log(
+                    &mut logs,
+                    raw,
+                    true,
+                    "已移入回收站（可以在回收站里还原；清空回收站之后空间才真正释放）".to_string(),
+                );
             }
+            Ok(safety::CleanupOutcome::Deleted(files, bytes, acl_fixed)) => {
+                removed.push(raw.clone());
+                let mut msg = format!("已彻底删除（{} 个文件 / {}）", files, human(bytes));
+                if acl_fixed > 0 {
+                    msg.push_str(&format!(
+                        "；其中 {acl_fixed} 个原先被加了「拒绝删除」保护，已解除后删除"
+                    ));
+                }
+                push_log(&mut logs, raw, true, msg);
+            }
+            Err(e) => push_log(&mut logs, raw, false, e),
         }
     }
     emit(progress, "done", "清理完成", total, total, 100);
-    Ok(json!({ "ok": !removed.is_empty(), "removed": removed, "logs": logs }))
+    let ok = !removed.is_empty() && logs.iter().all(|log| log.ok);
+    Ok(json!({ "ok": ok, "removed": removed, "logs": logs }))
 }
 
 /// 只读验证当前联接状态。
