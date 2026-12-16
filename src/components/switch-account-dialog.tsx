@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, Folder, Loader2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
@@ -44,46 +44,72 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [currentUid, setCurrentUid] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
 
-  // 监听后端切换进度：桌面端走 Tauri 事件，webui 走 HTTP 轮询
+  const busyRef = useRef(false);
+  const sessionEpoch = useRef(0);
+  const mounted = useRef(true);
   useEffect(() => {
-    if (api.isWebui()) {
-      const timer = setInterval(() => {
-        void api.switchProgress().then((p) => {
-          if (p.progress) setProgress(p.progress);
-        });
-      }, 600);
-      return () => clearInterval(timer);
-    }
-    let unlisten: (() => void) | undefined;
-    listen<{ message: string }>("switch-progress", (e) => {
-      setProgress(e.payload.message);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    mounted.current = true;
+    return () => { mounted.current = false; sessionEpoch.current++; };
   }, []);
 
-  // 打开时加载当前账号会话
+  // Poll only during an operation, with no overlapping requests or unhandled rejection.
   useEffect(() => {
-    if (open && account) {
-      setCopySessions(false);
-      setSelected(new Set());
-      setExpanded(new Set());
-      setError("");
-      setLoadingSessions(true);
-      // 会话列表按目标账号的档位取：国际版有自己的 workbuddy.db，不能读国内版那份
-      api
-        .listSessions(account.edition ?? "domestic")
-        .then((res) => {
-          setSessions(res.sessions);
-          setCurrentUid(res.current);
-        })
-        .catch((e) => setError(api.asError(e)))
-        .finally(() => setLoadingSessions(false));
+    if (!open || !busy) return;
+    let cancelled = false;
+    if (api.isWebui()) {
+      let timer: number | undefined;
+      const poll = async () => {
+        try {
+          const p = await api.switchProgress();
+          if (!cancelled && p.progress) setProgress(p.progress);
+        } catch {
+          // Progress is best-effort; the switch result remains authoritative.
+        }
+        if (!cancelled) timer = window.setTimeout(poll, 600);
+      };
+      void poll();
+      return () => {
+        cancelled = true;
+        if (timer !== undefined) window.clearTimeout(timer);
+      };
     }
-  }, [open, account]);
+    let unlisten: (() => void) | undefined;
+    void listen<{ message: string }>("switch-progress", (e) => {
+      if (!cancelled) setProgress(e.payload.message);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => { cancelled = true; unlisten?.(); };
+  }, [open, busy]);
+
+  useEffect(() => {
+    const version = ++sessionEpoch.current;
+    if (!open || !account || busyRef.current) return;
+    setCopySessions(false);
+    setSelected(new Set());
+    setExpanded(new Set());
+    setSessions([]);
+    setCurrentUid(null);
+    setError("");
+    setLoadingSessions(true);
+    const current = () => mounted.current && version === sessionEpoch.current;
+    void api.listSessions(account.edition ?? "domestic")
+      .then((res) => {
+        if (!current()) return;
+        setSessions(res.sessions);
+        setCurrentUid(res.current);
+      })
+      .catch((e) => { if (current()) setError(api.asError(e)); })
+      .finally(() => { if (current()) setLoadingSessions(false); });
+    return () => { sessionEpoch.current++; };
+  }, [open, account?.id, account?.edition]);
+
+  function changeOpen(next: boolean) {
+    if (busyRef.current) return;
+    if (!next) sessionEpoch.current++;
+    onOpenChange(next);
+  }
 
   function toggleSession(id: string) {
     setSelected((prev) => {
@@ -114,7 +140,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   }
 
   async function doSwitch() {
-    if (!account) return;
+    if (!account || !open || busyRef.current || loadingSessions) return;
+    const version = sessionEpoch.current;
+    busyRef.current = true;
     setBusy(true);
     setProgress(t("正在切换账号…"));
     setError("");
@@ -155,13 +183,16 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       toast.success(t("已切换至「{p0}」", { p0: (nickname) }), {
         description: parts.length ? parts.join("；") : t("WorkBuddy 已重启为目标账号。"),
       });
-      onOpenChange(false);
+      if (mounted.current && version === sessionEpoch.current) onOpenChange(false);
       onDone?.();
     } catch (e) {
-      setError(api.asError(e));
+      if (mounted.current && version === sessionEpoch.current) setError(api.asError(e));
     } finally {
-      setBusy(false);
-      setProgress("");
+      busyRef.current = false;
+      if (mounted.current) {
+        setBusy(false);
+        setProgress("");
+      }
     }
   }
 
@@ -229,8 +260,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         : t("将当前账号勾选的会话以新 id 复制给目标账号（云端归属目标）");
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
+        onEscapeKeyDown={(event) => { if (busyRef.current) event.preventDefault(); }}
+        onInteractOutside={(event) => { if (busyRef.current) event.preventDefault(); }}
         showCloseButton={!busy}
         className="flex max-h-[min(90vh,calc(100vh-2rem))] min-w-0 flex-col overflow-hidden"
       >
@@ -282,7 +315,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             <Switch
               checked={copySessions}
               onCheckedChange={setCopySessions}
-              disabled={loadingSessions || sessions.length === 0}
+              disabled={busy || loadingSessions || sessions.length === 0}
             />
           </div>
 
@@ -435,10 +468,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         </div>
 
         <DialogFooter className="shrink-0">
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+          <Button variant="outline" onClick={() => changeOpen(false)} disabled={busy}>
             {t("取消")}
           </Button>
-          <Button onClick={doSwitch} disabled={busy || (copySessions && copyCount === 0)}>
+          <Button onClick={doSwitch} disabled={busy || loadingSessions || (copySessions && copyCount === 0)}>
             {busy ? t("切换中…") : t("确认切换")}
           </Button>
         </DialogFooter>

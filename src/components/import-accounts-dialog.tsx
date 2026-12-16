@@ -38,47 +38,75 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
   const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const epoch = useRef(0);
+  const busyRef = useRef(false);
+  const readerRef = useRef<FileReader | null>(null);
+  // The approved payload belongs to exactly one preview, never to a pending read.
+  const parsedRef = useRef<{ epoch: number; text: string } | null>(null);
+
+  function invalidate() {
+    epoch.current++;
+    parsedRef.current = null;
+    readerRef.current?.abort();
+    readerRef.current = null;
+  }
 
   useEffect(() => {
-    if (open) {
-      setFileName("");
-      setFileText("");
-      setPreview([]);
-      setSelected(new Set());
-      setParsing(false);
-      setBusy(false);
-      setError("");
-    }
+    invalidate();
+    setFileName("");
+    setFileText("");
+    setPreview([]);
+    setSelected(new Set());
+    setParsing(false);
+    setError("");
+    return invalidate;
   }, [open]);
 
+  function changeOpen(next: boolean) {
+    if (busyRef.current) return;
+    if (!next) invalidate();
+    onOpenChange(next);
+  }
+
   function chooseFile() {
-    fileInputRef.current?.click();
+    if (!busyRef.current) fileInputRef.current?.click();
   }
 
   function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    // 清空 value，允许再次选择同一文件
     e.target.value = "";
-    if (!file) return;
+    if (!file || !open || busyRef.current) return;
+    invalidate();
+    const version = epoch.current;
+    const current = () => version === epoch.current;
+    setFileName(file.name);
+    setFileText("");
+    setPreview([]);
+    setSelected(new Set());
+    setParsing(true);
+    setError("");
     const reader = new FileReader();
+    readerRef.current = reader;
+    reader.onerror = () => {
+      if (!current()) return;
+      setError(api.asError(reader.error ?? new Error(t("读取文件失败"))));
+      setParsing(false);
+    };
     reader.onload = () => {
+      if (!current()) return;
       const text = String(reader.result ?? "");
-      setFileName(file.name);
-      setFileText(text);
-      setParsing(true);
-      setError("");
-      api
-        .previewImportAccounts(text)
+      api.previewImportAccounts(text)
         .then((res) => {
+          if (!current()) return;
+          parsedRef.current = { epoch: version, text };
+          setFileText(text);
           setPreview(res.accounts);
           setSelected(new Set(res.accounts.map((a) => a.index)));
         })
         .catch((err) => {
-          setPreview([]);
-          setSelected(new Set());
-          setError(api.asError(err));
+          if (current()) setError(api.asError(err));
         })
-        .finally(() => setParsing(false));
+        .finally(() => { if (current()) setParsing(false); });
     };
     reader.readAsText(file);
   }
@@ -86,10 +114,12 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
   const allSelected = preview.length > 0 && selected.size === preview.length;
 
   function toggleAll() {
+    if (busyRef.current) return;
     setSelected(allSelected ? new Set() : new Set(preview.map((a) => a.index)));
   }
 
   function toggle(index: number) {
+    if (busyRef.current) return;
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(index)) next.delete(index);
@@ -99,22 +129,28 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
   }
 
   async function doImport() {
-    if (busy || parsing || !fileText || selected.size === 0) return;
+    const parsed = parsedRef.current;
+    if (busyRef.current || parsing || !parsed || parsed.epoch !== epoch.current || parsed.text !== fileText || selected.size === 0) return;
+    const version = epoch.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      const res = await api.importAccounts(fileText, [...selected]);
+      const res = await api.importAccounts(parsed.text, [...selected]);
+      if (version !== epoch.current) return;
       onImported?.(res);
+      invalidate();
       onOpenChange(false);
     } catch (e) {
-      setError(api.asError(e));
+      if (version === epoch.current) setError(api.asError(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent className="min-w-0 overflow-x-hidden">
         <DialogHeader>
           <DialogTitle>{t("导入账号")}</DialogTitle>
@@ -127,6 +163,7 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
           accept=".json,application/json"
           className="hidden"
           onChange={onFileChange}
+          disabled={busy}
         />
 
         <div className="flex items-center gap-2">
@@ -149,7 +186,7 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
               <span className="text-muted-foreground">
                 共 {preview.length} 个账号，已选 {selected.size} 个
               </span>
-              <button type="button" className="text-primary hover:underline" onClick={toggleAll}>
+              <button type="button" className="text-primary hover:underline" onClick={toggleAll} disabled={busy}>
                 {allSelected ? t("取消全选") : t("全选")}
               </button>
             </div>
@@ -163,6 +200,7 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
                     type="checkbox"
                     className="size-4 accent-primary"
                     checked={selected.has(a.index)}
+                    disabled={busy}
                     onChange={() => toggle(a.index)}
                   />
                   <span className="min-w-0 flex-1 truncate text-sm">{previewLabel(a)}</span>
@@ -185,7 +223,7 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported }: Props) 
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+          <Button variant="outline" onClick={() => changeOpen(false)} disabled={busy}>
             {t("取消")}
           </Button>
           <Button onClick={doImport} disabled={busy || parsing || selected.size === 0}>

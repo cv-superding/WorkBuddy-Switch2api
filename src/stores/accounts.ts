@@ -10,7 +10,8 @@ import type {
 } from "@/lib/types";
 
 /** In-flight credit fetches, shared so a remount does not start a second round. */
-const creditInflight = new Set<string>();
+const creditInflight = new Map<string, Promise<void>>();
+let visibleCreditRefreshes = 0;
 let statusInflight: Promise<AppStatus> | undefined;
 /** Only the latest full load may commit its snapshot or completion state. */
 let accountsLoadVersion = 0;
@@ -118,13 +119,16 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
 
   /** 就地更新某个账号的分组；不发请求、不触发整页 loading。 */
   setAccountGroupLocal(id, group) {
+    accountsLoadVersion++;
     set((s) => ({
+      loading: false,
       accounts: s.accounts.map((a) => (a.id === id ? { ...a, group } : a)),
     }));
   },
 
   async deleteAccount(id: string) {
     await api.deleteAccount(id);
+    accountsLoadVersion++;
     creditInflight.delete(id);
     const { creditMap, creditLoadingMap, creditUpdatedAtMap } = get();
     const nextCredits = { ...creditMap };
@@ -134,6 +138,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     delete nextLoading[id];
     delete nextUpdatedAt[id];
     set({
+      loading: false,
       accounts: get().accounts.filter((a) => a.id !== id),
       creditMap: nextCredits,
       creditLoadingMap: nextLoading,
@@ -167,8 +172,15 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   },
 
   async reconcileAccounts() {
-    const { accounts } = await api.getAccounts();
-    set({ accounts });
+    const version = ++accountsLoadVersion;
+    try {
+      const { accounts } = await api.getAccounts();
+      if (version === accountsLoadVersion) set({ accounts, loading: false, error: null });
+    } catch (e) {
+      if (version !== accountsLoadVersion) return;
+      set({ loading: false, error: api.asError(e) });
+      throw e;
+    }
   },
 }));
 
@@ -177,37 +189,34 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
   if (ids.length === 0) return;
 
   const state = useAccountsStore.getState();
-  const toFetch = force
-    ? ids
-    : ids.filter((id) => state.creditMap[id] === undefined && !creditInflight.has(id));
-  if (toFetch.length === 0) return;
-
-  for (const id of toFetch) creditInflight.add(id);
+  const needed = force ? ids : ids.filter((id) => state.creditMap[id] === undefined || creditInflight.has(id));
+  if (needed.length === 0) return;
   if (!silent) {
-    useAccountsStore.setState((s) => {
-      const creditLoadingMap = { ...s.creditLoadingMap };
-      for (const id of toFetch) creditLoadingMap[id] = true;
-      return {
-        creditLoadingMap,
-        refreshingCredits: force ? true : s.refreshingCredits,
-      };
-    });
+    if (force) visibleCreditRefreshes++;
+    useAccountsStore.setState((s) => ({
+      creditLoadingMap: { ...s.creditLoadingMap, ...Object.fromEntries(needed.map((id) => [id, true])) },
+      refreshingCredits: visibleCreditRefreshes > 0,
+    }));
   }
-
-  await Promise.all(
-    toFetch.map(async (id) => {
-      const result = await fetchCreditExpiry(id);
-      creditInflight.delete(id);
-      useAccountsStore.setState((s) => ({
-        creditMap: { ...s.creditMap, [id]: result },
-        creditUpdatedAtMap: { ...s.creditUpdatedAtMap, [id]: Date.now() },
-        creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
-      }));
-    }),
-  );
-
-  useAccountsStore.setState((s) => ({
-    lastCreditRefreshAt: Date.now(),
-    refreshingCredits: silent ? s.refreshingCredits : force ? false : s.refreshingCredits,
-  }));
+  try {
+    await Promise.all(needed.map((id) => {
+      const existing = creditInflight.get(id);
+      if (existing) return existing;
+      const pending = fetchCreditExpiry(id).then((result) => {
+        if (creditInflight.get(id) !== pending) return;
+        useAccountsStore.setState((s) => ({
+          creditMap: { ...s.creditMap, [id]: result },
+          creditUpdatedAtMap: { ...s.creditUpdatedAtMap, [id]: Date.now() },
+          creditLoadingMap: { ...s.creditLoadingMap, [id]: false },
+        }));
+      }).finally(() => {
+        if (creditInflight.get(id) === pending) creditInflight.delete(id);
+      });
+      creditInflight.set(id, pending);
+      return pending;
+    }));
+  } finally {
+    if (force && !silent) visibleCreditRefreshes--;
+    useAccountsStore.setState({ lastCreditRefreshAt: Date.now(), refreshingCredits: visibleCreditRefreshes > 0 });
+  }
 }

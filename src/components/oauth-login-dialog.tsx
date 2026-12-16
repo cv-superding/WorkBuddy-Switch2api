@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -38,68 +38,90 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
 
   const targetLabel = editionLabel(edition);
 
-  // 打开时重置
-  useEffect(() => {
-    if (open) {
-      setBusy(false);
-      setLoginId(null);
-      setUri("");
-      setError("");
-      setResult(null);
-    }
-  }, [open]);
+  const generation = useRef(0);
+  const session = useRef<{ id: string; generation: number; edition: string } | null>(null);
+  const starting = useRef(false);
 
-  // 轮询采集结果
+  function cancelSession() {
+    generation.current++;
+    starting.current = false;
+    // OAuth has no remote cancel API; discarding the generation also stops all polling.
+    session.current = null;
+  }
+
   useEffect(() => {
-    if (!loginId) return;
+    cancelSession();
+    setBusy(false);
+    setLoginId(null);
+    setUri("");
+    setError("");
+    setResult(null);
+    return cancelSession;
+  }, [open, edition]);
+
+  function changeOpen(next: boolean) {
+    if (!next) cancelSession();
+    onOpenChange(next);
+  }
+
+  useEffect(() => {
+    const active = session.current;
+    if (!open || !loginId || !active || active.id !== loginId || active.edition !== edition) return;
     let timer: number | undefined;
     let cancelled = false;
-
+    const current = () => !cancelled && active.generation === generation.current && session.current === active;
     const poll = async () => {
+      if (!current()) return;
       try {
-        const res = await api.oauthStatus(loginId);
+        const res = await api.oauthStatus(active.id);
+        if (!current()) return;
         if (res.done) {
+          session.current = null;
           if (res.result) {
             await reconcileAccounts();
-            if (!cancelled) setResult(res.result);
-          } else if (!cancelled) {
+            if (!cancelled && active.generation === generation.current) setResult(res.result);
+          } else {
             setError(res.error || t("登录失败"));
           }
-          if (timer !== undefined) window.clearInterval(timer);
           return;
         }
-        timer = window.setTimeout(poll, 1500);
+        if (current()) timer = window.setTimeout(poll, 1500);
       } catch (e) {
-        if (!cancelled) setError(api.asError(e));
-        if (timer !== undefined) window.clearInterval(timer);
+        if (current()) setError(api.asError(e));
       }
     };
-    poll();
-
+    void poll();
     return () => {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [loginId, reconcileAccounts]);
+  }, [open, edition, loginId, reconcileAccounts]);
 
   async function start() {
+    if (!open || starting.current || session.current) return;
+    const version = ++generation.current;
+    starting.current = true;
     setBusy(true);
     setError("");
     try {
       const res = await api.oauthStart(edition);
+      if (version !== generation.current) return;
+      session.current = { id: res.loginId, generation: version, edition };
       setLoginId(res.loginId);
       setUri(res.verificationUri);
-      // 按当前宿主能力打开验证页
       await openInBrowser(res.verificationUri);
     } catch (e) {
-      setError(api.asError(e));
+      if (version === generation.current) setError(api.asError(e));
     } finally {
-      setBusy(false);
+      if (version === generation.current) {
+        starting.current = false;
+        setBusy(false);
+      }
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>OAuth 扫码登录 · {targetLabel}</DialogTitle>
@@ -161,11 +183,11 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => changeOpen(false)}>
             {t("关闭")}
           </Button>
           {result && (
-            <Button onClick={() => onOpenChange(false)}>{t("完成")}</Button>
+            <Button onClick={() => changeOpen(false)}>{t("完成")}</Button>
           )}
         </DialogFooter>
       </DialogContent>
