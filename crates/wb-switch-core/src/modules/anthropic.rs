@@ -697,16 +697,41 @@ mod tests {
         // 结束
         all += &s.push(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
         all += &s.finish();
-        assert!(all.contains("event: message_start"));
-        assert!(all.contains("\"type\":\"text_delta\",\"text\":\"Hi\""));
-        assert!(all.contains("\"type\":\"text_delta\",\"text\":\" there\""));
-        assert!(all.contains("\"type\":\"tool_use\""));
-        assert!(all.contains("input_json_delta"));
-        // 块索引：文本 0，工具 1
-        assert!(all.contains("\"index\":1,\"content_block\":{\"type\":\"tool_use\""));
-        assert_eq!(all.matches("event: content_block_stop").count(), 2);
-        assert!(all.contains("event: message_delta"));
-        assert!(all.contains("\"stop_reason\":\"tool_use\""));
-        assert!(all.contains("event: message_stop"));
+        // JSON 对象键的序列化顺序不影响协议，按事件内容而不是字串顺序断言。
+        let events: Vec<Value> = all.split("\n\n")
+            .filter(|block| !block.is_empty())
+            .map(|block| {
+                let mut lines = block.lines();
+                let event = lines.next().unwrap().strip_prefix("event: ").unwrap();
+                let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+                let value: Value = serde_json::from_str(data).unwrap();
+                assert_eq!(value["type"], event);
+                value
+            })
+            .collect();
+        assert_eq!(events[0]["type"], "message_start");
+        assert_eq!(events[0]["message"]["model"], "m");
+        let text: Vec<&str> = events.iter()
+            .filter(|event| event["delta"]["type"] == "text_delta")
+            .map(|event| event["delta"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, ["Hi", " there"]);
+        let tool = events.iter().find(|event| event["content_block"]["type"] == "tool_use").unwrap();
+        assert_eq!(tool["index"], 1);
+        assert_eq!(tool["content_block"]["id"], "call_1");
+        assert_eq!(tool["content_block"]["name"], "get_weather");
+        let arguments: String = events.iter()
+            .filter(|event| event["delta"]["type"] == "input_json_delta")
+            .map(|event| event["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), json!({"city":"Paris"}));
+        let stopped: Vec<Value> = events.iter()
+            .filter(|event| event["type"] == "content_block_stop")
+            .map(|event| event["index"].clone())
+            .collect();
+        assert_eq!(stopped, vec![json!(0), json!(1)]);
+        let delta = events.iter().find(|event| event["type"] == "message_delta").unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+        assert_eq!(events.last().unwrap()["type"], "message_stop");
     }
 }

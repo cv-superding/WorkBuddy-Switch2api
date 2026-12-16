@@ -11,13 +11,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::modules::account::{account_display_name, build_auth_headers, is_envelope, load_accounts};
+use crate::modules::account::{account_display_name, build_auth_headers, get_str, load_accounts};
 use crate::modules::config::{
     add_checkin_log, http_request, load_checkin_config, load_checkin_logs, now_ms, RunFlagGuard,
     CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::edition::edition_of;
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{ensure_fresh_token, refresh_account_token, restore_stored_credentials};
 
 /// 该账号所在档位是否支持每日签到。**国际版没有签到接口**。
 ///
@@ -105,24 +105,26 @@ fn is_unauthorized(resp: &Value) -> bool {
 
 /// 发签到相关请求；遇到未授权且存在 refresh token 时刷新一次并重试。
 async fn checkin_request(path: &str, account: &Value) -> Value {
-    // 🔴 加密信封凭据无法签到与刷新：switch 手上只有密文，`build_auth_headers`
-    // 拼出来是 `Bearer `（空）⇒ 网关必然 401（HTML 错误页）。
-    // 提前返回可读原因，不发这个注定失败的请求。
-    // 这里返回的 401 不会被 `is_unauthorized` 误触刷新 —— 信封账号的
-    // `refresh_token` 同样是信封，下面的 `as_str()` 取不到值。
-    if is_envelope(account, "access_token") {
-        // 🔴 别写「重新登录即可」——重新登录后客户端**仍然**写成密文，解决不了。
-        // 密文凭据的可解封密钥在客户端原生模块里（编译期注入的 atRestSecretKey），
-        // 本工具拿不到，所以这条路是硬边界，不是提示用户去补一步操作。
+    let mut working = restore_stored_credentials(account);
+    // 只在缺少可用 AT 时强制恢复；有明文 RT 的混合记录仍可签到。
+    if get_str(&working, "access_token").is_none() && get_str(&working, "refresh_token").is_some()
+        && working.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+    {
+        working = refresh_account_token(working).await;
+    }
+    let account = &working;
+    if get_str(account, "access_token").is_none() {
         return json!({
             "code": 401,
-            "message": "该账号凭据由客户端加密存储（AES-256-GCM），本工具无法解密，只能原样写回用于切换账号；签到需要明文 token，因此不可用。重新登录也无法解决——客户端会再次写入密文。",
+            "message": get_str(account, "needs_relogin_reason").unwrap_or_else(||
+                "没有可用明文凭据：本工具不会解密客户端信封，签到需要库内明文凭据或重新授权。".to_string()),
         });
     }
     let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");
     let headers = build_auth_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     if is_unauthorized(&resp)
+        && account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
         && !account
             .get("refresh_token")
             .and_then(|v| v.as_str())
@@ -130,6 +132,10 @@ async fn checkin_request(path: &str, account: &Value) -> Value {
             .is_empty()
     {
         let refreshed = refresh_account_token(account.clone()).await;
+        if get_str(&refreshed, "access_token").is_none() {
+            return json!({"code":401,"message":get_str(&refreshed,"needs_relogin_reason")
+                .unwrap_or_else(|| "明文凭据恢复失败".to_string())});
+        }
         let headers = build_auth_headers(&refreshed);
         resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     }
@@ -373,6 +379,18 @@ pub async fn run_checkin_all() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_refresh_keeps_its_reason_without_submitting_a_checkin() {
+        let account = json!({
+            "access_token":{"$wbEncrypted":1,"envelope":"fake"},
+            "refresh_token":"fake-rejected", "needs_relogin":true,
+            "needs_relogin_reason":"测试凭据已失效，请重新授权",
+        });
+        let response = checkin_request("/not-a-real-request", &account).await;
+        assert_eq!(response["code"], 401);
+        assert_eq!(response["message"], "测试凭据已失效，请重新授权");
+    }
 
     #[test]
     fn checked_in_status_returns_already_without_submission() {

@@ -202,19 +202,17 @@ pub fn build_auth_obj(acc: &Value) -> Value {
             "expiresIn".to_string(),
             json!(((expires_at - now) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
-        obj.insert(
-            "refreshExpiresIn".to_string(),
-            json!(((refresh_exp - now) / 1000).max(0)),
-        );
     } else {
         setdefault(&mut obj, "expiresIn", json!(0));
+    }
+    let refresh_exp = acc.get("refreshExpiresAt").and_then(Value::as_i64)
+        .or_else(|| obj.get("refreshExpiresAt").and_then(Value::as_i64))
+        .or_else(|| raw.and_then(|r| r.get("refreshExpiresAt")).and_then(Value::as_i64))
+        .or(expires_at);
+    if let Some(refresh_exp) = refresh_exp {
+        obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
+        obj.insert("refreshExpiresIn".to_string(), json!((refresh_exp.saturating_sub(now) / 1000).max(0)));
+    } else {
         setdefault(&mut obj, "refreshExpiresIn", json!(0));
     }
     setdefault(&mut obj, "notBeforePolicy", json!(0));
@@ -529,17 +527,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn retained_plain_tokens_and_expirations_override_encrypted_raw_snapshot() {
+        let at_exp = now_ms() + 100_000;
+        let rt_exp = at_exp + 28 * 86_400_000;
+        let account = json!({
+            "uid":"test-user", "access_token":"library-at", "refresh_token":"library-rt",
+            "expiresAt":at_exp, "refreshExpiresAt":rt_exp,
+            "auth_raw":{"auth":{
+                "accessToken":{"$wbEncrypted":1,"envelope":"opaque"},
+                "refreshToken":{"$wbEncrypted":1,"envelope":"opaque"},
+                "expiresAt":at_exp + 500_000, "refreshExpiresAt":at_exp + 600_000,
+            }},
+        });
+        let auth = build_auth_obj(&account);
+        assert_eq!(auth["accessToken"], "library-at");
+        assert_eq!(auth["refreshToken"], "library-rt");
+        assert_eq!(auth["expiresAt"], at_exp);
+        assert_eq!(auth["refreshExpiresAt"], rt_exp);
+        assert!(auth["refreshExpiresIn"].as_i64().unwrap() > 27 * 86_400);
+    }
+
+    #[test]
     fn auth_file_path_is_expected_location() {
-        let p = auth_file_path();
-        let s = p.to_string_lossy();
-        assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
-        );
+        let home = std::env::temp_dir().join(format!("wb-auth-path-{}", uuid::Uuid::new_v4()));
+        let edition = Edition::Domestic;
+        let migrated = home.join(".workbuddy/auth/workbuddy-desktop.info");
+        let legacy = edition.auth_file_path_in(&home);
+        assert!(legacy.to_string_lossy().contains("CodeBuddyExtension"));
+        std::fs::create_dir_all(migrated.parent().unwrap()).unwrap();
+        std::fs::write(&migrated, b"{}").unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(edition.auth_file_path_in(&home), migrated);
+        std::fs::remove_file(&migrated).unwrap();
+        assert_eq!(edition.auth_file_path_in(&home), legacy);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

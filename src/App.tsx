@@ -3,6 +3,7 @@ import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, us
 import { ArrowLeftRight, ArrowUp, ChartColumn, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { currentAccountLabel } from "@/lib/current-account";
 import * as api from "@/lib/api";
 import type { UpdateInfo } from "@/lib/types";
 import AccountsPage from "@/pages/AccountsPage";
@@ -69,13 +70,10 @@ function RouteLoading() {
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
   // 侧栏底部显示「当前登录的是哪个号」—— 切换后一眼能确认，不用翻账号页。
-  const currentLabel = useAccountsStore((s) => {
-    const c = s.status?.current;
-    const i = s.status?.currentInternational;
-    const name = (x: { nickname?: string | null; email?: string | null; uid?: string | null } | null | undefined) =>
-      x?.nickname || x?.email || x?.uid || "";
-    return name(c) || name(i) || "WorkBuddy";
-  });
+  const currentLabel = useAccountsStore((s) =>
+    currentAccountLabel(s.accounts, s.status?.current, "domestic") ||
+    currentAccountLabel(s.accounts, s.status?.currentInternational, "international") || "WorkBuddy",
+  );
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
 
@@ -223,7 +221,7 @@ function Layout() {
         </div>
       </aside>
       <main className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
-        <PageErrorBoundary label={page && t(page.label)}>
+        <PageErrorBoundary key={pathname} label={page && t(page.label)}>
           <Suspense fallback={<RouteLoading />}>
             <Outlet />
           </Suspense>

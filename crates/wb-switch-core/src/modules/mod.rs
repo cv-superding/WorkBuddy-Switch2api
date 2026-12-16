@@ -29,3 +29,4 @@ pub mod vscode_cn_inject;
 pub mod zipreader;
 pub mod zipwriter;
 pub mod proxy;
+mod sse;

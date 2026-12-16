@@ -16,7 +16,7 @@
 //! 「当前 uid」，国际版有、国内版当前版本没有 —— 切换时两个都写更稳。
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,16 +180,23 @@ impl Edition {
     /// 迁移是「复制」，旧路径那份**还在**，但客户端只读新路径 ⇒ 继续写旧路径等于没写，
     /// 切换静默失效。所以：新路径存在就一律用它；不存在（老客户端 / 未迁移）才回落旧路径。
     pub fn auth_file_path(self) -> PathBuf {
-        let migrated = self.data_dir().join("auth").join(self.auth_file_name());
+        self.auth_file_path_in(&super::config::home_dir())
+    }
+
+    pub(crate) fn auth_file_path_in(self, home: &Path) -> PathBuf {
+        let migrated = home.join(self.data_dir_name()).join("auth").join(self.auth_file_name());
         if migrated.exists() {
             return migrated;
         }
-        self.legacy_auth_file_path()
+        self.legacy_auth_file_path_in(home)
     }
 
     /// 5.13.1 之前的认证文件路径（迁移后客户端不再读，仅用于兼容性双写与回滚）。
     pub fn legacy_auth_file_path(self) -> PathBuf {
-        let home = super::config::home_dir();
+        self.legacy_auth_file_path_in(&super::config::home_dir())
+    }
+
+    fn legacy_auth_file_path_in(self, home: &Path) -> PathBuf {
         #[cfg(target_os = "macos")]
         let dir = home.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth");
         #[cfg(target_os = "windows")]

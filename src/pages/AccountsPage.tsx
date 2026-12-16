@@ -36,7 +36,8 @@ import { ImportAccountsDialog } from "@/components/import-accounts-dialog";
 import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
 import { SwitchAccountDialog } from "@/components/switch-account-dialog";
 import * as api from "@/lib/api";
-import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type AppStatus, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
+import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
+import { currentAccountLabel, isWorkbuddyCurrent } from "@/lib/current-account";
 import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
 
@@ -63,22 +64,6 @@ function creditPriorityRank(credit?: CreditExpiry): number {
   if (hasExpiringSoonCredits(credit)) return 0;
   if (credit.expired) return 1;
   return 2;
-}
-
-/**
- * 账号是不是「该版本客户端的当前登录账号」。
- *
- * 两个版本各有自己的鉴权文件（`workbuddy-desktop.info` / `workbuddy-desktop-ai.info`），
- * 所以国际版要比 `currentInternational`、国内版比 `current`。
- * 只比 `current` 的话，国际版卡片永远显示「设为当前」——2026-10-02 修的 bug。
- */
-function isWorkbuddyCurrent(account: AccountMeta, status: AppStatus | null | undefined): boolean {
-  const current = isInternational(account) ? status?.currentInternational : status?.current;
-  if (!current) return false;
-  return Boolean(
-    (current.uid && (account.uid === current.uid || account.id === current.uid)) ||
-      (current.email && account.email === current.email),
-  );
 }
 
 /** 并行查询今日签到；失败的账号不写入，由调用方保留原值。 */
@@ -226,8 +211,15 @@ export default function AccountsPage() {
     });
   }
 
+  const [initialized, setInitialized] = useState(false);
   useEffect(() => {
-    void fetchAll();
+    let cancelled = false;
+    void fetchAll().then(() => {
+      if (!cancelled) setInitialized(true);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [fetchAll]);
 
   useEffect(() => {
@@ -267,14 +259,14 @@ export default function AccountsPage() {
   /** 首次启动自动导入本机账号（本会话只尝试一次，无本机账号时静默） */
   const autoImportTried = useRef(false);
   useEffect(() => {
-    if (autoImportTried.current || loading || accounts.length > 0) return;
+    if (!initialized || autoImportTried.current || loading || error || accounts.length > 0) return;
     autoImportTried.current = true;
     void importLocal()
       .then(() => void fetchAll())
       .catch(() => {
         /* 本机无 WorkBuddy 登录态时静默，不打扰用户 */
       });
-  }, [accounts.length, loading, importLocal, fetchAll]);
+  }, [initialized, accounts.length, loading, error, importLocal, fetchAll]);
 
   async function refreshCodebuddyCliStatus() {
     try {
@@ -672,16 +664,10 @@ export default function AccountsPage() {
   /** 头部那行「当前账号」要跟着标签页走：两个版本各有一份鉴权文件。 */
   const currentSummary =
     editionTab === "international" ? status?.currentInternational : status?.current;
-  /**
-   * 鉴权文件里的昵称/手机号是加密信封（后端收敛成 null），所以拿 uid 回账号库换回显示名，
-   * 否则这一行只能显示一串 UUID。
-   */
-  const workbuddyCurrentName = (() => {
-    if (!currentSummary) return t("未登录");
-    const uid = currentSummary.uid;
-    const matched = uid ? accounts.find((a) => a.uid === uid || a.id === uid) : undefined;
-    return matched?.nickname || currentSummary.nickname || currentSummary.email || uid || t("未知账号");
-  })();
+  // 客户端展示字段可能已加密：只从同 UID、同版本的库记录优先取明文昵称/邮箱。
+  const workbuddyCurrentName = currentSummary
+    ? currentAccountLabel(accounts, currentSummary, editionTab) || t("未知账号")
+    : t("未登录");
   const codebuddyCurrentName = codebuddyCli?.configured
     ? codebuddyCli.activeAccountName || t("未检测到")
     : t("尚未接入");

@@ -1,0 +1,145 @@
+import { fileURLToPath } from "node:url";
+import { runnerImport } from "vite";
+import ts from "typescript";
+
+const root = fileURLToPath(new URL("../../", import.meta.url)).replaceAll("\\", "/").replace(/\/$/, "");
+const hooks = fileURLToPath(new URL("./frontend-hooks.mjs", import.meta.url)).replaceAll("\\", "/");
+const source = `${root}/src`;
+
+export function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+export const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// Every fixture gets its own Vite module runner, store, hooks and API mocks.
+// No production API module or environment files are loaded.
+export async function loadFrontend(t) {
+  const drivers = [];
+  t.after(() => {
+    for (const driver of drivers) driver.unmount();
+  });
+  t.mock.method(globalThis, "fetch", () => { throw new Error("Real network requests are forbidden in frontend tests"); });
+  for (const [key, value] of Object.entries({
+    localStorage: { getItem: () => null },
+    window: { setInterval: () => 1, clearInterval() {} },
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else delete globalThis[key];
+    });
+  }
+
+  const modules = new Map([
+    ["frontend:entry", `
+      export { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
+      export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
+      export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
+      export { calls, mockApi } from "frontend:api";
+      export { createHookDriver, setLocation } from ${JSON.stringify(hooks)};
+    `],
+    ["frontend:api", `
+      export const calls = [];
+      const overrides = new Map();
+      export function mockApi(name, implementation) { overrides.set(name, implementation); }
+      function call(name, args, fallback) {
+        calls.push({ name, args });
+        if (overrides.has(name)) return overrides.get(name)(...args);
+        if (fallback) return Promise.resolve(fallback());
+        throw new Error("Unconfigured API mock: " + name);
+      }
+      export const getStatus = (...args) => call("getStatus", args);
+      export const getAccounts = (...args) => call("getAccounts", args);
+      export const importLocalAllEditions = (...args) => call("importLocalAllEditions", args, () => []);
+      export const importLocal = (...args) => call("importLocal", args);
+      export const deleteAccount = (...args) => call("deleteAccount", args);
+      export const getAutoCheckinConfig = (...args) => call("getAutoCheckinConfig", args, () => ({}));
+      export const getAutoTravelConfig = (...args) => call("getAutoTravelConfig", args, () => ({}));
+      export const getCodebuddyCliStatus = (...args) => call("getCodebuddyCliStatus", args, () => ({}));
+      export const getCodebuddyCnIdeStatus = (...args) => call("getCodebuddyCnIdeStatus", args, () => ({}));
+      export const detectCodebuddyCnIdeAccount = (...args) => call("detectCodebuddyCnIdeAccount", args, () => ({}));
+      export const getCheckinStatus = (...args) => call("getCheckinStatus", args, () => ({ ok: false }));
+      export const getTravelStatus = (...args) => call("getTravelStatus", args, () => ({ ok: false }));
+      export const getCreditExpiry = (...args) => call("getCreditExpiry", args, () => ({ ok: false }));
+      export const getCreditStatistics = (...args) => call("getCreditStatistics", args);
+      export const asError = (error) => error.message;
+      export const isDemoMode = () => false;
+      export const isDesktop = () => false;
+      export const isWebui = () => true;
+    `],
+    ["frontend:i18n", "export const t = value => value; export const useLang = () => {};"],
+    ["frontend:store-hook", `
+      import { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
+      export const useAccountsStore = Object.assign((select = state => state) => select(store.getState()), store);
+    `],
+    ["frontend:demo", "export const demoModeEnabled = false; export const pagesDemoHostingEnabled = false;"],
+  ]);
+
+  const stubExports = new Map();
+  const { module } = await runnerImport("frontend:entry", {
+    root,
+    configFile: false,
+    envFile: false,
+    esbuild: { jsx: "automatic" },
+    resolve: { alias: [
+      { find: "@/lib/api", replacement: "frontend:api" },
+      { find: "@/lib/i18n", replacement: "frontend:i18n" },
+      { find: "@/lib/demo-mode", replacement: "frontend:demo" },
+      { find: "@", replacement: source },
+    ] },
+    plugins: [{
+      name: "isolated-frontend-fixture",
+      resolveId(id) {
+        if (modules.has(id)) return `\0${id}`;
+      },
+      load(id) {
+        return modules.get(id.slice(1));
+      },
+      transform(code, id) {
+        const filename = id.replaceAll("\\", "/");
+        if (filename !== `${source}/App.tsx` && filename !== `${source}/pages/AccountsPage.tsx`) return;
+        const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+        const edits = [];
+        for (const node of parsed.statements) {
+          if (!ts.isImportDeclaration(node)) continue;
+          const specifier = node.moduleSpecifier.text;
+          let replacement;
+          if (specifier === "react" || specifier === "react-router-dom") replacement = hooks;
+          else if (specifier === "@/stores/accounts") replacement = "frontend:store-hook";
+          else if ((specifier.startsWith("@/components/") && specifier !== "@/components/error-boundary") ||
+                   (specifier.startsWith("@/pages/") && specifier !== "@/pages/AccountsPage") ||
+                   specifier.startsWith("@/lib/use-")) {
+            replacement = `frontend:stub:${specifier}`;
+            const names = node.importClause?.namedBindings?.elements?.map((element) => element.propertyName?.text ?? element.name.text) ?? [];
+            const exports = stubExports.get(replacement) ?? new Set();
+            for (const name of names) exports.add(name);
+            if (node.importClause?.name) exports.add("default");
+            stubExports.set(replacement, exports);
+            modules.set(replacement, [
+              "const stub = () => null;",
+              ...[...exports].map((name) => name === "default" ? "export default stub;" : `export const ${name} = stub;`),
+            ].join("\n"));
+          }
+          if (replacement) edits.push({ start: node.moduleSpecifier.getStart(parsed), end: node.moduleSpecifier.end, text: JSON.stringify(replacement) });
+        }
+        for (const edit of edits.reverse()) code = code.slice(0, edit.start) + edit.text + code.slice(edit.end);
+        // Expose only in tests; production exports and routing stay unchanged.
+        if (filename === `${source}/App.tsx`) code += "\nexport { Layout, UpdateCenter };\n";
+        return { code, map: null };
+      },
+    }],
+  });
+  return {
+    ...module,
+    createHookDriver(Component) {
+      const driver = module.createHookDriver(Component);
+      drivers.push(driver);
+      return driver;
+    },
+  };
+}

@@ -6,8 +6,11 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::modules::config::{accounts_file, atomic_write};
+
+static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 
 fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     if let Ok(text) = std::fs::read_to_string(path) {
@@ -26,6 +29,19 @@ fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()>
     atomic_write(path, &content)
 }
 
+fn update_accounts_at_path<T>(path: &Path, update: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
+    let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut accounts = load_accounts_from_path(path);
+    let result = update(&mut accounts)?;
+    save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
+/// 账号库的读、合并、写回必须作为一次事务，调用闭包内不得再次调用此函数。
+pub fn update_accounts<T>(update: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
+    update_accounts_at_path(&accounts_file(), update)
+}
+
 fn find_account_in(accounts: &[Value], account_id: &str) -> Option<Value> {
     accounts
         .iter()
@@ -37,13 +53,14 @@ fn find_account_in(accounts: &[Value], account_id: &str) -> Option<Value> {
 }
 
 fn delete_account_from_path(path: &Path, account_id: &str) -> Result<(), String> {
-    let mut accounts = load_accounts_from_path(path);
-    let before = accounts.len();
-    accounts.retain(|account| account.get("id").and_then(Value::as_str) != Some(account_id));
-    if accounts.len() == before {
-        return Err("账号不存在".to_string());
-    }
-    save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())
+    update_accounts_at_path(path, |accounts| {
+        let before = accounts.len();
+        accounts.retain(|account| account.get("id").and_then(Value::as_str) != Some(account_id));
+        if accounts.len() == before {
+            return Err("账号不存在".to_string());
+        }
+        Ok(())
+    })
 }
 
 /// 读取账号库；文件缺失或损坏返回空列表。
@@ -53,6 +70,7 @@ pub fn load_accounts() -> Vec<Value> {
 
 /// 写回账号库（原子写），保持原 JSON 数组结构。
 pub fn save_accounts(accounts: &[Value]) -> std::io::Result<()> {
+    let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     save_accounts_to_path(&accounts_file(), accounts)
 }
 
@@ -148,7 +166,8 @@ pub fn account_meta(acc: &Value) -> Value {
         "needsReloginReason": str_or_null(acc.get("needs_relogin_reason")),
         // 凭据为加密信封（只能切换客户端）。前端据此显示中性徽标，
         // 不与「需重新登录」混用 —— 前者是能力边界，后者才是故障。
-        "credentialsEncrypted": acc.get("credentials_encrypted").and_then(|v| v.as_bool()) == Some(true),
+        "credentialsEncrypted": (is_envelope(acc, "access_token") || is_envelope(acc, "refresh_token"))
+            && get_str(acc, "access_token").is_none() && get_str(acc, "refresh_token").is_none(),
         // 账号分组："desktop"=桌面端 / "proxy"=反代API / 缺失=未分组
         "group": str_or_null(acc.get("group")),
         // 客户端档位："domestic"=国内版（缺失时视为国内版）/ "international"=国际版
@@ -203,6 +222,7 @@ fn identity_email(account: &Value) -> Option<String> {
 pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value) -> Value {
     use crate::modules::edition::edition_of;
 
+    sync_credentials_encrypted(&mut collected);
     let collected_edition = edition_of(&collected);
     let collected_uid = get_str(&collected, "uid");
     let collected_email = identity_email(&collected);
@@ -226,6 +246,31 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
 
     if let Some(&first_index) = matching_indexes.first() {
         let existing = &accounts[first_index];
+        // 客户端可能把同一账号改存为密文；不能因此丢掉库里独立保存的明文凭据。
+        if collected_uid.is_some() {
+            if let Some(saved) = matching_indexes.iter().map(|&i| &accounts[i])
+                .filter(|a| get_str(a, "access_token").is_some() || get_str(a, "refresh_token").is_some())
+                .max_by_key(|a| (
+                    get_str(a, "refresh_token").is_some(),
+                    get_str(a, "access_token").is_some(),
+                    a.get("refreshedAt").and_then(Value::as_i64).unwrap_or(0),
+                ))
+            {
+                retain_plaintext_credentials(&mut collected, saved);
+            }
+        }
+        for key in ["email", "nickname", "enterpriseName"] {
+            if get_str(&collected, key).is_none() {
+                if let Some(value) = get_str(existing, key) {
+                    collected[key] = json!(value);
+                }
+            }
+        }
+        for key in ["group", "lastSwitchedAt"] {
+            if let Some(value) = existing.get(key) {
+                collected[key] = value.clone();
+            }
+        }
         if let Some(existing_id) = existing.get("id").cloned() {
             collected["id"] = existing_id;
         }
@@ -251,15 +296,48 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         accounts.push(collected.clone());
     }
 
+    sync_credentials_encrypted(&mut collected);
     collected
+}
+
+/// 只给同 UID、同档位的记录补齐明文；凭据有效期必须跟随实际保留的 token。
+pub(crate) fn retain_plaintext_credentials(account: &mut Value, saved: &Value) {
+    use crate::modules::edition::edition_of;
+    if get_str(account, "uid").is_none()
+        || get_str(account, "uid") != get_str(saved, "uid")
+        || edition_of(account) != edition_of(saved)
+    {
+        return;
+    }
+    for (token, expiry) in [("access_token", "expiresAt"), ("refresh_token", "refreshExpiresAt")] {
+        if get_str(account, token).is_none() {
+            if let Some(plain) = get_str(saved, token) {
+                account[token] = json!(plain);
+                account[expiry] = saved.get(expiry).cloned().unwrap_or(Value::Null);
+                if token == "access_token" {
+                    account["refreshedAt"] = saved.get("refreshedAt").cloned().unwrap_or(Value::Null);
+                } else if saved.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+                    account["needs_relogin"] = json!(true);
+                    account["needs_relogin_reason"] = saved.get("needs_relogin_reason").cloned().unwrap_or(Value::Null);
+                }
+            }
+        }
+    }
+    sync_credentials_encrypted(account);
+}
+
+/// 此标记表示只有密文、无法直接查询或刷新，不把仍有明文 RT 的记录标成“仅可切换”。
+pub(crate) fn sync_credentials_encrypted(account: &mut Value) {
+    let encrypted = (is_envelope(account, "access_token") || is_envelope(account, "refresh_token"))
+        && get_str(account, "access_token").is_none()
+        && get_str(account, "refresh_token").is_none();
+    account["credentials_encrypted"] = json!(encrypted);
 }
 
 /// 使用统一身份规则保存采集到的账号。
 pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
-    let mut accounts = load_accounts();
-    let saved = upsert_collected_account(&mut accounts, collected);
-    save_accounts(&accounts)?;
-    Ok(saved)
+    update_accounts(|accounts| Ok(upsert_collected_account(accounts, collected)))
+        .map_err(std::io::Error::other)
 }
 
 /// 按 id 覆盖写入账号库；id 缺失或未命中时按 uid 回退覆盖，仍未命中才追加。
@@ -268,9 +346,8 @@ pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
 /// 多出一条副本（上游 issue #111）。现在三条路径都保证结果带 id，
 /// 并且按 uid 命中时保留本地 id，避免调用方手里的引用漂移。
 pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
-    let mut accounts = load_accounts();
-    upsert_account_in(&mut accounts, updated);
-    save_accounts(&accounts)
+    update_accounts(|accounts| { upsert_account_in(accounts, updated); Ok(()) })
+        .map_err(std::io::Error::other)
 }
 
 /// 内存实现，便于单测。
@@ -279,13 +356,17 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     let id_index = id.as_deref().and_then(|id| {
         accounts
             .iter()
-            .position(|a| get_str(a, "id").as_deref() == Some(id))
+            .position(|a| get_str(a, "id").as_deref() == Some(id)
+                && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(updated)
+                && (get_str(a, "uid").is_none() || get_str(updated, "uid").is_none()
+                    || get_str(a, "uid") == get_str(updated, "uid")))
     });
     let uid_index = if id_index.is_none() {
         get_str(updated, "uid").as_deref().and_then(|uid| {
             accounts
                 .iter()
-                .position(|a| get_str(a, "uid").as_deref() == Some(uid))
+                .position(|a| get_str(a, "uid").as_deref() == Some(uid)
+                    && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(updated))
         })
     } else {
         None
@@ -294,6 +375,8 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     match id_index.or(uid_index) {
         Some(index) => {
             let mut next = updated.clone();
+            retain_plaintext_credentials(&mut next, &accounts[index]);
+            sync_credentials_encrypted(&mut next);
             // 按 uid 命中时以本地 id 为准（即使刷新对象带了另一个 id）。
             if uid_index.is_some() {
                 if let Some(local_id) = get_str(&accounts[index], "id") {
@@ -590,6 +673,150 @@ mod tests {
     }
 
     #[test]
+    fn collection_transaction_reads_the_token_rotated_by_a_concurrent_refresh() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("wb-credential-race-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        save_accounts_to_path(&path, &[json!({"id":"a","uid":"u","access_token":"at0","refresh_token":"rt0"})]).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let refresh_path = path.clone();
+        let refresh = std::thread::spawn(move || update_accounts_at_path(&refresh_path, |accounts| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            accounts[0]["access_token"] = json!("at1");
+            accounts[0]["refresh_token"] = json!("rt1");
+            Ok(())
+        }).unwrap());
+        entered_rx.recv().unwrap();
+        let (collect_tx, collect_rx) = mpsc::channel();
+        let collect_path = path.clone();
+        let collect = std::thread::spawn(move || update_accounts_at_path(&collect_path, |accounts| {
+            collect_tx.send(()).unwrap();
+            Ok(upsert_collected_account(accounts, json!({"uid":"u","access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1}})))
+        }).unwrap());
+        let collection_ran_early = collect_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+        release_tx.send(()).unwrap();
+        refresh.join().unwrap();
+        let saved = collect.join().unwrap();
+        assert!(!collection_ran_early, "采集必须等正在提交的刷新事务完成");
+        assert_eq!(saved["refresh_token"], "rt1");
+        assert_eq!(load_accounts_from_path(&path)[0]["access_token"], "at1");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retained_rejected_refresh_token_keeps_its_relogin_state() {
+        let mut accounts = vec![json!({
+            "id":"a","uid":"u","access_token":"old-a","refresh_token":"revoked-r",
+            "needs_relogin":true,"needs_relogin_reason":"刷新失败(code=12153)",
+        })];
+        let saved = upsert_collected_account(&mut accounts, json!({
+            "uid":"u","access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1},
+        }));
+        assert_eq!(saved["refresh_token"], "revoked-r");
+        assert_eq!(saved["needs_relogin"], true);
+        assert_eq!(saved["needs_relogin_reason"], "刷新失败(code=12153)");
+    }
+
+    #[test]
+    fn background_upserts_keep_plaintext_and_separate_client_editions() {
+        let mut accounts = vec![
+            json!({"id":"shared-local-id","uid":"shared-uid","access_token":"cn-a","refresh_token":"cn-r"}),
+            json!({"id":"ai-id","uid":"shared-uid","edition":"international","access_token":"ai-a","refresh_token":"ai-r","expiresAt":100}),
+        ];
+        upsert_account_in(&mut accounts, &json!({
+            "id":"shared-local-id", "uid":"shared-uid", "edition":"international",
+            "access_token":{"$wbEncrypted":1}, "refresh_token":{"$wbEncrypted":1}, "expiresAt":999,
+        }));
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["access_token"], "cn-a");
+        assert_eq!(accounts[1]["id"], "ai-id");
+        assert_eq!(accounts[1]["access_token"], "ai-a");
+        assert_eq!(accounts[1]["refresh_token"], "ai-r");
+        assert_eq!(accounts[1]["expiresAt"], 100);
+    }
+
+    #[test]
+    fn encrypted_recollection_keeps_library_plaintext_and_its_expirations() {
+        let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
+        let mut accounts = vec![json!({
+            "id":"local-a", "uid":"user-a", "edition":"international",
+            "email":"saved@example.com", "nickname":"Saved name", "group":"proxy",
+            "access_token":"saved-access", "refresh_token":"saved-refresh",
+            "expiresAt":100, "refreshExpiresAt":200, "refreshedAt":50,
+            "lastSwitchedAt":40, "createdAt":10, "credentials_encrypted":false,
+        })];
+        let incoming = json!({
+            "id":"new-local-id", "uid":"user-a", "edition":"international",
+            "email":null, "nickname":envelope, "group":"desktop",
+            "access_token":envelope, "refresh_token":envelope,
+            "expiresAt":900, "refreshExpiresAt":999, "refreshedAt":800,
+            "credentials_encrypted":true, "createdAt":800,
+        });
+        let saved = upsert_collected_account(&mut accounts, incoming.clone());
+        assert_eq!(saved["id"], "local-a");
+        assert_eq!(saved["access_token"], "saved-access");
+        assert_eq!(saved["refresh_token"], "saved-refresh");
+        assert_eq!(saved["expiresAt"], 100);
+        assert_eq!(saved["refreshExpiresAt"], 200);
+        assert_eq!(saved["refreshedAt"], 50);
+        assert_eq!(saved["email"], "saved@example.com");
+        assert_eq!(saved["nickname"], "Saved name");
+        assert_eq!(saved["group"], "proxy");
+        assert_eq!(saved["lastSwitchedAt"], 40);
+        assert_eq!(saved["credentials_encrypted"], false);
+        upsert_collected_account(&mut accounts, incoming);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["refresh_token"], "saved-refresh");
+    }
+
+    #[test]
+    fn encrypted_duplicate_cannot_hide_a_plaintext_copy_of_the_same_identity() {
+        let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
+        let mut accounts = vec![
+            json!({"id":"first","uid":"u","access_token":envelope,"refresh_token":envelope}),
+            json!({"id":"second","uid":"u","access_token":"plain-a","refresh_token":"plain-r","expiresAt":123}),
+        ];
+        let saved = upsert_collected_account(&mut accounts, json!({"uid":"u","access_token":envelope,"refresh_token":envelope,"credentials_encrypted":true}));
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(saved["id"], "first");
+        assert_eq!(saved["access_token"], "plain-a");
+        assert_eq!(saved["refresh_token"], "plain-r");
+        assert_eq!(saved["expiresAt"], 123);
+        assert_eq!(saved["credentials_encrypted"], false);
+    }
+
+    #[test]
+    fn encrypted_recollection_never_borrows_from_another_uid_or_edition() {
+        let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
+        let mut accounts = vec![json!({"id":"cn","uid":"u","access_token":"cn-a","refresh_token":"cn-r","email":"same@example.com"})];
+        for incoming in [
+            json!({"uid":"u","edition":"international","access_token":envelope,"refresh_token":envelope,"credentials_encrypted":true}),
+            json!({"uid":"other","email":"same@example.com","access_token":envelope,"refresh_token":envelope,"credentials_encrypted":true}),
+        ] {
+            let saved = upsert_collected_account(&mut accounts, incoming);
+            assert!(is_envelope(&saved, "access_token"));
+            assert!(is_envelope(&saved, "refresh_token"));
+            assert_eq!(saved["credentials_encrypted"], true);
+        }
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0]["refresh_token"], "cn-r");
+    }
+
+    #[test]
+    fn fresh_plaintext_replaces_encrypted_credentials_and_clears_the_stale_badge() {
+        let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
+        let mut accounts = vec![json!({"id":"a","uid":"u","access_token":envelope,"refresh_token":envelope,"credentials_encrypted":true})];
+        let saved = upsert_collected_account(&mut accounts, json!({"uid":"u","access_token":"new-a","refresh_token":"new-r","expiresAt":777}));
+        assert_eq!(saved["access_token"], "new-a");
+        assert_eq!(saved["refresh_token"], "new-r");
+        assert_eq!(saved["expiresAt"], 777);
+        assert_eq!(account_meta(&saved)["credentialsEncrypted"], false);
+    }
+
+    #[test]
     fn mark_switched_records_timestamp_for_matching_id() {
         let mut accounts = vec![
             json!({"id": "a1", "uid": "u1", "nickname": "一号"}),
@@ -641,12 +868,8 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
 /// ⚠️ 调用方**不应**把这里的失败当成切换失败向上传播：认证文件才是决定登录身份的
 /// 东西，时间戳只是展示用的附属信息，写不进去顶多悬浮提示显示「暂无记录」。
 pub fn mark_switched(account_id: &str, at: i64) -> std::io::Result<bool> {
-    let mut accounts = load_accounts();
-    if !mark_switched_in(&mut accounts, account_id, at) {
-        return Ok(false);
-    }
-    save_accounts(&accounts)?;
-    Ok(true)
+    update_accounts(|accounts| Ok(mark_switched_in(accounts, account_id, at)))
+        .map_err(std::io::Error::other)
 }
 
 /// 内存实现，便于单测。命中返回 true 并写入时间戳，未命中返回 false。

@@ -1208,8 +1208,24 @@ impl Backup {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("建备份子目录失败：{e}"))?;
         }
-        let n = std::fs::copy(path, &dst)
-            .map_err(|e| format!("备份 {} 失败：{e}", path.display()))?;
+        use std::io::Read;
+        let mut header = [0u8; 16];
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let sqlite = file.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0";
+        drop(file);
+        let n = if sqlite {
+            // 直接复制主文件会遗漏尚未 checkpoint 的已提交 WAL 数据。
+            let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| format!("打开备份源 {} 失败：{e}", path.display()))?;
+            conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
+            conn.backup(rusqlite::DatabaseName::Main, &dst, None)
+                .map_err(|e| format!("备份数据库 {} 失败：{e}", path.display()))?;
+            std::fs::metadata(&dst).map_err(|e| e.to_string())?.len()
+        } else {
+            std::fs::copy(path, &dst)
+                .map_err(|e| format!("备份 {} 失败：{e}", path.display()))?
+        };
         self.saved.insert(path.to_path_buf());
         self.files += 1;
         self.bytes += n;
@@ -1656,26 +1672,27 @@ fn insert_rows(
         return Ok((0, 0));
     }
 
-    let keeplist: Vec<&String> = cols.iter().collect();
-    let placeholders = vec!["?"; keeplist.len()].join(",");
-    let quoted = keeplist
-        .iter()
-        .map(|c| format!("\"{c}\""))
-        .collect::<Vec<_>>()
-        .join(",");
     let verb = if replace { "INSERT OR REPLACE" } else { "INSERT OR IGNORE" };
-    let sql = format!("{verb} INTO \"{table}\" ({quoted}) VALUES ({placeholders})");
-
     let mut inserted = 0usize;
     let mut skipped = 0usize;
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("准备写入 {table} 失败：{e}"))?;
     for row in rows {
         let obj = match row.as_object() {
             Some(o) => o,
             None => continue,
         };
+        // 缺少的列必须省略，才能使用新版 schema 的 DEFAULT，而不是显式写 NULL。
+        let keeplist: Vec<&String> = cols.iter().filter(|c| obj.contains_key(*c)).collect();
+        if keeplist.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let placeholders = vec!["?"; keeplist.len()].join(",");
+        let quoted = keeplist.iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect::<Vec<_>>().join(",");
+        let sql = format!("{verb} INTO \"{table}\" ({quoted}) VALUES ({placeholders})");
+        let mut stmt = conn.prepare_cached(&sql)
+            .map_err(|e| format!("准备写入 {table} 失败：{e}"))?;
         let params: Vec<rusqlite::types::Value> = keeplist
             .iter()
             .map(|c| match obj.get(*c) {
@@ -1950,9 +1967,7 @@ pub fn import_bundle(
     if opts.apply_db {
         let db = workbuddy_db_path_for(edition);
         if db.is_file() {
-            if let Err(e) = backup.save(&db) {
-                errors.push(e);
-            }
+            backup.save(&db)?;
             let conn = rusqlite::Connection::open(&db)
                 .map_err(|e| format!("打开数据库失败（客户端是否在运行？）：{e}"))?;
             let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
@@ -2342,6 +2357,42 @@ fn blob_exists(blobs: &Path, hash: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn importing_old_rows_uses_defaults_for_new_columns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, revision INTEGER NOT NULL DEFAULT 7)").unwrap();
+        let rows = [
+            json!({"id":"a", "title":"old export", "removed_column":true}),
+            json!({"id":"b", "title":null, "revision":3}),
+        ];
+        assert_eq!(insert_rows(&conn, "sessions", &rows, false).unwrap(), (2, 0));
+        assert_eq!(conn.query_row("SELECT revision FROM sessions WHERE id='a'", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        assert_eq!(conn.query_row("SELECT revision FROM sessions WHERE id='b'", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(insert_rows(&conn, "sessions", &rows, false).unwrap(), (0, 2));
+        assert_eq!(insert_rows(&conn, "sessions", &[json!({"id":"a", "title":"replaced"})], true).unwrap(), (1, 0));
+        assert_eq!(conn.query_row("SELECT revision FROM sessions WHERE id='a'", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    }
+
+    #[test]
+    fn database_backup_keeps_committed_wal_rows() {
+        let root = std::env::temp_dir().join(format!("wb-backup-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.db");
+        let conn = rusqlite::Connection::open(&source).unwrap();
+        conn.execute_batch("CREATE TABLE records (id INTEGER PRIMARY KEY); INSERT INTO records VALUES (1); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO records VALUES (2)").unwrap();
+        let mut backup = Backup { root: root.join("backup"), saved: BTreeSet::new(), files: 0, bytes: 0 };
+        backup.save(&source).unwrap();
+        let snapshot = backup.root.join(flatten_path(&source));
+        let restored = rusqlite::Connection::open(&snapshot).unwrap();
+        assert_eq!(restored.query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(backup.files, 1);
+        backup.save(&source).unwrap();
+        assert_eq!(backup.files, 1);
+        drop(restored);
+        drop(conn);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// 会话附属数据复制：新 id、内容替换、三类目录、附件只查不搬。
     #[test]
     fn copies_session_side_data_under_new_id() {
@@ -2438,6 +2489,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "扫描真实工作区，只在设置 WB_SWITCH_HOME_OVERRIDE 的沙箱中手动执行"]
     fn scan_reports_workspaces_for_current_edition() {
         // 本机国内版有 projects/ 目录，应该能列出工作区；国际版可能为空。
         let v = scan_exportable(Edition::Domestic);

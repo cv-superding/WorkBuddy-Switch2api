@@ -12,6 +12,8 @@ import type {
 /** In-flight credit fetches, shared so a remount does not start a second round. */
 const creditInflight = new Set<string>();
 let statusInflight: Promise<AppStatus> | undefined;
+/** Only the latest full load may commit its snapshot or completion state. */
+let accountsLoadVersion = 0;
 
 function fetchStatus(): Promise<AppStatus> {
   if (!statusInflight) {
@@ -93,11 +95,14 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
 
 
   async fetchAll() {
+    const version = ++accountsLoadVersion;
     set({ loading: true, error: null });
     try {
       const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts()]);
-      set({ status, accounts, loading: false });
+      if (version !== accountsLoadVersion) return;
+      set({ status, accounts, loading: false, error: null });
     } catch (e) {
+      if (version !== accountsLoadVersion) return;
       set({ error: api.asError(e), loading: false });
     }
   },

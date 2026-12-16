@@ -8,10 +8,10 @@ use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::modules::account::{account_display_name, build_auth_headers, is_envelope};
+use crate::modules::account::{account_display_name, build_auth_headers, get_str, is_envelope};
 use crate::modules::config::{http_request, load_checkin_config, now_ms, WORKBUDDY_API_ENDPOINT};
 use crate::modules::credit_usage;
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::{ensure_fresh_token, refresh_account_token, restore_stored_credentials};
 
 const USER_RESOURCE_PATH: &str = "/v2/billing/meter/get-user-resource";
 const WORKBUDDY_WEB_ENDPOINT: &str = "https://www.workbuddy.cn";
@@ -351,6 +351,7 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
     if is_unauthorized(&response)
+        && working_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
         && !working_account
             .get("refresh_token")
             .and_then(|value| value.as_str())
@@ -365,6 +366,10 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
 }
 
 async fn post_with_account(account: &Value, url: &str, body: Value) -> Value {
+    if get_str(account, "access_token").is_none() {
+        return json!({"code":401, "message":get_str(account, "needs_relogin_reason")
+            .unwrap_or_else(|| "没有可用的明文 access token，无法查询积分".to_string())});
+    }
     let headers = resource_auth_headers(account, request_origin(url));
     let response = http_request(url, "POST", Some(body.clone()), Some(&headers)).await;
     if is_transport_error(&response) {
@@ -483,6 +488,11 @@ async fn retry_new_response_if_unauthorized(
 async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
     let config = load_checkin_config();
     let working_account = ensure_fresh_token(account.clone(), &config).await;
+    if get_str(&working_account, "access_token").is_none() {
+        let error = json!({"code":401, "message":get_str(&working_account, "needs_relogin_reason")
+            .unwrap_or_else(|| "明文凭据尚未恢复，请刷新账号凭据后重试".to_string())});
+        return NewResourceResponses { account: working_account, summary: error.clone(), paid: error.clone(), free: error, refresh_attempted: true };
+    }
     let summary_url = new_resource_url(&working_account, RESOURCE_SUMMARY_PATH);
     let paid_url = new_resource_url(&working_account, RESOURCE_PAID_PACKAGES_PATH);
     let free_url = new_resource_url(&working_account, RESOURCE_FREE_PACKAGES_PATH);
@@ -509,7 +519,7 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
         .get("refresh_token")
         .and_then(Value::as_str)
         .is_some_and(|token| !token.trim().is_empty());
-    if !can_refresh {
+    if !can_refresh || working_account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -696,11 +706,11 @@ fn credit_result(account: &Value, resources: Vec<Value>, now: i64) -> Value {
 
 /// 查询单账号的积分资源及到期时间。
 pub async fn get_credit_expiry(account: &Value) -> Value {
-    // 🔴 加密信封凭据（`{$wbEncrypted, envelope}`）：switch 手上只有密文，
-    // `build_auth_headers` 拼出来是 `Bearer `（空）⇒ 网关必然回 401 HTML。
-    // 直接给出准确原因，不发这个注定失败的请求。该类账号只能用于切换客户端。
-    if is_envelope(account, "access_token") {
-        // 🔴 别写「重新登录即可」：客户端重新登录后依旧写密文，改不了这个结果。
+    let restored = restore_stored_credentials(account);
+    let account = &restored;
+    // 先尝试同 UID、同档位的库内明文；有明文 RT 时由统一查询链路刷新 AT。
+    // 确实只剩密文时才返回限制，不要求用户反复重启客户端。
+    if is_envelope(account, "access_token") && get_str(account, "refresh_token").is_none() {
         return json!({
             "ok": false,
             "accountId": account.get("id").cloned().unwrap_or(Value::Null),
@@ -727,6 +737,7 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
     if is_unauthorized(&response)
         && !responses.refresh_attempted
+        && fallback_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
         && !fallback_account
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -756,6 +767,18 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resource_requests_do_not_send_an_empty_bearer_for_encrypted_access() {
+        let account = json!({
+            "uid":"test-user", "access_token":{"$wbEncrypted":1,"envelope":"opaque"},
+            "refresh_token":"fake-refresh", "needs_relogin":true,
+            "needs_relogin_reason":"测试用 refresh token 已失效",
+        });
+        let response = post_with_account(&account, "not-a-network-url", json!({})).await;
+        assert_eq!(response["code"], 401);
+        assert_eq!(response["message"], "测试用 refresh token 已失效");
+    }
 
     #[test]
     fn parses_cockpit_resource_shape_and_marks_expiry() {

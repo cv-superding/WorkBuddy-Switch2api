@@ -21,7 +21,7 @@ chrono = "0.4"
 axum = "0.7"
 futures = "0.3"
 bytes = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 
 # CodeBuddy CN IDE Safe Storage (state.vscdb secret inject)
 aes = "0.8"

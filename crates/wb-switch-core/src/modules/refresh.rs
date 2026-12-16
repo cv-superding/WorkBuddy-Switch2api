@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use crate::modules::account::{build_auth_headers, is_envelope, load_accounts, upsert_account};
+use crate::modules::account::{build_auth_headers, get_str, is_envelope, load_accounts, retain_plaintext_credentials, sync_credentials_encrypted, upsert_account};
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
@@ -38,8 +38,7 @@ fn refresh_lock(uid: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// 凭据是否为加密信封（`{$wbEncrypted, envelope}`）。
 ///
-/// 新版客户端把 token 加密存储，switch 手上只有密文 ⇒ **无法刷新、无法用于反代**，
-/// 可用范围仅限「切换账号」（密文原样写回 auth 文件，由客户端自行解密）。
+/// 只有密文而没有库内明文 RT 时，无法刷新；有明文 RT 的混合记录仍可恢复 AT。
 fn has_encrypted_credentials(account: &Value) -> bool {
     is_envelope(account, "refresh_token") || is_envelope(account, "access_token")
 }
@@ -58,10 +57,84 @@ fn heal_encrypted_account(acc: &mut Value) -> bool {
     was_misflagged
 }
 
+fn restore_plaintext_from(account: &Value, accounts: &[Value]) -> Value {
+    let mut restored = account.clone();
+    if let Some(uid) = get_str(account, "uid") {
+        if let Some(saved) = accounts.iter()
+            .filter(|saved| get_str(saved, "uid").as_deref() == Some(uid.as_str())
+                && edition_of(saved) == edition_of(account))
+            .max_by_key(|saved| (
+                get_str(saved, "refresh_token").is_some(),
+                get_str(saved, "access_token").is_some(),
+                saved.get("refreshedAt").and_then(Value::as_i64).unwrap_or(0),
+            ))
+        {
+            retain_plaintext_credentials(&mut restored, saved);
+        }
+    }
+    sync_credentials_encrypted(&mut restored);
+    restored
+}
+
+pub(crate) fn restore_stored_credentials(account: &Value) -> Value {
+    if get_str(account, "uid").is_none()
+        || (get_str(account, "access_token").is_some() && get_str(account, "refresh_token").is_some())
+    {
+        return account.clone();
+    }
+    restore_plaintext_from(account, &load_accounts())
+}
+
+fn needs_refresh(account: &Value, cfg: &Value) -> bool {
+    if get_str(account, "refresh_token").is_none()
+        || account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    // 密文或缺失的 AT 不能因客户端给了未来 expiresAt 而跳过刷新。
+    if get_str(account, "access_token").is_none() {
+        return true;
+    }
+    let lazy_h = cfg.get("lazy_refresh_hours").and_then(Value::as_i64).unwrap_or(24);
+    let now = now_ms();
+    account.get("expiresAt").and_then(Value::as_i64)
+        .is_none_or(|expiry| expiry <= now || expiry.saturating_sub(now) < lazy_h.saturating_mul(3_600_000))
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
-pub async fn refresh_account_token(mut account: Value) -> Value {
+pub async fn refresh_account_token(account: Value) -> Value {
+    refresh_account_token_with(
+        account,
+        load_accounts,
+        |account| { let _ = upsert_account(account); },
+        |url, headers| async move {
+            http_request(&url, "POST", Some(json!({})), Some(&headers)).await
+        },
+        |account, previous_access_token| {
+            if cfg!(windows) {
+                let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(account, previous_access_token);
+            }
+        },
+    ).await
+}
+
+// 隔离 I/O，测试用虚构凭据验证真实刷新流程，不读取账号库或调用官方接口。
+async fn refresh_account_token_with<Load, Save, Request, Response, Sync>(
+    mut account: Value,
+    load: Load,
+    save: Save,
+    request: Request,
+    sync: Sync,
+) -> Value
+where
+    Load: Fn() -> Vec<Value>,
+    Save: Fn(&Value),
+    Request: Fn(String, HashMap<String, String>) -> Response,
+    Response: std::future::Future<Output = Value>,
+    Sync: Fn(&Value, Option<&str>),
+{
     let uid = account
         .get("uid")
         .and_then(|v| v.as_str())
@@ -72,15 +145,16 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let _guard = if uid.is_empty() {
         None
     } else {
-        Some(refresh_lock(&uid).lock_owned().await)
+        Some(refresh_lock(&format!("{}:{uid}", edition_of(&account).key())).lock_owned().await)
     };
 
     // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
     // 拿旧 RT 再提交一次正好命中上游的重用检测 —— 所以这里直接换成磁盘上的最新值。
     if !uid.is_empty() {
-        if let Some(disk) = load_accounts()
+        if let Some(disk) = load()
             .into_iter()
-            .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str()))
+            .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
+                && edition_of(a) == edition_of(&account))
         {
             let disk_rt = disk
                 .get("refresh_token")
@@ -90,12 +164,28 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
                 .get("refresh_token")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if !disk_rt.is_empty() && disk_rt == mine
+                && disk.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+            {
+                return disk;
+            }
             if !disk_rt.is_empty() && disk_rt != mine {
+                // 等锁时另一条链路已刷新成功，复用它的 AT，不再轮换一次新 RT。
+                if get_str(&disk, "access_token").is_some()
+                    && disk.get("expiresAt").and_then(Value::as_i64).is_some_and(|expiry| expiry > now_ms())
+                    && disk.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+                {
+                    return disk;
+                }
                 account = disk;
             }
         }
     }
 
+    account = restore_plaintext_from(&account, &load());
+    if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+        return account;
+    }
     let previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
@@ -113,19 +203,22 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     // `eligible_accounts()` 随即跳过它，用户看到的是「刚导进来就坏了」。
     // 这里提前返回、只记录真实原因，不改动 `needs_relogin` 等其它状态。
     // 该类账号的可用范围仅限于「切换账号」（密文原样写回，客户端自行解密）。
-    if has_encrypted_credentials(&account) {
-        account["credentials_encrypted"] = json!(true);
+    if rt.trim().is_empty() && has_encrypted_credentials(&account) {
+        sync_credentials_encrypted(&mut account);
         return account;
     }
 
     if rt.is_empty() {
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
-        let _ = upsert_account(&account);
+        save(&account);
         return account;
     }
 
     let mut headers = build_auth_headers(&account);
+    if get_str(&account, "access_token").is_none() {
+        headers.remove("Authorization");
+    }
     headers.insert("X-Refresh-Token".to_string(), rt.clone());
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
@@ -135,7 +228,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         variant.api_endpoint(),
         variant.api_prefix()
     );
-    let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+    let mut resp = request(url.clone(), headers.clone()).await;
 
     // 🔴🔴 `code == -1` 是 **HTTP 层的网络失败**（DNS 解析不了 / 超时 / 连接被拒），
     // 不是「refresh token 失效」。`http_request` 对网络错误一律返回 `{"code": -1, ...}`
@@ -150,7 +243,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     // 而不是给账号判死刑。
     if resp.get("code").and_then(Value::as_i64) == Some(-1) {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+        resp = request(url, headers).await;
         if resp.get("code").and_then(Value::as_i64) == Some(-1) {
             return account;
         }
@@ -161,9 +254,10 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         // 先排除「我们手里的 RT 已经被别的链路换掉」这种情况：上游对重复提交的 RT
         // 会回 `revoked`，但新 RT 可能已经落盘了。此时判红标等于把好号写死。
         if !uid.is_empty() {
-            if let Some(disk) = load_accounts()
+            if let Some(disk) = load()
                 .into_iter()
-                .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str()))
+                .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
+                && edition_of(a) == edition_of(&account))
             {
                 let disk_rt = disk
                     .get("refresh_token")
@@ -184,7 +278,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
                 .and_then(|v| v.as_str())
                 .unwrap_or("未知错误")
         ));
-        let _ = upsert_account(&account);
+        save(&account);
         return account;
     }
 
@@ -197,7 +291,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let Some(new_at) = new_at else {
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
-        let _ = upsert_account(&account);
+        save(&account);
         return account;
     };
 
@@ -221,25 +315,13 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     if let Some(v) = new_exp {
         account["expiresAt"] = json!(v);
     }
-    let fallback_rt_exp = norm_ts(
-        account
-            .get("auth_raw")
-            .and_then(|a| a.get("refreshExpiresAt")),
-    );
-    let mut new_rt_exp = norm_ts(
-        data.get("refreshExpiresAt")
-            .or_else(|| data.get("refresh_expires_at")),
-    );
-    if new_rt_exp.is_none() {
-        new_rt_exp = fallback_rt_exp;
-    }
-    let new_rt_exp = match new_rt_exp {
-        Some(v) => Some(v),
-        None => data
-            .get("refreshExpiresIn")
-            .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
-    };
+    // 本次响应的绝对/相对有效期都优先于旧客户端快照，不能把新 RT 标为已过期。
+    let new_rt_exp = norm_ts(data.get("refreshExpiresAt").or_else(|| data.get("refresh_expires_at")))
+        .or_else(|| data.get("refreshExpiresIn").and_then(Value::as_i64)
+            .map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000))))
+        .or_else(|| norm_ts(account.get("refreshExpiresAt")))
+        .or_else(|| norm_ts(account.pointer("/auth_raw/auth/refreshExpiresAt")))
+        .or_else(|| norm_ts(account.pointer("/auth_raw/refreshExpiresAt")));
     if let Some(v) = new_rt_exp {
         account["refreshExpiresAt"] = json!(v);
     }
@@ -247,40 +329,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let map = account.as_object_mut().unwrap();
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
-    let _ = upsert_account(&account);
-    // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
-    // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
-    // 一致显示“待同步”，避免把认证配置错误混入账号数据。
-    if cfg!(windows) {
-        let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
-            &account,
-            previous_access_token.as_deref(),
-        );
-    }
+    sync_credentials_encrypted(&mut account);
+    save(&account);
+    // 同步失败不阻断保活；生产入口负责 Windows CLI 配置同步。
+    sync(&account, previous_access_token.as_deref());
     account
 }
 
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
 pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
-    let lazy_h = cfg
-        .get("lazy_refresh_hours")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(24);
-    let exp = account.get("expiresAt").and_then(|v| v.as_i64());
-    let stale = match exp {
-        Some(e) => now_ms() >= e || e - now_ms() < lazy_h * 3600 * 1000,
-        None => true,
-    };
-    // 信封凭据统一走 has_encrypted_credentials 判定：行为上等价（信封时
-    // has_rt 为 false、不会触发刷新），但语义明确 —— 以后有人改这里时不会
-    // 又把信封对象当成「有 refresh token」。
-    let has_rt = !has_encrypted_credentials(&account)
-        && !account
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty();
-    if stale && has_rt {
+    account = restore_stored_credentials(&account);
+    if needs_refresh(&account, cfg) {
         account = refresh_account_token(account).await;
     }
     account
@@ -304,9 +363,10 @@ pub async fn run_keepalive_cycle() -> Value {
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
     let mut results: Vec<Value> = Vec::new();
-    for mut acc in accounts {
+    for acc in accounts {
+        let mut acc = restore_stored_credentials(&acc);
         let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = keep_days <= 0
+        let stale = get_str(&acc, "access_token").is_none() || keep_days <= 0
             || match exp {
                 Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
                 None => true,
@@ -322,7 +382,7 @@ pub async fn run_keepalive_cycle() -> Value {
         // 自愈：v1.6.11 时期被误标的 needs_relogin 在这里清掉并落盘。
         // 不清的话，升级后红标永远挂在卡片上 —— 用户会以为修复没生效。
         // `credentials_encrypted` 同时落盘，前端据此显示中性徽标而不是红色警告。
-        if has_encrypted_credentials(&acc) {
+        if get_str(&acc, "refresh_token").is_none() && has_encrypted_credentials(&acc) {
             let healed = heal_encrypted_account(&mut acc);
             let _ = upsert_account(&acc);
             results.push(json!({
@@ -381,6 +441,116 @@ mod tests {
         assert!(has_encrypted_credentials(&json!({
             "access_token": envelope, "refresh_token": "plain"
         })));
+    }
+
+    #[tokio::test]
+    async fn encrypted_access_refreshes_once_and_waiters_reuse_the_rotated_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let initial = json!({
+            "id":"local-refresh-test", "uid":"isolated-refresh-user", "edition":"international",
+            "access_token":{"$wbEncrypted":1,"envelope":"test-envelope"},
+            "refresh_token":"old-refresh", "expiresAt":i64::MAX,
+            "credentials_encrypted":true,
+            "auth_raw":{"refreshExpiresAt":1},
+        });
+        let store = StdMutex::new(vec![initial.clone()]);
+        let calls = AtomicUsize::new(0);
+        let load = || store.lock().unwrap().clone();
+        let save = |account: &Value| { store.lock().unwrap()[0] = account.clone(); };
+        let request = |url: String, headers: HashMap<String, String>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(url.starts_with("https://www.workbuddy.ai/"));
+            assert_eq!(headers.get("X-Refresh-Token").map(String::as_str), Some("old-refresh"));
+            assert!(!headers.contains_key("Authorization"), "密文 AT 不能变成空的 Bearer 头");
+            async {
+                tokio::task::yield_now().await;
+                json!({"code":0,"data":{"accessToken":"new-access","refreshToken":"new-refresh","expiresIn":3600,"refreshExpiresIn":2_419_200}})
+            }
+        };
+        let sync = |_: &Value, _: Option<&str>| {};
+        let (first, second) = tokio::join!(
+            refresh_account_token_with(initial.clone(), load, save, request, sync),
+            refresh_account_token_with(initial, load, save, request, sync),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for account in [first, second] {
+            assert_eq!(account["access_token"], "new-access");
+            assert_eq!(account["refresh_token"], "new-refresh");
+            assert_eq!(account["credentials_encrypted"], false);
+            assert!(account["refreshExpiresAt"].as_i64().unwrap() > now_ms() + 27 * 86_400_000);
+        }
+        assert_eq!(store.lock().unwrap()[0]["refresh_token"], "new-refresh");
+    }
+
+    #[tokio::test]
+    async fn waiting_queries_do_not_replay_a_rejected_refresh_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let initial = json!({"id":"rejected-concurrent","uid":"rejected-concurrent-user","access_token":{"$wbEncrypted":1},"refresh_token":"rejected-r"});
+        let store = StdMutex::new(vec![initial.clone()]);
+        let calls = AtomicUsize::new(0);
+        let load = || store.lock().unwrap().clone();
+        let save = |account: &Value| { store.lock().unwrap()[0] = account.clone(); };
+        let request = |_: String, _: HashMap<String, String>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { tokio::task::yield_now().await; json!({"code":12153,"message":"test refresh rejected"}) }
+        };
+        let sync = |_: &Value, _: Option<&str>| { panic!("失败刷新不可触发成功同步") };
+        let (first, second) = tokio::join!(
+            refresh_account_token_with(initial.clone(), load, save, request, sync),
+            refresh_account_token_with(initial, load, save, request, sync),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first["needs_relogin"], true);
+        assert_eq!(second["needs_relogin"], true);
+    }
+
+    #[tokio::test]
+    async fn rejected_plaintext_refresh_is_not_reported_as_recovered() {
+        let account = json!({"id":"failed-test","uid":"failed-refresh-user","access_token":{"$wbEncrypted":1},"refresh_token":"rejected-refresh"});
+        let saved = StdMutex::new(None::<Value>);
+        let result = refresh_account_token_with(
+            account, Vec::new,
+            |account: &Value| { *saved.lock().unwrap() = Some(account.clone()); },
+            |_: String, _: HashMap<String, String>| async { json!({"code":12153,"message":"test refresh expired"}) },
+            |_: &Value, _: Option<&str>| { panic!("失败刷新不可触发成功同步") },
+        ).await;
+        assert_eq!(result["needs_relogin"], true);
+        assert!(is_envelope(&result, "access_token"));
+        assert_eq!(result["refresh_token"], "rejected-refresh");
+        assert!(result["needs_relogin_reason"].as_str().unwrap().contains("12153"));
+        assert_eq!(saved.lock().unwrap().as_ref(), Some(&result));
+    }
+
+    #[test]
+    fn plaintext_refresh_token_recovers_encrypted_access_even_with_a_future_expiry() {
+        let account = json!({
+            "uid":"test-user", "access_token":{"$wbEncrypted":1,"envelope":"opaque"},
+            "refresh_token":"plain-refresh", "expiresAt":i64::MAX,
+        });
+        assert!(needs_refresh(&account, &json!({"lazy_refresh_hours":0})));
+        assert!(needs_refresh(&json!({"refresh_token":"plain-refresh","expiresAt":i64::MAX}), &json!({})));
+        assert!(!needs_refresh(&json!({"access_token":"plain-access","refresh_token":"plain-refresh","expiresAt":i64::MAX}), &json!({"lazy_refresh_hours":0})));
+        assert!(!needs_refresh(&json!({"access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1}}), &json!({})));
+        assert!(!needs_refresh(&json!({"access_token":{"$wbEncrypted":1},"refresh_token":"rejected-r","needs_relogin":true}), &json!({})), "已确认失效的 RT 不得在每次积分查询时重试");
+    }
+
+    #[test]
+    fn stored_plaintext_recovery_is_scoped_to_uid_and_edition() {
+        let incoming = json!({"id":"current","uid":"u","edition":"international","access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1}});
+        let accounts = vec![
+            json!({"id":"cn","uid":"u","access_token":"wrong-edition","refresh_token":"cn-r"}),
+            json!({"id":"other","uid":"other","edition":"international","access_token":"wrong-user","refresh_token":"other-r"}),
+            json!({"id":"ai","uid":"u","edition":"international","access_token":"ai-a","refresh_token":"ai-r","expiresAt":123,"refreshExpiresAt":456}),
+        ];
+        let restored = restore_plaintext_from(&incoming, &accounts);
+        assert_eq!(restored["id"], "current");
+        assert_eq!(restored["access_token"], "ai-a");
+        assert_eq!(restored["refresh_token"], "ai-r");
+        assert_eq!(restored["expiresAt"], 123);
+        assert_eq!(restored["credentials_encrypted"], false);
+        let missing = restore_plaintext_from(&incoming, &accounts[..2]);
+        assert!(is_envelope(&missing, "access_token"));
+        assert!(is_envelope(&missing, "refresh_token"));
     }
 
     /// 明文、缺失、以及非信封的普通对象都不算加密凭据

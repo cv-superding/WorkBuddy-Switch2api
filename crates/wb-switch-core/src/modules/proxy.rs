@@ -33,6 +33,7 @@ use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
 use super::edition::{edition_of, Edition};
 use super::refresh::refresh_account_token;
+use super::sse::SseDecoder;
 
 const CONFIG_FILE: &str = "proxy.json";
 const DEFAULT_CLIENT_VERSION: &str = "5.5.4";
@@ -2226,13 +2227,15 @@ fn auth_key<'a>(headers: &HeaderMap, ep: &'a Endpoint) -> Option<Option<&'a ApiK
     if main.is_empty() && extras.is_empty() {
         return Some(None);
     }
-    let presented = headers
+    let authorization = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .trim()
-        .trim_start_matches("Bearer ")
         .trim();
+    let presented = match authorization.split_once(' ') {
+        Some((scheme, key)) if scheme.eq_ignore_ascii_case("Bearer") => key.trim(),
+        _ => authorization,
+    };
     if !main.is_empty() && presented == main {
         return Some(None);
     }
@@ -3169,29 +3172,6 @@ fn usage_credit(usage: Option<&Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 从上游 SSE 原文里取最后一个 usage 块。
-fn usage_from_sse(text: &str) -> Option<Value> {
-    let mut last: Option<Value> = None;
-    for line in text.lines() {
-        let Some(payload) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(u) = v.get("usage") {
-            if !u.is_null() {
-                last = Some(u.clone());
-            }
-        }
-    }
-    last
-}
-
 /// 累加一次请求到统计文件（请求量很小，直接读改写即可）。
 fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
     let prompt = usage_num(usage, "prompt_tokens");
@@ -3436,8 +3416,8 @@ async fn sse_pump<S>(
 ) where
     S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
 {
-    let mut raw = String::new();
-    let mut tail = String::new();
+    let mut decoder = SseDecoder::default();
+    let mut usage: Option<Value> = None;
     let mut template: Option<Value> = None;
     let mut last_frame: Option<Value> = None;
     let mut role_done = false;
@@ -3445,12 +3425,8 @@ async fn sse_pump<S>(
     let mut acc = String::new();
 
     'outer: while let Some(item) = upstream.next().await {
-        match item {
-            Ok(chunk) => {
-                let text = String::from_utf8_lossy(&chunk).to_string();
-                raw.push_str(&text);
-                tail.push_str(&text);
-            }
+        let chunk = match item {
+            Ok(chunk) => chunk,
             Err(e) => {
                 record_usage(&meta, None, false);
                 let _ = tx
@@ -3461,26 +3437,18 @@ async fn sse_pump<S>(
                     .await;
                 return;
             }
-        }
+        };
 
-        // 按空行切出完整事件；不足一个事件的留在 tail 里等下一块
-        while let Some(idx) = tail.find("\n\n") {
-            let event = tail[..idx].to_string();
-            tail.drain(..idx + 2);
-
-            // SSE 规范允许一个事件里有多行 data:，拼接后才是完整 JSON
-            let mut data = String::new();
-            for line in event.lines() {
-                if let Some(rest) = line.strip_prefix("data:") {
-                    data.push_str(rest.trim_start());
-                }
-            }
+        for data in decoder.push(&chunk) {
             if data.is_empty() || data.trim() == "[DONE]" {
                 continue;
             }
             let Ok(frame) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
+            if let Some(value) = frame.get("usage").filter(|u| u.is_object()) {
+                usage = Some(value.clone());
+            }
             if template.is_none() {
                 template = Some(frame.clone());
             }
@@ -3571,7 +3539,6 @@ async fn sse_pump<S>(
         .send(Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")))
         .await;
 
-    let usage = usage_from_sse(&raw);
     record_usage(&meta, usage.as_ref(), true);
 }
 
@@ -3631,7 +3598,7 @@ async fn messages_compat(
     let model_for_start = model_hint;
     tokio::spawn(async move {
         let mut sse = crate::modules::anthropic::AnthropicSse::new(&model_for_start);
-        let mut buf = String::new();
+        let mut decoder = SseDecoder::default();
         while let Some(chunk) = body_stream.next().await {
             let chunk = match chunk {
                 Ok(b) => b,
@@ -3645,23 +3612,14 @@ async fn messages_compat(
                     return;
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find("\n\n") {
-                let ev = buf[..pos].to_string();
-                buf.drain(..pos + 2);
-                for line in ev.lines() {
-                    let Some(rest) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let d = rest.trim();
-                    if d.is_empty() || d == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(d) {
-                        let out = sse.push(&v);
-                        if !out.is_empty() {
-                            let _ = tx.send(Ok(bytes::Bytes::from(out))).await;
-                        }
+            for data in decoder.push(&chunk) {
+                if data.is_empty() || data.trim() == "[DONE]" {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                    let out = sse.push(&v);
+                    if !out.is_empty() && tx.send(Ok(bytes::Bytes::from(out))).await.is_err() {
+                        return;
                     }
                 }
             }
@@ -4255,22 +4213,17 @@ where
     let mut reasoning = String::new();
     let mut id = String::new();
     let mut usage: Option<Value> = None;
+    let mut finish_reason = "stop".to_string();
+    let mut tool_calls = std::collections::BTreeMap::<u64, Value>::new();
+    let mut decoder = SseDecoder::default();
 
-    let mut buf = String::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
-            buf = buf[pos + 1..].to_string();
-            let Some(payload) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = payload.trim();
-            if payload.is_empty() || payload == "[DONE]" {
+        for payload in decoder.push(&chunk) {
+            if payload.is_empty() || payload.trim() == "[DONE]" {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(payload) else {
+            let Ok(v) = serde_json::from_str::<Value>(&payload) else {
                 continue;
             };
             if id.is_empty() {
@@ -4278,22 +4231,54 @@ where
                     id = s.to_string();
                 }
             }
-            if let Some(u) = v.get("usage") {
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 usage = Some(u.clone());
             }
-            if let Some(choices) = v.get("choices").and_then(Value::as_array) {
-                if let Some(delta) = choices.first().and_then(|c| c.get("delta")) {
-                    if let Some(s) = delta.get("content").and_then(Value::as_str) {
-                        content.push_str(s);
-                    }
-                    if let Some(s) = delta.get("reasoning_content").and_then(Value::as_str) {
-                        reasoning.push_str(s);
+            let Some(choice) = v.pointer("/choices/0") else {
+                continue;
+            };
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                finish_reason = reason.to_string();
+            }
+            if let Some(delta) = choice.get("delta") {
+                if let Some(s) = delta.get("content").and_then(Value::as_str) {
+                    content.push_str(s);
+                }
+                if let Some(s) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    reasoning.push_str(s);
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        let entry = tool_calls.entry(index).or_insert_with(|| json!({
+                            "id": "", "type": "function", "function": {"name": "", "arguments": ""}
+                        }));
+                        for key in ["id", "type"] {
+                            if let Some(value) = call.get(key).and_then(Value::as_str) {
+                                entry[key] = json!(value);
+                            }
+                        }
+                        for key in ["name", "arguments"] {
+                            if let Some(fragment) = call.get("function").and_then(|f| f.get(key)).and_then(Value::as_str) {
+                                let mut value = entry["function"][key].as_str().unwrap_or("").to_string();
+                                value.push_str(fragment);
+                                entry["function"][key] = json!(value);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+        "reasoning_content": reasoning,
+    });
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = json!(tool_calls.into_values().collect::<Vec<_>>());
+    }
     let created = now_ms() / 1000;
     let id = if id.is_empty() { hex_id() } else { id };
     Ok(json!({
@@ -4303,12 +4288,8 @@ where
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
-                "reasoning_content": reasoning
-            },
-            "finish_reason": "stop"
+            "message": message,
+            "finish_reason": finish_reason
         }],
         "usage": usage.unwrap_or_else(|| json!(null))
     }))
@@ -5290,6 +5271,59 @@ mod tests {
         assert!(!check_auth(&h, &ep("sk-intl")), "另一入口的 key 不该放行");
     }
 
+    #[test]
+    fn bearer_auth_scheme_is_case_insensitive() {
+        let ep = Endpoint { api_key: "sk-test".into(), ..Endpoint::default() };
+        for authorization in ["Bearer sk-test", "bearer sk-test", "BEARER sk-test"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_str(authorization).unwrap());
+            assert!(check_auth(&headers, &ep), "HTTP auth scheme is case-insensitive: {authorization}");
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_preserves_utf8_across_byte_chunks_and_crlf_events() {
+        let wire = concat!(
+            "data: {\"id\":\"msg-test\",\"choices\":[{\"delta\":{\"content\":\"你好🌍\"},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        );
+        let chunks = wire.as_bytes().iter().map(|b| {
+            Ok::<_, reqwest::Error>(bytes::Bytes::copy_from_slice(&[*b]))
+        });
+        let result = aggregate(futures::stream::iter(chunks), "test-model").await.unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "你好🌍");
+        assert_eq!(result["choices"][0]["finish_reason"], "length");
+    }
+
+    #[tokio::test]
+    async fn aggregate_keeps_tool_argument_fragments_and_finish_reason() {
+        let frames = [
+            json!({"id":"msg-tools","choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{\"city\":"}},
+                {"index":1,"id":"call_b","type":"function","function":{"name":"time","arguments":"{}"}}
+            ]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"\"北京\"}"}}
+            ]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}),
+        ];
+        let chunks = frames.into_iter().map(|frame| {
+            Ok::<_, reqwest::Error>(bytes::Bytes::from(format!("data: {frame}\n\n")))
+        });
+        let result = aggregate(futures::stream::iter(chunks), "test-model").await.unwrap();
+        assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+        let calls = result["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "call_a");
+        assert_eq!(calls[0]["function"]["name"], "weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"北京\"}");
+        assert_eq!(calls[1]["id"], "call_b");
+        assert_eq!(calls[1]["function"]["arguments"], "{}");
+        assert_eq!(result["usage"], json!({"prompt_tokens":12,"completion_tokens":8}));
+    }
+
     /// 额外 key 也能过鉴权；只有配置了 key 才要求鉴权。
     #[test]
     fn extra_api_keys_pass_auth() {
@@ -5305,7 +5339,9 @@ mod tests {
             ..Endpoint::default()
         };
         assert!(check_auth(&h, &ep));
-        let bad = Endpoint { api_key: "sk-other".into(), ..ep.clone() };
+        let with_main = Endpoint { api_key: "sk-other".into(), ..ep.clone() };
+        assert!(check_auth(&h, &with_main), "配置主 key 不能使额外 key 失效");
+        let bad = Endpoint { api_key: "sk-other".into(), ..Endpoint::default() };
         assert!(!check_auth(&h, &bad));
     }
 

@@ -72,17 +72,17 @@ pub fn preview_accounts(text: &str) -> Result<Value, String> {
 /// 单条导入记录的合并动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeOutcome {
-    /// 追加为新账号。
-    Appended,
-    /// 覆盖同 uid 的本地账号（保留导入记录原样）。
-    Overwritten,
+    /// 追加为新账号，附带合并后是否仅有密文。
+    Appended(bool),
+    /// 覆盖同 UID、同版本账号，附带合并后是否仅有密文。
+    Overwritten(bool),
     /// 缺少可导入凭据（缺失 / 空串 / 普通对象），跳过。
     Skipped,
 }
 
 /// 纯函数：把一条导入记录合并进账号列表。
 ///
-/// 按 uid 去重：同 uid 覆盖（保留导入记录原样）；uid 缺失或无法匹配则追加。
+/// 按 UID 与版本去重；同身份的密文不能覆盖已有明文，无法匹配则追加。
 /// 缺少 access_token 的记录跳过，不进入账号库。
 fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
     // 凭据判定与采集同口径：非空明文串、或 `$wbEncrypted` 加密信封都放行；
@@ -93,9 +93,11 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
     if let Some(uid) = account::get_str(item, "uid").as_deref() {
         if let Some(existing) = accounts
             .iter_mut()
-            .find(|a| account::get_str(a, "uid").as_deref() == Some(uid))
+            .find(|a| account::get_str(a, "uid").as_deref() == Some(uid)
+                && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(item))
         {
             let mut replaced = item.clone();
+            account::retain_plaintext_credentials(&mut replaced, existing);
             // 导入记录缺 id 时保留本地 id：账号库不允许出现无 id 记录
             //（删除按 id、列表 key、导出选择都依赖 id）。
             if account::get_str(&replaced, "id").is_none() {
@@ -103,15 +105,19 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
                     replaced["id"] = id;
                 }
             }
+            account::sync_credentials_encrypted(&mut replaced);
+            let encrypted = replaced["credentials_encrypted"] == true;
             *existing = replaced;
-            return MergeOutcome::Overwritten;
+            return MergeOutcome::Overwritten(encrypted);
         }
     }
     // 追加分支也必须带 id：否则下一次刷新回写会再追加一条（issue #111）。
     let mut appended = item.clone();
     account::ensure_account_id(&mut appended);
+    account::sync_credentials_encrypted(&mut appended);
+    let encrypted = appended["credentials_encrypted"] == true;
     accounts.push(appended);
-    MergeOutcome::Appended
+    MergeOutcome::Appended(encrypted)
 }
 
 /// 纯函数：解析文件文本并按选中索引把记录合并进账号列表，返回计数。
@@ -128,17 +134,17 @@ pub fn merge_import_records(
         match array.get(index) {
             None => result.skipped += 1,
             Some(item) => {
-                let encrypted = account::is_envelope(item, "access_token");
                 match merge_import_record(accounts, item) {
-                    MergeOutcome::Appended => result.imported += 1,
-                    MergeOutcome::Overwritten => {
+                    MergeOutcome::Appended(encrypted) => {
+                        result.imported += 1;
+                        result.encrypted += usize::from(encrypted);
+                    }
+                    MergeOutcome::Overwritten(encrypted) => {
                         result.imported += 1;
                         result.overwritten += 1;
+                        result.encrypted += usize::from(encrypted);
                     }
                     MergeOutcome::Skipped => result.skipped += 1,
-                }
-                if encrypted && result.imported > 0 {
-                    result.encrypted += 1;
                 }
             }
         }
@@ -148,10 +154,8 @@ pub fn merge_import_records(
 
 /// 导入：读账号库 → 合并 → 写回，返回计数。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
-    let mut accounts = account::load_accounts();
-    let result = merge_import_records(&mut accounts, text, indexes)?;
-    account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
-    Ok(result)
+    account::update_accounts(|accounts| merge_import_records(accounts, text, indexes))
+        .map_err(|e| format!("保存账号库失败：{e}"))
 }
 
 /// 纯函数：从账号列表中挑出 id 命中的完整记录（含 token）。
@@ -275,6 +279,33 @@ mod tests {
     }
 
     /// 导入缺 id 的记录时，追加进账号库的副本必须自带 id（issue #111 的入口侧）。
+    #[test]
+    fn importing_encrypted_snapshot_keeps_plain_credentials_of_the_same_uid_and_edition() {
+        let mut accounts = vec![json!({"id":"local", "uid":"u", "access_token":"saved-a", "refresh_token":"saved-r", "expiresAt":123})];
+        let text = json!([{
+            "id":"backup", "uid":"u", "access_token":{"$wbEncrypted":1},
+            "refresh_token":{"$wbEncrypted":1}, "expiresAt":999,
+        }]).to_string();
+        let result = merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(result.overwritten, 1);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["access_token"], "saved-a");
+        assert_eq!(accounts[0]["refresh_token"], "saved-r");
+        assert_eq!(accounts[0]["expiresAt"], 123);
+        assert_eq!(result.encrypted, 0, "已恢复库内明文时不能提示只能切换账号");
+    }
+
+    #[test]
+    fn imported_uid_is_not_shared_between_editions() {
+        let mut accounts = vec![json!({"id":"cn", "uid":"u", "access_token":"domestic-a"})];
+        let text = json!([{"id":"ai", "uid":"u", "edition":"international", "access_token":{"$wbEncrypted":1}}]).to_string();
+        let result = merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(result.overwritten, 0);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["access_token"], "domestic-a");
+        assert!(account::is_envelope(&accounts[1], "access_token"));
+    }
+
     #[test]
     fn imported_record_without_id_gets_one() {
         let mut accounts: Vec<Value> = Vec::new();

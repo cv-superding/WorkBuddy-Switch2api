@@ -562,9 +562,9 @@ fn decode_genie_workspace(name: &str) -> Option<String> {
         .or_else(|| try_decode(&name.replace('_', "+")))
 }
 
-fn ide_project_by_session() -> HashMap<String, String> {
+fn ide_project_by_session(user_data: Option<PathBuf>) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Some(root) = crate::modules::vscode_cn_inject::codebuddy_cn_data_dir().map(|dir| {
+    let Some(root) = user_data.map(|dir| {
         dir.join("User")
             .join("globalStorage")
             .join("tencent-cloud.coding-copilot")
@@ -883,7 +883,29 @@ fn ide_source(
 /// CodeBuddy CLI, and CodeBuddy IDE aggregates.
 /// `days` is interpreted in Rust using the same millisecond clock for every source.
 pub fn get_statistics(days: Option<i64>) -> Value {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::modules::config::home_dir();
+    let override_home = std::env::var("WB_SWITCH_HOME_OVERRIDE").is_ok_and(|value| !value.trim().is_empty());
+    let (extension_data, ide_data) = if override_home {
+        #[cfg(target_os = "windows")]
+        let local = home.join("AppData/Local");
+        #[cfg(target_os = "macos")]
+        let local = home.join("Library/Application Support");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let local = home.join(".local/share");
+        #[cfg(target_os = "windows")]
+        let ide = home.join("AppData/Roaming/CodeBuddy CN");
+        #[cfg(target_os = "macos")]
+        let ide = home.join("Library/Application Support/CodeBuddy CN");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let ide = home.join(".config/CodeBuddy CN");
+        (local.join("CodeBuddyExtension/Data"), Some(ide))
+    } else {
+        (codebuddy_extension_data_dir(), crate::modules::vscode_cn_inject::codebuddy_cn_data_dir())
+    };
+    get_statistics_from_roots(&home, extension_data, ide_data, days)
+}
+
+fn get_statistics_from_roots(home: &Path, extension_data: PathBuf, ide_data: Option<PathBuf>, days: Option<i64>) -> Value {
     let generated_at = crate::modules::config::now_ms();
     let range_days = match days {
         Some(7) => Some(7),
@@ -892,7 +914,7 @@ pub fn get_statistics(days: Option<i64>) -> Value {
         _ => None,
     };
     let cutoff = range_days.map(|value| generated_at - value * 86_400_000);
-    let ide_projects = ide_project_by_session();
+    let ide_projects = ide_project_by_session(ide_data);
     json!({
         "generatedAt": generated_at,
         "rangeDays": range_days,
@@ -903,7 +925,7 @@ pub fn get_statistics(days: Option<i64>) -> Value {
             source(home.join(".workbuddy-ai/projects"), "workbuddy-ai", cutoff),
             source(home.join(".codebuddy/projects"), "codebuddy-cli", cutoff),
             ide_source(
-                codebuddy_extension_data_dir(),
+                extension_data,
                 "codebuddy-ide",
                 cutoff,
                 &ide_projects,
@@ -1368,7 +1390,11 @@ mod tests {
 
     #[test]
     fn get_statistics_returns_four_isolated_sources() {
-        let value = get_statistics(None);
+        let home = std::env::temp_dir().join(format!("wb-token-roots-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".workbuddy/projects/test")).unwrap();
+        std::fs::write(home.join(".workbuddy/projects/test/session.jsonl"),
+            "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"model\":\"test\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n").unwrap();
+        let value = get_statistics_from_roots(&home, home.join("extension"), Some(home.join("ide")), None);
         let sources = value["sources"].as_array().expect("sources");
         let names: Vec<_> = sources
             .iter()
@@ -1378,5 +1404,11 @@ mod tests {
             names,
             ["workbuddy", "workbuddy-ai", "codebuddy-cli", "codebuddy-ide"]
         );
+        assert_eq!(sources[0]["summary"]["input"], 10);
+        assert_eq!(sources[0]["summary"]["output"], 2);
+        for source in &sources[1..] {
+            assert_eq!(source["summary"]["records"], 0);
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
