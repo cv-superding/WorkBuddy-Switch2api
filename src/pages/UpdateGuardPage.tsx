@@ -118,7 +118,9 @@ export default function UpdateGuardPage() {
     void load();
   }, [load]);
 
-  const disabled = status?.disabled ?? false;
+  // Keep the UI conservative even when talking to an older backend.
+  const disabled = Boolean(status?.disabled && !status.cacheActive);
+  const desktop = api.isDesktop() && !api.isWebui();
   const cacheActive = status?.cacheActive ?? false;
   const installs = useMemo(() => status?.installs ?? [], [status]);
   /** 身份与目录名对不上的安装 —— 也就是「国内版快捷方式跑出国际版」这种。 */
@@ -172,7 +174,7 @@ export default function UpdateGuardPage() {
   }
 
   async function openCacheDir() {
-    if (!status) return;
+    if (!status || !desktop) return;
     if (demo) {
       toast.message(t("演示模式不打开目录"), { description: status.cacheDirs.join("\n") });
       return;
@@ -232,7 +234,10 @@ export default function UpdateGuardPage() {
 
       {error && (
         <Alert variant="destructive">
-          <AlertDescription className="break-all">{error}</AlertDescription>
+          <AlertDescription className="break-all">
+            {error}
+            <Button size="sm" variant="outline" disabled={loading || busy} onClick={() => void load()}>{t("重试读取")}</Button>
+          </AlertDescription>
         </Alert>
       )}
 
@@ -366,7 +371,7 @@ export default function UpdateGuardPage() {
               {loading && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
               <Switch
                 checked={disabled}
-                disabled={busy || demo || !status?.supported}
+                disabled={loading || busy || demo || !status?.supported}
                 onCheckedChange={(next) => {
                   if (next) setConfirmOpen(true);
                   else void apply(false, false);
@@ -453,7 +458,8 @@ export default function UpdateGuardPage() {
                 variant="ghost"
                 className="text-[11px] font-normal text-muted-foreground"
                 onClick={() => void openCacheDir()}
-                disabled={!status}
+                disabled={!status || !desktop}
+                title={desktop ? t("在资源管理器里打开") : t("打开本地目录仅支持桌面端")}
               >
                 <FolderOpen className="size-3.5" />
                 {t("打开")}
@@ -472,7 +478,7 @@ export default function UpdateGuardPage() {
                 size="sm"
                 variant={status?.cacheFrozen ? "ghost" : "outline"}
                 onClick={() => void toggleFrozen(!(status?.cacheFrozen ?? false))}
-                disabled={busy || demo || !status?.supported}
+                disabled={loading || busy || demo || !status?.supported}
                 title={
                   status?.cacheFrozen
                     ? t("解除目录的拒绝写入权限，WorkBuddy 又能正常下载更新包")
@@ -484,6 +490,7 @@ export default function UpdateGuardPage() {
             </div>
           </div>
 
+          {!desktop && <p className="mt-2 text-xs text-muted-foreground">{t("打开本地目录仅支持桌面端")}</p>}
           <p className="mt-2 text-xs leading-5 text-muted-foreground">
             {t("这里的包")}<span className="font-medium text-foreground">{t("不看更新源地址")}</span>
             ，应用启动时照样会被应用 —— 所以开启防护时必须把它们隔离掉。

@@ -884,6 +884,9 @@ export interface CacheMoveRollbackResult {
   ok: boolean;
   restored: string[];
   logs: CacheMoveStep[];
+  error?: string | null;
+  /** 原路径未能恢复，需要手动处理；此时不可清理备份。 */
+  partial?: boolean;
 }
 
 export interface CacheMoveProgress {

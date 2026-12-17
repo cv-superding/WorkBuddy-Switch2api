@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { ArrowUpCircle, CircleCheck, ExternalLink, Loader2, Monitor, Moon, RefreshCw, Save, Sun } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -124,6 +124,11 @@ function logLabel(result: string): { text: string; tone: "success" | "warning" |
 /** 自动签到配置 + 一键签到 + 日志。 */
 function AutoCheckinCard() {
   const [cfg, setCfg] = useState<CheckinConfig | null>(null);
+  const draftRevision = useRef(0);
+  const readEpoch = useRef(0);
+  const savingRef = useRef(false);
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({});
+  const [reading, setReading] = useState(false);
   const [logs, setLogs] = useState<CheckinLog[]>([]);
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -131,29 +136,48 @@ function AutoCheckinCard() {
 
   useEffect(() => {
     void load();
+    return () => { readEpoch.current++; };
   }, []);
 
-  async function load() {
-    try {
-      const [c, l] = await Promise.all([api.getAutoCheckinConfig(), api.getCheckinLogs()]);
-      setCfg(c);
-      setLogs(l.logs);
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    }
+  async function load(includeConfig = true) {
+    const epoch = ++readEpoch.current;
+    const revision = draftRevision.current;
+    setReading(true);
+    const [config, history] = await Promise.allSettled([
+      includeConfig ? api.getAutoCheckinConfig() : Promise.resolve(null),
+      api.getCheckinLogs(),
+    ]);
+    if (epoch !== readEpoch.current) return;
+    const errors: Record<string, string> = {};
+    if (config.status === "fulfilled") {
+      if (config.value && revision === 0 && draftRevision.current === revision) setCfg(config.value);
+    } else errors.config = api.asError(config.reason);
+    if (history.status === "fulfilled") setLogs(history.value.logs);
+    else errors.logs = api.asError(history.reason);
+    setReadErrors(errors);
+    setReading(false);
+  }
+
+  function editConfig(next: CheckinConfig) {
+    draftRevision.current++;
+    setCfg(next);
   }
 
   async function save() {
-    if (!cfg) return;
+    if (!cfg || savingRef.current) return;
+    savingRef.current = true;
+    const revision = draftRevision.current;
     setSaving(true);
     setMsg(null);
     try {
       const saved = await api.saveAutoCheckinConfig(cfg);
-      setCfg(saved);
-      setMsg({ type: "ok", text: t("settings.saved") });
+      const unchanged = revision === draftRevision.current;
+      if (unchanged) setCfg(saved);
+      setMsg({ type: "ok", text: unchanged ? t("settings.saved") : t("提交的配置已保存；当前修改尚未保存") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -178,7 +202,7 @@ function AutoCheckinCard() {
         type: err > 0 ? "err" : "ok",
         text: `${t("settings.checkin.done", { ok, already, failed: err })}${detail ? ` · ${detail}` : ""}`,
       });
-      void load();
+      void load(false);
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -188,7 +212,7 @@ function AutoCheckinCard() {
 
   function setNum(key: keyof CheckinConfig, value: string) {
     if (!cfg) return;
-    setCfg({ ...cfg, [key]: Number(value) });
+    editConfig({ ...cfg, [key]: Number(value) });
   }
 
   return (
@@ -197,6 +221,14 @@ function AutoCheckinCard() {
       title={t("settings.checkin.title")}
     >
       <CardContent className="space-y-0 p-0">
+        {Object.keys(readErrors).length > 0 && (
+          <Alert variant="destructive" className="!w-auto mx-4 my-4 sm:mx-5">
+            <AlertDescription>
+              {Object.values(readErrors).join("；")}
+              <Button size="sm" variant="outline" disabled={reading} onClick={() => void load(!cfg)}>{t("重试读取")}</Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {cfg ? (
           <>
             <SettingsFieldRow
@@ -208,7 +240,7 @@ function AutoCheckinCard() {
               <Switch
                 id="ac-enabled"
                 checked={cfg.enabled}
-                onCheckedChange={(v) => setCfg({ ...cfg, enabled: v })}
+                onCheckedChange={(v) => editConfig({ ...cfg, enabled: v })}
               />
             </SettingsFieldRow>
 
@@ -307,6 +339,11 @@ function AutoCheckinCard() {
 /** 自动轮换配置（CodeBuddy CLI）+ 手动检查 + 日志。 */
 function AutoRotateCard() {
   const [cfg, setCfg] = useState<AutoRotateConfig | null>(null);
+  const draftRevision = useRef(0);
+  const readEpoch = useRef(0);
+  const savingRef = useRef(false);
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({});
+  const [reading, setReading] = useState(false);
   const [status, setStatus] = useState<RotateStatus | null>(null);
   const [logs, setLogs] = useState<RotateLog[]>([]);
   const [saving, setSaving] = useState(false);
@@ -315,34 +352,51 @@ function AutoRotateCard() {
 
   useEffect(() => {
     void load();
+    return () => { readEpoch.current++; };
   }, []);
 
-  async function load() {
-    try {
-      const [c, s, l] = await Promise.all([
-        api.getAutoRotateConfig(),
-        api.getRotateStatus(),
-        api.getRotateLogs(),
-      ]);
-      setCfg(c);
-      setStatus(s);
-      setLogs(l.logs);
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    }
+  async function load(includeConfig = true) {
+    const epoch = ++readEpoch.current;
+    const revision = draftRevision.current;
+    setReading(true);
+    const [config, current, history] = await Promise.allSettled([
+      includeConfig ? api.getAutoRotateConfig() : Promise.resolve(null),
+      api.getRotateStatus(),
+      api.getRotateLogs(),
+    ]);
+    if (epoch !== readEpoch.current) return;
+    const errors: Record<string, string> = {};
+    if (config.status === "fulfilled") {
+      if (config.value && revision === 0 && draftRevision.current === revision) setCfg(config.value);
+    } else errors.config = api.asError(config.reason);
+    if (current.status === "fulfilled") setStatus(current.value);
+    else errors.status = api.asError(current.reason);
+    if (history.status === "fulfilled") setLogs(history.value.logs);
+    else errors.logs = api.asError(history.reason);
+    setReadErrors(errors);
+    setReading(false);
+  }
+
+  function editConfig(next: AutoRotateConfig) {
+    draftRevision.current++;
+    setCfg(next);
   }
 
   async function save() {
-    if (!cfg) return;
+    if (!cfg || savingRef.current) return;
+    savingRef.current = true;
+    const revision = draftRevision.current;
     setSaving(true);
     setMsg(null);
     try {
       const saved = await api.saveAutoRotateConfig(cfg);
-      setCfg(saved);
-      setMsg({ type: "ok", text: t("settings.saved") });
+      const unchanged = revision === draftRevision.current;
+      if (unchanged) setCfg(saved);
+      setMsg({ type: "ok", text: unchanged ? t("settings.saved") : t("提交的配置已保存；当前修改尚未保存") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -361,7 +415,7 @@ function AutoRotateCard() {
               ? t("settings.rotate.disabledHint")
               : (res.reason ?? t("settings.rotate.checked", { status: res.status })),
       });
-      void load();
+      void load(false);
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
@@ -371,7 +425,7 @@ function AutoRotateCard() {
 
   function setNum(key: keyof AutoRotateConfig, value: string) {
     if (!cfg) return;
-    setCfg({ ...cfg, [key]: Number(value) });
+    editConfig({ ...cfg, [key]: Number(value) });
   }
 
   function actionLabel(action: string): { text: string; tone: "success" | "warning" | "error" } {
@@ -395,6 +449,14 @@ function AutoRotateCard() {
       title={t("settings.rotate.title")}
     >
       <CardContent className="space-y-0 p-0">
+        {Object.keys(readErrors).length > 0 && (
+          <Alert variant="destructive" className="!w-auto mx-4 my-4 sm:mx-5">
+            <AlertDescription>
+              {Object.values(readErrors).join("；")}
+              <Button size="sm" variant="outline" disabled={reading} onClick={() => void load(!cfg)}>{t("重试读取")}</Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {status && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/60 bg-muted/25 px-4 py-3 text-xs text-muted-foreground sm:px-5">
             <span>
@@ -420,7 +482,7 @@ function AutoRotateCard() {
               <Switch
                 id="ar-enabled"
                 checked={cfg.enabled}
-                onCheckedChange={(v) => setCfg({ ...cfg, enabled: v })}
+                onCheckedChange={(v) => editConfig({ ...cfg, enabled: v })}
               />
             </SettingsFieldRow>
 
@@ -652,6 +714,8 @@ function UpdateCard() {
   const [githubConfig, setGithubConfig] = useState<GithubConfig>({});
   const [proxyUrl, setProxyUrl] = useState("");
   const [proxySaving, setProxySaving] = useState(false);
+  const proxyRevision = useRef(0);
+  const proxySavingRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -660,7 +724,7 @@ function UpdateCard() {
       .then((config) => {
         if (cancelled) return;
         setGithubConfig(config);
-        setProxyUrl(config.proxy ?? "");
+        if (proxyRevision.current === 0) setProxyUrl(config.proxy ?? "");
       })
       .catch((e) => {
         if (!cancelled) setMsg({ type: "err", text: api.asError(e) });
@@ -687,6 +751,8 @@ function UpdateCard() {
   }
 
   async function saveProxy() {
+    if (proxySavingRef.current) return;
+    const revision = proxyRevision.current;
     const value = proxyUrl.trim();
     if (value) {
       try {
@@ -700,16 +766,19 @@ function UpdateCard() {
       }
     }
 
+    proxySavingRef.current = true;
     setProxySaving(true);
     setMsg(null);
     try {
       const saved = await api.saveGithubConfig({ ...githubConfig, proxy: value });
       setGithubConfig(saved);
-      setProxyUrl(saved.proxy ?? "");
-      setMsg({ type: "ok", text: value ? t("settings.update.proxySaved") : t("settings.update.proxyCleared") });
+      const unchanged = revision === proxyRevision.current;
+      if (unchanged) setProxyUrl(saved.proxy ?? "");
+      setMsg({ type: "ok", text: unchanged ? (value ? t("settings.update.proxySaved") : t("settings.update.proxyCleared")) : t("提交的配置已保存；当前修改尚未保存") });
     } catch (e) {
       setMsg({ type: "err", text: api.asError(e) });
     } finally {
+      proxySavingRef.current = false;
       setProxySaving(false);
     }
   }
@@ -750,7 +819,7 @@ function UpdateCard() {
             id="update-proxy"
             className="w-full sm:w-80"
             value={proxyUrl}
-            onChange={(event) => setProxyUrl(event.target.value)}
+            onChange={(event) => { proxyRevision.current++; setProxyUrl(event.target.value); }}
             placeholder={t("settings.update.proxyPlaceholder")}
             spellCheck={false}
             autoComplete="off"
@@ -825,20 +894,25 @@ function StartupCard() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .getLaunchAtLoginEnabled()
-      .then((value) => {
-        if (!cancelled) setEnabled(value);
-      })
-      .catch((e) => {
-        if (!cancelled) setMsg({ type: "err", text: api.asError(e) });
-      });
-    return () => {
-      cancelled = true;
-    };
+  const readEpoch = useRef(0);
+  const load = useCallback(async () => {
+    const epoch = ++readEpoch.current;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const value = await api.getLaunchAtLoginEnabled();
+      if (epoch === readEpoch.current) setEnabled(value);
+    } catch (e) {
+      if (epoch === readEpoch.current) setMsg({ type: "err", text: api.asError(e) });
+    } finally {
+      if (epoch === readEpoch.current) setBusy(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void load();
+    return () => { readEpoch.current++; };
+  }, [load]);
 
   async function onToggle(value: boolean) {
     if (busy || enabled === null) return;
@@ -880,6 +954,11 @@ function StartupCard() {
             aria-label={t("settings.startup.silent")}
           />
         </SettingsFieldRow>
+        {enabled === null && msg?.type === "err" && (
+          <div className="px-4 py-3 sm:px-5">
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>{t("重试读取")}</Button>
+          </div>
+        )}
 
         {msg && (
           <Alert

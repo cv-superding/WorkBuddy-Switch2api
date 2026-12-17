@@ -1,7 +1,7 @@
 import type {
   AccountMeta, AppStatus, AutoRotateConfig, CheckinConfig, CheckinLog,
   CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CreditExpiry, CreditOfficialUsageModel, CreditOfficialUsageRequest, CreditStatistics,
-  GithubConfig, ProxyConfig, ProxyModels, ProxyStatus, ProxyUsage, RotateLog, RotateStatus,
+  GithubConfig, ProxyConfig, ProxyEndpoint, ProxyModels, ProxyStatus, ProxyUsage, RotateLog, RotateStatus,
   TokenStatistics, TokenStatsGroup, TokenStatsSource, TokenStatsTotals, TravelConfig, TravelStatus,
   UsageBucket,
   CacheMovePlan, CacheVerifyResult,
@@ -384,6 +384,9 @@ function proxyConfig(): ProxyConfig {
   };
 }
 
+// Demo saves live only in this module's browser session, never in real user config.
+let demoProxyConfig: ProxyConfig | null = null;
+
 function proxyStatus(): ProxyStatus {
   const n = (ed: string) =>
     accounts.filter((a) => a.group === "proxy" && (a.edition ?? "domestic") === ed).length;
@@ -557,21 +560,21 @@ function updateGuardStatus(): UpdateGuardStatus {
     cacheFiles: [
       {
         dir: "C:\\Users\\demo\\AppData\\Local\\@genieworkbuddy-desktop-updater",
-        name: "installer.exe",
+        name: "installer.exe.disabled-20261008-175000",
         bytes: 435534672,
         sizeText: "415.4 MB",
         modified: "2026-10-08 16:50",
       },
       {
         dir: "C:\\Users\\demo\\AppData\\Local\\@genieworkbuddy-desktop-updater",
-        name: "installer.exe.quarantine-20261001-231621",
+        name: "installer.exe.disabled-20261001-231621",
         bytes: 551277352,
         sizeText: "525.7 MB",
         modified: "2026-10-01 20:54",
       },
       {
         dir: "C:\\Users\\demo\\AppData\\Local\\Temp\\workbuddy-update-x64",
-        name: "WorkBuddy-Setup-5.7.6.40409493.exe",
+        name: "WorkBuddy-Setup-5.7.6.40409493.exe.disabled-20261008-175000",
         bytes: 435530000,
         sizeText: "415.4 MB",
         modified: "2026-10-08 17:13",
@@ -579,7 +582,7 @@ function updateGuardStatus(): UpdateGuardStatus {
     ],
     cacheBytes: 1422342024,
     cacheText: "1.3 GB",
-    cacheActive: true,
+    cacheActive: false,
     cacheFrozen: true,
     installs: [
       {
@@ -604,12 +607,12 @@ function updateGuardStatus(): UpdateGuardStatus {
         isOversea: true,
         version: "37.10.3-24",
         exes: ["WorkBuddyAI.exe"],
-        startupUpdate: true,
-        userFlag: null,
+        startupUpdate: false,
+        userFlag: false,
         warning: null,
       },
     ],
-    installsNeedingPatch: 1,
+    installsNeedingPatch: 0,
     running: [],
   };
 }
@@ -754,7 +757,25 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "check_update": return { ok: true, current: "0.1.24", latest: "0.1.25", latestTag: "v0.1.25", hasUpdate: true, releaseName: "更新提示演示", releaseUrl: "https://github.com/cv-superding/WorkBuddy-Switch2api/releases/tag/v0.1.25" };
     case "get_launch_at_login_enabled": return true;
     case "switch_progress": return { running: false, progress: null };
-    case "get_proxy_config": return proxyConfig();
+    case "get_proxy_config": return structuredClone(demoProxyConfig ?? proxyConfig());
+    case "save_proxy_edition_config": {
+      const edition = args?.edition;
+      if (edition !== "domestic" && edition !== "international") throw new Error("未知反代版本");
+      if (!args?.endpoint || typeof args.endpoint !== "object" || Array.isArray(args.endpoint)) {
+        throw new Error("缺少反代入口配置");
+      }
+      const next = structuredClone(demoProxyConfig ?? proxyConfig());
+      next[edition] = { ...next[edition], ...structuredClone(args.endpoint as ProxyEndpoint) };
+      if (args.upstream_proxy !== undefined) {
+        next.upstream_proxy = args.upstream_proxy === null ? null : String(args.upstream_proxy);
+      }
+      demoProxyConfig = next;
+      return {
+        ok: true,
+        running: next.domestic.enabled || next.international.enabled,
+        endpoints: [{ edition, label: edition === "domestic" ? "国内版" : "国际版", ok: true, error: null }],
+      };
+    }
     case "get_proxy_status": return proxyStatus();
     case "get_proxy_usage": return proxyUsage();
     case "get_proxy_models": return proxyModels();

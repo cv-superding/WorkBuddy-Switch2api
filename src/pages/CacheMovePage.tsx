@@ -170,15 +170,22 @@ export default function CacheMovePage() {
    */
   const [perDest, setPerDest] = useState<Record<string, { on: boolean; custom: string }>>({});
   const destTouched = useRef(false);
+  const planRequest = useRef(0);
+  const verifyRequest = useRef(0);
+  // State alone cannot stop a second click before React commits the disabled controls.
+  const operation = useRef(false);
+  const operationPending = busy || cleaning || stage === "running";
 
-  /** 只读体检。`keepDest` 为真时不覆盖用户已经改过的目标路径。 */
-  const load = useCallback(async (keepDest = false) => {
+  /** 只读体检；用户编辑过的草稿不由扫描结果回灌。 */
+  const load = useCallback(async (fresh = false) => {
+    const request = ++planRequest.current;
     setLoading(true);
-    setError(null);
+    if (!operation.current) setError(null);
     try {
-      const p = await api.cacheMovePlan(keepDest && destTouched.current ? dest : undefined);
+      const p = await api.cacheMovePlan(destTouched.current ? dest : undefined, { fresh });
+      if (request !== planRequest.current) return;
       setPlan(p);
-      if (!keepDest || !destTouched.current) setDest(p.destDefault);
+      if (!destTouched.current) setDest(p.destDefault);
       // 首次进来每个目录都是「参与迁移 + 用默认位置」；目录各自留空表示沿用默认位置。
       // ?only= 只勾选列出的；?split=1 时改成「每个目录一个盘」并单独指定路径。
       const otherDrives = p.drives.filter((dr) => !dr.system);
@@ -197,21 +204,22 @@ export default function CacheMovePage() {
         ),
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (request === planRequest.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (request === planRequest.current) setLoading(false);
     }
-  }, [dest, onlySet]);
+  }, [dest, onlySet, customParam, forceSplit]);
 
-  const loadVerify = useCallback(async () => {
+  const loadVerify = useCallback(async (fresh = false) => {
+    const request = ++verifyRequest.current;
     setVerifying(true);
     try {
-      const v = await api.cacheMoveVerify();
-      setVerify(v);
+      const v = await api.cacheMoveVerify({ fresh });
+      if (request === verifyRequest.current) setVerify(v);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (request === verifyRequest.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setVerifying(false);
+      if (request === verifyRequest.current) setVerifying(false);
     }
   }, []);
 
@@ -219,6 +227,10 @@ export default function CacheMovePage() {
     if (!desktop) return;
     void load();
     void loadVerify();
+    return () => {
+      planRequest.current++;
+      verifyRequest.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [desktop]);
 
@@ -226,13 +238,20 @@ export default function CacheMovePage() {
   useEffect(() => {
     // 演示 / 浏览器里没有 Tauri 事件通道，监听会直接抛。
     if (!desktop || demo) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<CacheMoveProgress>("cache-move-progress", (ev) => {
-      setProgress(ev.payload);
+      if (!disposed) setProgress(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch((e) => {
+      if (!disposed) setError(e instanceof Error ? e.message : String(e));
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [desktop, demo]);
 
   const plans = useMemo(() => plan?.dirs ?? [], [plan]);
@@ -255,6 +274,7 @@ export default function CacheMovePage() {
 
   /** 改某个目录的设置（勾选 / 单独路径）。 */
   const setRow = useCallback((name: string, patch: Partial<{ on: boolean; custom: string }>) => {
+    if (operation.current) return;
     setPerDest((prev) => {
       const cur = prev[name] ?? { on: false, custom: "" };
       return { ...prev, [name]: { ...cur, ...patch } };
@@ -262,6 +282,7 @@ export default function CacheMovePage() {
   }, []);
 
   const selectAll = useCallback(() => {
+    if (operation.current) return;
     setPerDest((prev) => {
       const next = { ...prev };
       for (const d of movable) next[d.name] = { on: true, custom: next[d.name]?.custom ?? "" };
@@ -270,6 +291,7 @@ export default function CacheMovePage() {
   }, [movable]);
 
   const selectNone = useCallback(() => {
+    if (operation.current) return;
     setPerDest((prev) => {
       const next = { ...prev };
       for (const d of movable) next[d.name] = { on: false, custom: next[d.name]?.custom ?? "" };
@@ -328,7 +350,13 @@ export default function CacheMovePage() {
   }, [rootsUsed, plan]);
 
   async function runMigration() {
+    if (operation.current || demo || included.length === 0) return;
+    operation.current = true;
+    // In-flight reads must not publish pre-operation filesystem state.
+    planRequest.current++;
+    verifyRequest.current++;
     setConfirmOpen(false);
+    setBusy(true);
     setStage("running");
     setResult(null);
     setError(null);
@@ -350,8 +378,9 @@ export default function CacheMovePage() {
       setError(e instanceof Error ? e.message : String(e));
       setStage("idle");
     } finally {
-      void load(true);
-      void loadVerify();
+      await Promise.all([load(true), loadVerify(true)]);
+      operation.current = false;
+      setBusy(false);
     }
   }
 
@@ -375,22 +404,36 @@ export default function CacheMovePage() {
   }
 
   async function doRollback() {
+    if (operation.current || demo) return;
+    operation.current = true;
+    planRequest.current++;
+    verifyRequest.current++;
     setBusy(true);
     setError(null);
     try {
       const r = await api.cacheMoveRollback();
-      toast.success(t("已回滚"), { description: r.restored.length ? t("恢复：{p0}", { p0: (r.restored.join("、")) }) : t("没有需要回滚的条目") });
-      setResult({ ok: true, moved: [], backups: [], logs: r.logs, placed: [] });
+      const failed = !r.ok || r.partial || Boolean(r.error) || r.logs.some((step) => !step.ok);
+      if (failed) {
+        const detail = [r.error, ...r.logs.filter((step) => !step.ok).map((step) => step.message)].filter(Boolean).join("；");
+        toast.error(t("回滚未全部完成"), { description: detail || t("看下面的步骤日志") });
+      } else {
+        toast.success(t("已回滚"), { description: r.restored.length ? t("恢复：{p0}", { p0: (r.restored.join("、")) }) : t("没有需要回滚的条目") });
+      }
+      setResult({ ok: !failed, moved: [], backups: [], logs: r.logs, placed: [] });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      await Promise.all([load(true), loadVerify(true)]);
+      operation.current = false;
       setBusy(false);
-      void load(true);
-      void loadVerify();
     }
   }
 
   async function doCleanup() {
+    if (operation.current || demo || selected.length === 0) return;
+    operation.current = true;
+    planRequest.current++;
+    verifyRequest.current++;
     setCleanupOpen(false);
     setCleaning(true);
     setError(null);
@@ -423,8 +466,9 @@ export default function CacheMovePage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      await Promise.all([load(true), loadVerify(true)]);
+      operation.current = false;
       setCleaning(false);
-      void loadVerify();
     }
   }
 
@@ -484,10 +528,11 @@ export default function CacheMovePage() {
               size="sm"
               variant="ghost"
               onClick={() => {
+                if (operation.current) return;
                 void load(true);
-                void loadVerify();
+                void loadVerify(true);
               }}
-              disabled={loading || verifying || stage === "running"}
+              disabled={loading || verifying || operationPending}
             >
               {loading || verifying ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -644,9 +689,11 @@ export default function CacheMovePage() {
             </Label>
             <Input
               id="cache-dest"
+              disabled={operationPending}
               value={dest}
               spellCheck={false}
               onChange={(e) => {
+                if (operation.current) return;
                 destTouched.current = true;
                 setDest(e.target.value);
               }}
@@ -658,7 +705,9 @@ export default function CacheMovePage() {
                 <button
                   key={d.letter}
                   type="button"
+                  disabled={operationPending}
                   onClick={() => {
+                    if (operation.current) return;
                     destTouched.current = true;
                     setDest(`${d.letter}${SEP}WorkBuddyData`);
                   }}
@@ -704,7 +753,7 @@ export default function CacheMovePage() {
                     size="sm"
                     className="h-6 px-1.5 text-[11px] font-normal text-muted-foreground"
                     onClick={selectAll}
-                    disabled={included.length === movable.length}
+                    disabled={operationPending || included.length === movable.length}
                   >
                     {t("全选")}
                   </Button>
@@ -713,7 +762,7 @@ export default function CacheMovePage() {
                     size="sm"
                     className="h-6 px-1.5 text-[11px] font-normal text-muted-foreground"
                     onClick={selectNone}
-                    disabled={included.length === 0}
+                    disabled={operationPending || included.length === 0}
                   >
                     {t("全不选")}
                   </Button>
@@ -731,6 +780,7 @@ export default function CacheMovePage() {
                       <div className="flex items-center gap-3">
                         <Switch
                           id={id}
+                          disabled={operationPending}
                           checked={o.on}
                           onCheckedChange={(on) => setRow(d.name, { on })}
                         />
@@ -768,6 +818,7 @@ export default function CacheMovePage() {
                         <div className="space-y-1.5 pl-0.5">
                           <div className="flex items-center gap-1.5">
                             <Input
+                              disabled={operationPending}
                               value={o.custom}
                               spellCheck={false}
                               onChange={(e) => setRow(d.name, { on: true, custom: e.target.value })}
@@ -779,6 +830,7 @@ export default function CacheMovePage() {
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 shrink-0 px-2 text-[11px] font-normal text-muted-foreground"
+                                disabled={operationPending}
                                 onClick={() => setRow(d.name, { on: true, custom: "" })}
                               >
                                 {t("用默认")}
@@ -790,6 +842,7 @@ export default function CacheMovePage() {
                               <button
                                 key={dr.letter}
                                 type="button"
+                                disabled={operationPending}
                                 onClick={() =>
                                   setRow(d.name, { on: true, custom: `${dr.letter}${SEP}WorkBuddyData` })
                                 }
@@ -833,7 +886,9 @@ export default function CacheMovePage() {
                 Boolean(blocked) ||
                 included.length === 0 ||
                 anyHeldSelected ||
-                stage === "running" ||
+                operationPending ||
+                loading ||
+                verifying ||
                 rootsUsed.some((g) => !g.root) ||
                 spaceIssues.length > 0
               }
@@ -924,7 +979,7 @@ export default function CacheMovePage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={selected.length === 0 || busy || cleaning}
+                  disabled={selected.length === 0 || operationPending}
                   onClick={() => {
                     setCleanupMode("recycle");
                     setCleanupOpen(true);
@@ -941,7 +996,7 @@ export default function CacheMovePage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={selected.length === 0 || busy || cleaning}
+                  disabled={selected.length === 0 || operationPending}
                   onClick={() => {
                     setCleanupMode("permanent");
                     setCleanupOpen(true);
@@ -988,6 +1043,7 @@ export default function CacheMovePage() {
                   <input
                     type="checkbox"
                     className="size-3.5 shrink-0 accent-current"
+                    disabled={operationPending}
                     checked={selected.includes(b.path)}
                     onChange={(e) =>
                       setSelected((prev) =>
@@ -1025,7 +1081,7 @@ export default function CacheMovePage() {
             <Button
               variant="outline"
               size="sm"
-              disabled={busy || stage === "running" || plans.some((d) => d.isLink && !d.backup)}
+              disabled={operationPending || loading || verifying || plans.some((d) => d.isLink && !d.backup)}
               onClick={() => void doRollback()}
             >
               {busy ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
@@ -1084,7 +1140,7 @@ export default function CacheMovePage() {
             </Button>
             <Button
               onClick={() => void runMigration()}
-              disabled={spaceIssues.length > 0 || rootsUsed.some((g) => !g.root)}
+              disabled={operationPending || demo || spaceIssues.length > 0 || rootsUsed.some((g) => !g.root)}
             >
               <Play className="size-3.5" />
               {t("开始迁移")}
@@ -1138,7 +1194,7 @@ export default function CacheMovePage() {
             <Button variant="outline" onClick={() => setCleanupOpen(false)}>
               {t("取消")}
             </Button>
-            <Button variant="destructive" onClick={() => void doCleanup()} disabled={busy}>
+            <Button variant="destructive" onClick={() => void doCleanup()} disabled={operationPending || demo}>
               {cleanupMode === "permanent" ? (
                 <Trash2 className="size-3.5" />
               ) : (
