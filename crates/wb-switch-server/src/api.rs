@@ -96,9 +96,9 @@ async fn auth_guard(req: Request, next: Next) -> Response {
 
 use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, config, credit_usage, credits,
-    edition::Edition, export_import,
-    oauth, process, proxy, refresh, rotate, session, switch, token_stats, travel, update,
-    update_guard,
+    edition::{self, Edition},
+    export_import, oauth, process, proxy, refresh, rotate, session, switch, token_stats, travel,
+    update, update_guard,
 };
 
 /// WorkBuddy 运行状态缓存：Windows 上检测要跑 tasklist（慢），缓存几秒避免
@@ -143,9 +143,18 @@ pub fn router() -> Router {
             post(api_codebuddy_cli_install_helper),
         )
         .route("/api/codebuddy-cli/switch", post(api_codebuddy_cli_switch))
-        .route("/api/codebuddy-cn-ide/status", get(api_codebuddy_cn_ide_status))
-        .route("/api/codebuddy-cn-ide/switch", post(api_codebuddy_cn_ide_switch))
-        .route("/api/codebuddy-cn-ide/detect", post(api_codebuddy_cn_ide_detect))
+        .route(
+            "/api/codebuddy-cn-ide/status",
+            get(api_codebuddy_cn_ide_status),
+        )
+        .route(
+            "/api/codebuddy-cn-ide/switch",
+            post(api_codebuddy_cn_ide_switch),
+        )
+        .route(
+            "/api/codebuddy-cn-ide/detect",
+            post(api_codebuddy_cn_ide_detect),
+        )
         .route("/api/delete", post(api_delete))
         .route("/api/oauth/start", post(api_oauth_start))
         .route("/api/oauth/status", post(api_oauth_status))
@@ -201,8 +210,12 @@ pub fn router() -> Router {
             post(api_update_guard_set_frozen),
         )
         // API 反代（容器 / CLI 形态靠这几个才配得起来）
-        .route("/api/proxy/config", get(api_proxy_config).post(api_proxy_save))
+        .route(
+            "/api/proxy/config",
+            get(api_proxy_config).post(api_proxy_save),
+        )
         .route("/api/proxy/status", get(api_proxy_status))
+        .route("/api/proxy/config/edition", post(api_proxy_save_edition))
         .route("/api/proxy/usage", get(api_proxy_usage))
         .route("/api/proxy/usage/reset", post(api_proxy_usage_reset))
         .route("/api/proxy/models", get(api_proxy_models))
@@ -278,7 +291,10 @@ async fn api_codebuddy_cn_ide_switch(Json(body): Json<Value>) -> Response {
         .or_else(|| body.get("account_id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let restart = body.get("restart").and_then(|v| v.as_bool()).unwrap_or(true);
+    let restart = body
+        .get("restart")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     match codebuddy_cn_ide::switch_account(account_id, restart) {
         Ok(v) => json_ok(v),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
@@ -292,7 +308,6 @@ async fn api_codebuddy_cn_ide_detect() -> Response {
     }
 }
 
-
 async fn api_delete(Json(body): Json<Value>) -> Response {
     let id = body.get("accountId").and_then(|v| v.as_str()).unwrap_or("");
     match account::delete_account(id) {
@@ -301,8 +316,139 @@ async fn api_delete(Json(body): Json<Value>) -> Response {
     }
 }
 
-async fn api_import_local() -> Response {
-    match account::import_local() {
+// Pure request seams let contract tests run without touching local accounts or the network.
+fn request_edition(body: &Value, required: bool) -> Result<edition::Edition, String> {
+    if !body.is_object() {
+        return Err("请求必须是 JSON 对象".to_string());
+    }
+    match body.get("edition") {
+        None if !required => Ok(edition::Edition::Domestic),
+        Some(Value::String(value)) if value == "domestic" => Ok(edition::Edition::Domestic),
+        Some(Value::String(value)) if value == "international" => {
+            Ok(edition::Edition::International)
+        }
+        _ => Err("版本必须是 domestic 或 international".to_string()),
+    }
+}
+
+fn import_local_request(
+    body: &Value,
+    import: impl FnOnce(edition::Edition) -> Result<Value, String>,
+) -> Result<Value, String> {
+    import(request_edition(body, false)?)
+}
+
+fn settings_config(body: &Value, github: bool) -> Result<Value, String> {
+    let outer = body.as_object().ok_or("配置必须是 JSON 对象")?;
+    let submitted = if let Some(config) = outer.get("config") {
+        if outer.len() != 1 {
+            return Err("config 包装不能混用平铺字段".to_string());
+        }
+        config
+    } else {
+        body
+    };
+    let fields = submitted.as_object().ok_or("config 必须是 JSON 对象")?;
+    for (name, value) in fields {
+        let valid = if github {
+            match name.as_str() {
+                "owner" | "repo" => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "proxy" => value.is_string(),
+                _ => false,
+            }
+        } else {
+            match name.as_str() {
+                "enabled" => value.is_boolean(),
+                "check_interval_minutes" | "cooldown_minutes" => {
+                    value.as_i64().is_some_and(|n| n > 0)
+                }
+                "min_gap_hours" | "min_urgency_hours" | "active_guard_minutes" => {
+                    value.as_i64().is_some_and(|n| n >= 0)
+                }
+                "min_remaining_credits" => {
+                    value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+                }
+                _ => false,
+            }
+        };
+        if !valid {
+            return Err(format!("配置字段无效: {name}"));
+        }
+    }
+    Ok(submitted.clone())
+}
+
+fn update_force(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        query_pairs(query)
+            .iter()
+            .any(|(key, value)| *key == "force" && matches!(*value, "1" | "true"))
+    })
+}
+
+fn update_proxy(query: Option<&str>) -> Result<Option<String>, String> {
+    // Use Axum's form-query decoding so URLSearchParams-encoded URLs (and +) round-trip.
+    let uri: Uri = format!("/?{}", query.unwrap_or(""))
+        .parse()
+        .map_err(|e| format!("更新参数无效: {e}"))?;
+    let axum::extract::Query(params) =
+        axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+            .map_err(|e| format!("更新参数无效: {e}"))?;
+    Ok(params
+        .get("proxy")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
+fn proxy_edition_request(
+    body: &Value,
+) -> Result<(edition::Edition, proxy::Endpoint, Option<Option<String>>), String> {
+    let target = request_edition(body, true)?;
+    let endpoint = serde_json::from_value(body.get("endpoint").cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("配置无效: {e}"))?;
+    // Inspect the Value directly: serde Option<Option<_>> would merge null and missing.
+    let upstream = body
+        .get("upstream_proxy")
+        .map(|value| {
+            if value.is_null() {
+                Ok(None)
+            } else {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Some(s.to_string()))
+                    .ok_or_else(|| "upstream_proxy 必须是非空字符串或 null".to_string())
+            }
+        })
+        .transpose()?;
+    Ok((target, endpoint, upstream))
+}
+
+fn proxy_save_response(
+    result: Result<Vec<(edition::Edition, Result<(), String>)>, String>,
+    running: impl FnOnce() -> bool,
+) -> Response {
+    let outcomes = match result {
+        Ok(outcomes) => outcomes,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let endpoints: Vec<Value> = outcomes
+        .iter()
+        .map(|(edition, outcome)| {
+            json!({
+                "edition": edition.key(),
+                "label": edition.label(),
+                "ok": outcome.is_ok(),
+                "error": outcome.as_ref().err(),
+            })
+        })
+        .collect();
+    json_ok(json!({"ok": true, "running": running(), "endpoints": endpoints}))
+}
+
+async fn api_import_local(Json(body): Json<Value>) -> Response {
+    match import_local_request(&body, account::import_local_for) {
         Ok(acc) => json_ok(json!({ "ok": true, "account": acc })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
@@ -419,6 +565,10 @@ async fn api_oauth_status(Json(body): Json<Value>) -> Response {
 // ---------------------------------------------------------------------------
 
 async fn api_switch(Json(body): Json<Value>) -> Response {
+    let target = match request_edition(&body, false) {
+        Ok(target) => target,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
     let account_id = body
         .get("accountId")
         .and_then(|v| v.as_str())
@@ -459,12 +609,13 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
     });
 
     let result = tokio::task::spawn_blocking(move || {
-        switch::switch_account(
+        switch::switch_account_in_edition(
             Some(&progress),
             &account_id,
             restart,
             share_sessions,
             &copy_ids,
+            target,
         )
     })
     .await;
@@ -581,9 +732,9 @@ async fn api_credit_statistics(RawQuery(query): RawQuery) -> Response {
 
 async fn api_token_statistics(RawQuery(query): RawQuery) -> Response {
     let days = query.as_deref().and_then(|value| {
-        value.split('&').find_map(|part| {
-            part.strip_prefix("days=")?.parse::<i64>().ok()
-        })
+        value
+            .split('&')
+            .find_map(|part| part.strip_prefix("days=")?.parse::<i64>().ok())
     });
     match tokio::task::spawn_blocking(move || token_stats::get_statistics(days)).await {
         Ok(statistics) => json_ok(statistics),
@@ -715,25 +866,24 @@ async fn api_proxy_save(Json(body): Json<Value>) -> Response {
         Ok(c) => c,
         Err(e) => return json_err(format!("配置格式不正确：{e}"), StatusCode::BAD_REQUEST),
     };
-    if let Err(e) = proxy::save_proxy_config(&cfg) {
-        return json_err(e, StatusCode::BAD_REQUEST);
-    }
-    let outcomes: Vec<Value> = proxy::apply_config(&cfg)
-        .iter()
-        .map(|(edition, r)| {
-            json!({
-                "edition": edition.key(),
-                "label": edition.label(),
-                "ok": r.is_ok(),
-                "error": r.as_ref().err(),
-            })
-        })
-        .collect();
-    json_ok(json!({
-        "ok": true,
-        "running": proxy::proxy_running(),
-        "endpoints": outcomes,
-    }))
+    proxy_save_response(
+        proxy::save_and_apply_proxy_config(&cfg),
+        proxy::proxy_running,
+    )
+}
+
+async fn api_proxy_save_edition(Json(body): Json<Value>) -> Response {
+    let (target, endpoint, upstream) = match proxy_edition_request(&body) {
+        Ok(request) => request,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let result = match upstream {
+        None => proxy::save_proxy_edition_config(target, endpoint),
+        Some(upstream) => {
+            proxy::save_proxy_edition_config_with_upstream(target, endpoint, Some(upstream))
+        }
+    };
+    proxy_save_response(result, proxy::proxy_running)
 }
 
 async fn api_proxy_status() -> Response {
@@ -802,7 +952,11 @@ async fn api_rotate_config() -> Response {
 }
 
 async fn api_save_rotate_config(Json(body): Json<Value>) -> Response {
-    match config::save_auto_rotate_config(&body) {
+    let submitted = match settings_config(&body, false) {
+        Ok(config) => config,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match config::save_auto_rotate_config(&submitted) {
         Ok(()) => json_ok(json!({ "ok": true, "config": config::load_auto_rotate_config() })),
         Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST),
     }
@@ -824,8 +978,12 @@ async fn api_rotate_logs() -> Response {
 // 更新
 // ---------------------------------------------------------------------------
 
-async fn api_update_check() -> Response {
-    json_ok(update::update_check(None, false).await)
+async fn api_update_check(RawQuery(query): RawQuery) -> Response {
+    let proxy = match update_proxy(query.as_deref()) {
+        Ok(proxy) => proxy,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    json_ok(update::update_check(proxy.as_deref(), update_force(query.as_deref())).await)
 }
 
 async fn api_update_config() -> Response {
@@ -833,7 +991,11 @@ async fn api_update_config() -> Response {
 }
 
 async fn api_save_update_config(Json(body): Json<Value>) -> Response {
-    match update::save_github_config(&body) {
+    let submitted = match settings_config(&body, true) {
+        Ok(config) => config,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match update::save_github_config(&submitted) {
         Ok(()) => json_ok(json!({ "ok": true, "config": update::load_github_config() })),
         Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST),
     }
@@ -849,9 +1011,9 @@ async fn api_save_update_config(Json(body): Json<Value>) -> Response {
 
 async fn api_update_guard_status() -> Response {
     match tokio::task::spawn_blocking(update_guard::status).await {
-        Ok(s) => json_ok(
-            serde_json::to_value(s).unwrap_or_else(|e| json!({ "error": e.to_string() })),
-        ),
+        Ok(s) => {
+            json_ok(serde_json::to_value(s).unwrap_or_else(|e| json!({ "error": e.to_string() })))
+        }
         Err(e) => json_err(
             format!("读取更新防护状态异常：{e}"),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -860,7 +1022,10 @@ async fn api_update_guard_status() -> Response {
 }
 
 async fn api_update_guard_set(Json(body): Json<Value>) -> Response {
-    let disabled = body.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let disabled = body
+        .get("disabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let clear = body
         .get("clearCache")
         .and_then(|v| v.as_bool())
@@ -887,10 +1052,7 @@ async fn api_update_guard_clear_cache() -> Response {
 }
 
 async fn api_update_guard_set_frozen(Json(body): Json<Value>) -> Response {
-    let freeze = body
-        .get("freeze")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let freeze = body.get("freeze").and_then(|v| v.as_bool()).unwrap_or(true);
     match tokio::task::spawn_blocking(move || update_guard::set_cache_frozen(freeze)).await {
         Ok(Ok(v)) => json_ok(v),
         Ok(Err(e)) => json_err(e, StatusCode::BAD_REQUEST),
@@ -949,8 +1111,185 @@ async fn static_handler(uri: Uri) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::checkin_status_item;
+    use super::*;
     use serde_json::json;
+
+    #[test]
+    fn web_contract_import_uses_the_requested_edition() {
+        let imported = import_local_request(&json!({"edition": "international"}), |target| {
+            Ok(json!({"edition": target.key()}))
+        })
+        .unwrap();
+        assert_eq!(imported["edition"], "international");
+        assert_eq!(
+            request_edition(&json!({}), false).unwrap(),
+            edition::Edition::Domestic
+        );
+        for invalid in [
+            json!({"edition": "typo"}),
+            json!({"edition": null}),
+            json!({"edition": 7}),
+        ] {
+            let result =
+                import_local_request(&invalid, |_| panic!("invalid requests must not import"));
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn web_contract_switch_and_proxy_reject_unknown_editions() {
+        assert_eq!(
+            request_edition(&json!({"edition": "international"}), false).unwrap(),
+            edition::Edition::International
+        );
+        for invalid in [
+            json!({}),
+            json!({"edition": "DOMESTIC"}),
+            json!({"edition": ""}),
+            json!({"edition": false}),
+        ] {
+            assert!(request_edition(&invalid, true).is_err());
+        }
+    }
+
+    #[test]
+    fn web_contract_settings_accept_flat_and_wrapped_configs() {
+        let rotate =
+            json!({"enabled": true, "check_interval_minutes": 5, "min_remaining_credits": 2.5});
+        let github = json!({"owner": "example", "repo": "demo", "proxy": ""});
+        for (config, github_kind) in [(rotate, false), (github, true)] {
+            assert_eq!(settings_config(&config, github_kind).unwrap(), config);
+            assert_eq!(
+                settings_config(&json!({"config": config}), github_kind).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn web_contract_settings_reject_malformed_fields_before_saving() {
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!({"config": "bad"}),
+            json!({"config": {}, "enabled": true}),
+            json!({"enabled": "yes"}),
+            json!({"unknown": 1}),
+            json!({"check_interval_minutes": -1}),
+            json!({"cooldown_minutes": 2.5}),
+        ] {
+            assert!(
+                settings_config(&invalid, false).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        for invalid in [
+            json!({"owner": 1}),
+            json!({"repo": " "}),
+            json!({"proxy": false}),
+            json!({"secret": "ignored"}),
+        ] {
+            assert!(
+                settings_config(&invalid, true).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_contract_manual_update_force_does_not_use_the_cached_path() {
+        assert_eq!(update_proxy(None).unwrap(), None);
+        assert_eq!(update_proxy(Some("proxy=%20%20")).unwrap(), None);
+        assert_eq!(
+            update_proxy(Some(
+                "proxy=http%3A%2F%2Fuser%3Apass%2Bword%40127.0.0.1%3A7890&force=1"
+            ))
+            .unwrap(),
+            Some("http://user:pass+word@127.0.0.1:7890".to_string())
+        );
+        assert!(update_force(Some("force=1")));
+        assert!(update_force(Some("unused=1&force=true")));
+        for query in [
+            None,
+            Some("force=0"),
+            Some("force=false"),
+            Some("force=anything"),
+        ] {
+            assert!(!update_force(query));
+        }
+    }
+
+    #[test]
+    fn web_contract_proxy_edition_preserves_missing_null_and_string_upstream_patch() {
+        for (patch, expected) in [
+            (None, None),
+            (Some(Value::Null), Some(None)),
+            (
+                Some(json!("http://127.0.0.1:7890")),
+                Some(Some("http://127.0.0.1:7890".to_string())),
+            ),
+        ] {
+            let mut body = json!({"edition": "international", "endpoint": {"enabled": true, "listen": "127.0.0.1:18000"}});
+            if let Some(patch) = patch {
+                body["upstream_proxy"] = patch;
+            }
+            let (target, endpoint, upstream) = proxy_edition_request(&body).unwrap();
+            assert_eq!(target, edition::Edition::International);
+            assert!(endpoint.enabled);
+            assert_eq!(endpoint.listen, "127.0.0.1:18000");
+            assert_eq!(upstream, expected);
+        }
+        for invalid in [
+            json!({"edition": "unknown", "endpoint": {}}),
+            json!({"edition": "domestic"}),
+            json!({"edition": "domestic", "endpoint": {"enabled": "yes"}}),
+            json!({"edition": "domestic", "endpoint": {}, "upstream_proxy": " "}),
+            json!({"edition": "domestic", "endpoint": {}, "upstream_proxy": false}),
+        ] {
+            assert!(
+                proxy_edition_request(&invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_contract_proxy_save_reports_only_applied_editions_and_failures_are_not_success() {
+        let response =
+            proxy_save_response(Ok(vec![(edition::Edition::International, Ok(()))]), || true);
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["running"], true);
+        let endpoints = body["endpoints"]
+            .as_array()
+            .expect("return endpoint outcomes");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0]["edition"], "international");
+        assert_eq!(endpoints[0]["ok"], true);
+
+        let failed = proxy_save_response(
+            Err("synthetic validation/persistence failure".into()),
+            || panic!("do not inspect live state on a rejected save"),
+        );
+        assert!(!failed.status().is_success());
+        let apply_failed = proxy_save_response(
+            Ok(vec![(
+                edition::Edition::Domestic,
+                Err("synthetic apply failure".into()),
+            )]),
+            || false,
+        );
+        let bytes = axum::body::to_bytes(apply_failed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["endpoints"][0]["ok"], false);
+        assert_eq!(body["endpoints"][0]["error"], "synthetic apply failure");
+    }
 
     #[test]
     fn web_checkin_status_keeps_account_identity() {
