@@ -47,6 +47,13 @@ pub(crate) fn cleanup_backup_with(
     }
 }
 
+/// Fail closed before any Windows recycling effects until a recycle-only contract is verified.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_recycle_admission() -> Result<(), String> {
+    Err("当前 Windows 回收清理无法保证安全回收，已拒绝该操作；未执行永久删除，备份已保留。"
+        .to_string())
+}
+
 #[derive(Debug)]
 pub(crate) struct RestoreFailure {
     pub message: String,
@@ -239,6 +246,53 @@ mod tests {
         );
         assert_eq!(result.unwrap(), CleanupOutcome::Recycled);
         assert_eq!(permanent_calls.get(), 0);
+    }
+
+    #[test]
+    fn unverified_windows_recycle_is_rejected_before_shell_invocation() {
+        let shell_calls = Cell::new(0);
+        let result = windows_recycle_admission().map(|()| {
+            // Even a shell operation reporting success must never be reached.
+            shell_calls.set(shell_calls.get() + 1);
+        });
+
+        assert_eq!(
+            shell_calls.get(),
+            0,
+            "an unverified shell recycler must not get a chance to delete"
+        );
+        let error = result.expect_err("unverified Windows recycling must fail closed");
+        assert!(error.contains("无法保证安全回收"), "{error}");
+        assert!(error.contains("未执行永久删除"), "{error}");
+        assert!(error.contains("备份已保留"), "{error}");
+    }
+
+    #[test]
+    fn blocked_windows_recycle_never_reaches_shell_or_permanent_delete() {
+        let shell_called = Cell::new(false);
+        let permanent_called = Cell::new(false);
+        let result = cleanup_backup_with(
+            false,
+            || {
+                windows_recycle_admission().map(|()| {
+                    shell_called.set(true);
+                })
+            },
+            || {
+                permanent_called.set(true);
+                Ok((1, 2, 0))
+            },
+        );
+
+        assert!(
+            !shell_called.get(),
+            "cleanup must reject the unsafe recycler before invoking it"
+        );
+        assert!(!permanent_called.get());
+        let error = result.expect_err("blocked recycling must not report cleanup success");
+        assert!(error.contains("无法保证安全回收"), "{error}");
+        assert!(error.contains("未执行永久删除"), "{error}");
+        assert!(error.contains("备份已保留"), "{error}");
     }
 
     #[test]

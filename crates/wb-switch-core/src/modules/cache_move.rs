@@ -1286,72 +1286,11 @@ fn rollback_inner(progress: Option<&dyn Fn(Progress)>) -> Result<Value, String> 
 
 // ---------------------------------------------------------------- 回收站
 
-/// `SHFILEOPSTRUCTW`。`#[repr(C)]` 在 x64/x86 上都对得上 Win32 的布局。
+/// 暂停 Windows 回收清理：未验证底层 API 在不可回收时绝不永久删除。
+/// 不调用 shell，也不以“允许撤销”代替严格的只回收保证；备份保留并明确报错。
 #[cfg(windows)]
-#[repr(C)]
-struct ShFileOpStructW {
-    hwnd: *mut core::ffi::c_void,
-    w_func: u32,
-    p_from: *const u16,
-    p_to: *const u16,
-    f_flags: u16,
-    f_any_operations_aborted: i32,
-    h_name_mappings: *mut core::ffi::c_void,
-    lpsz_progress_title: *const u16,
-}
-
-#[cfg(windows)]
-#[link(name = "shell32")]
-extern "system" {
-    fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
-}
-
-/// 把整棵目录丢进回收站。
-///
-/// **为什么要绕这一下**：实测这台机器删一个文件要 **21.6 ms**（而遍历一个条目只要
-/// 0.47 ms）—— 25 万个的备份按条删要**一个半小时**，用户看着就是卡死了。
-/// `SHFileOperation` 把整个目录当一个对象处理，同卷内就是一次移动，毫秒级完成；
-/// 顺带还给了「删错了能从回收站还原」的退路。
-/// 代价是空间要**清空回收站之后**才真正释放，所以调用方必须把这句话告诉用户。
-#[cfg(windows)]
-fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const FO_DELETE: u32 = 3;
-    const FOF_SILENT: u16 = 0x0004;
-    const FOF_NOCONFIRMATION: u16 = 0x0010;
-    const FOF_ALLOWUNDO: u16 = 0x0040;
-    const FOF_NOCONFIRMMKDIR: u16 = 0x0200;
-    const FOF_NOERRORUI: u16 = 0x0400;
-
-    // pFrom 要的是「\0 分隔 + 末尾再来一个 \0 收尾」的宽字符串；单条路径就是双 \0 结尾。
-    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
-    from.push(0);
-    from.push(0);
-
-    let mut op = ShFileOpStructW {
-        hwnd: std::ptr::null_mut(),
-        w_func: FO_DELETE,
-        p_from: from.as_ptr(),
-        p_to: std::ptr::null(),
-        f_flags: FOF_SILENT
-            | FOF_NOCONFIRMATION
-            | FOF_ALLOWUNDO
-            | FOF_NOCONFIRMMKDIR
-            | FOF_NOERRORUI,
-        f_any_operations_aborted: 0,
-        h_name_mappings: std::ptr::null_mut(),
-        lpsz_progress_title: std::ptr::null(),
-    };
-
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 {
-        return Err(format!("移入回收站失败（SHFileOperation 返回 {rc}）"));
-    }
-    if op.f_any_operations_aborted != 0 {
-        return Err("移入回收站被中断".to_string());
-    }
-    Ok(())
+fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
+    safety::windows_recycle_admission()
 }
 
 /// 清掉只读属性。
@@ -1676,11 +1615,8 @@ pub fn list_backups() -> Vec<Value> {
 }
 
 /// 删除备份目录。只接受显式传入的、通过安全校验的路径。
-/// `permanent = false`：只尝试「整目录丢回收站」，失败保留剩余备份并报错。
+/// `permanent = false`：当前无法保证 Windows 只回收不永久删除，安全拒绝并保留备份。
 /// `permanent = true`：只有用户明确选择才逐条永久删除，绝不从回收站失败自动降级。
-///
-/// 永久删除不走 shell 快路径：`SHFileOperation` 不支持超过 MAX_PATH(260) 的路径。
-/// 回收站遇到长路径失败时必须报错，不能扩大用户授权为不可恢复的删除。
 pub fn cleanup(
     paths: &[String],
     permanent: bool,
@@ -2015,22 +1951,6 @@ mod tests {
             root.display()
         );
         assert!(!root.exists(), "应当删干净");
-    }
-
-    /// 真机验证回收站快路径：`WB_CM_DELETE_DIR` 指的目录应当被**秒级**移入回收站。
-    /// 移进去的东西可以在回收站里还原，不会真的丢。
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "手动执行：需要环境变量 WB_CM_DELETE_DIR"]
-    fn recycle_tree_from_env() {
-        let raw = std::env::var("WB_CM_DELETE_DIR").expect("需要环境变量 WB_CM_DELETE_DIR");
-        let root = PathBuf::from(raw);
-        assert!(root.is_dir(), "{} 不是目录", root.display());
-
-        let t0 = std::time::Instant::now();
-        move_to_recycle_bin(&root).expect("移入回收站失败");
-        println!("✓ 移入回收站用时 {:?} —— {}", t0.elapsed(), root.display());
-        assert!(!root.exists(), "原路径应当已经消失");
     }
 
     /// 反证用：老写法 `std::fs::remove_dir_all` 在同一棵树上到底行不行。
