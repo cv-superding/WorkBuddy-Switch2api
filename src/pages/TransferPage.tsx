@@ -942,11 +942,14 @@ export default function TransferPage() {
         {title}
         <Alert>
           <AlertDescription>
-            {t("迁移需要在")} <span className="font-medium">{t("桌面应用")}</span> 里使用 —— 打包和导入都要通过系统文件对话框选择迁移包的位置，
-            浏览器做不到。请在另一台机器上装好桌面端，从「迁移」页导出 / 导入。
-            <br />
-            {t("只是想在")}<span className="font-medium">{t("同一台机器的两个账号之间")}</span>共享会话？那不需要迁移包，
-            用账号管理里的「共享会话」即可（不产生副本）。
+            <p>
+              {t("迁移需要在")} <span className="font-medium">{t("桌面应用")}</span> 里使用 —— 打包和导入都要通过系统文件对话框选择迁移包的位置，
+              浏览器做不到。请在另一台机器上装好桌面端，从「迁移」页导出 / 导入。
+            </p>
+            <p>
+              {t("只是想在")}<span className="font-medium">{t("同一台机器的两个账号之间")}</span>共享会话？那不需要迁移包，
+              用账号管理里的「共享会话」即可（不产生副本）。
+            </p>
           </AlertDescription>
         </Alert>
       </div>
