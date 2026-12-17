@@ -865,61 +865,60 @@ fn config_path() -> std::path::PathBuf {
 
 /// 读配置。**能识别并自动迁移 v1 的扁平格式**。
 pub fn load_proxy_config() -> ProxyConfig {
-    proxy_config::locked(|| load_proxy_config_unlocked(true))
+    proxy_config::locked(|| {
+        load_proxy_config_unlocked(&config_path(), true, |path| std::fs::read_to_string(path))
+            .unwrap_or_else(|err| {
+                eprintln!("[反代] {err}，使用默认配置");
+                ProxyConfig::default().resolved()
+            })
+    })
 }
 
-fn load_proxy_config_unlocked(migrate: bool) -> ProxyConfig {
-    let path = config_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ProxyConfig::default().resolved();
-    };
-    let value: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("[反代] {path:?} 解析失败({err})，使用默认配置");
-            return ProxyConfig::default().resolved();
+/// Call under the shared configuration lock. Only a missing file is a first-run default.
+fn load_proxy_config_unlocked(
+    path: &std::path::Path,
+    migrate: bool,
+    read: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
+) -> Result<ProxyConfig, String> {
+    let text = match read(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProxyConfig::default().resolved());
         }
+        Err(err) => return Err(format!("{path:?} 读取失败: {err}")),
     };
-
-    let has_endpoints = value.get("domestic").is_some() || value.get("international").is_some();
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("{path:?} 解析失败: {err}"))?;
+    let object = value.as_object()
+        .ok_or_else(|| format!("{path:?} 结构不对: 配置必须是 JSON 对象"))?;
+    let has_endpoints = object.contains_key("domestic") || object.contains_key("international");
 
     // 现行结构：两个入口，各自的 `accounts` 在入口内部（顶层没有 `accounts`）。
-    if has_endpoints && value.get("accounts").is_none() {
-        return match serde_json::from_value::<ProxyConfig>(value) {
-            Ok(cfg) => cfg.resolved(),
-            Err(err) => {
-                eprintln!("[反代] {path:?} 结构不对({err})，使用默认配置");
-                ProxyConfig::default().resolved()
-            }
-        };
+    if has_endpoints && !object.contains_key("accounts") {
+        return serde_json::from_value::<ProxyConfig>(value)
+            .map(ProxyConfig::resolved)
+            .map_err(|err| format!("{path:?} 结构不对: {err}"));
+    }
+
+    // Serde defaults must not turn an empty or unrelated document into a legacy config.
+    if !has_endpoints && !["enabled", "listen", "api_key", "accounts"].iter()
+        .any(|key| object.contains_key(*key)) {
+        return Err(format!("{path:?} 无法识别配置结构"));
     }
 
     // 需要迁移：v2（两个入口 + 顶层共用名单）或 v1（完全扁平）。
-    let migrated = if has_endpoints {
-        serde_json::from_value::<V2Config>(value)
-            .map(ProxyConfig::from_v2)
-            .map_err(|e| e.to_string())
+    let cfg = if has_endpoints {
+        serde_json::from_value::<V2Config>(value).map(ProxyConfig::from_v2)
     } else {
-        serde_json::from_value::<LegacyConfig>(value)
-            .map(ProxyConfig::from_legacy)
-            .map_err(|e| e.to_string())
-    };
+        serde_json::from_value::<LegacyConfig>(value).map(ProxyConfig::from_legacy)
+    }.map_err(|err| format!("{path:?} 旧版配置迁移失败: {err}"))?;
 
-    match migrated {
-        Ok(cfg) => {
-            eprintln!("[反代] 检测到旧版配置，已迁移为「国内版 / 国际版」两个独立入口");
-            if migrate {
-                if let Err(e) = write_proxy_config(&cfg) {
-                    eprintln!("[反代] 迁移结果写回失败：{e}");
-                }
-            }
-            cfg
-        }
-        Err(err) => {
-            eprintln!("[反代] {path:?} 无法识别({err})，使用默认配置");
-            ProxyConfig::default().resolved()
-        }
+    if migrate {
+        write_proxy_config_at(path, &cfg)
+            .map_err(|err| format!("{path:?} 迁移结果写回失败: {err}"))?;
     }
+    eprintln!("[反代] 检测到旧版配置，已迁移为「国内版 / 国际版」两个独立入口");
+    Ok(cfg)
 }
 
 fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
@@ -933,13 +932,20 @@ fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
 
 /// Legacy full-config persistence remains available, sharing the same lock as edition patches.
 pub fn save_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
-    let cfg = validated_config(cfg)?;
-    proxy_config::locked(|| write_proxy_config(&cfg))
+    save_proxy_config_at(&config_path(), cfg, |_| ())
 }
 
 pub fn save_and_apply_proxy_config(cfg: &ProxyConfig) -> Result<Vec<(Edition, Result<(), String>)>, String> {
+    save_proxy_config_at(&config_path(), cfg, apply_config_unlocked)
+}
+
+fn save_proxy_config_at<R>(
+    path: &std::path::Path,
+    cfg: &ProxyConfig,
+    apply: impl FnOnce(&ProxyConfig) -> R,
+) -> Result<R, String> {
     let cfg = validated_config(cfg)?;
-    proxy_config::update(|| Ok(cfg), |_| Ok(()), write_proxy_config, apply_config_unlocked)
+    proxy_config::update(|| Ok(cfg), |_| Ok(()), |cfg| write_proxy_config_at(path, cfg), apply)
 }
 
 pub fn save_proxy_edition_config(edition: Edition, endpoint: Endpoint) -> Result<Vec<(Edition, Result<(), String>)>, String> {
@@ -949,30 +955,44 @@ pub fn save_proxy_edition_config(edition: Edition, endpoint: Endpoint) -> Result
 /// Omitted shared proxy preserves its latest value; Some(None) explicitly selects direct access.
 pub fn save_proxy_edition_config_with_upstream(
     edition: Edition,
-    mut endpoint: Endpoint,
+    endpoint: Endpoint,
     upstream_proxy: Option<Option<String>>,
 ) -> Result<Vec<(Edition, Result<(), String>)>, String> {
+    save_proxy_edition_config_at(
+        &config_path(), edition, endpoint, upstream_proxy,
+        |path| std::fs::read_to_string(path),
+        |cfg| vec![(edition, apply_endpoint(cfg, edition))],
+    )
+}
+
+fn save_proxy_edition_config_at<R>(
+    path: &std::path::Path,
+    edition: Edition,
+    mut endpoint: Endpoint,
+    upstream_proxy: Option<Option<String>>,
+    read: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
+    apply: impl FnOnce(&ProxyConfig) -> R,
+) -> Result<R, String> {
     // Validate before even reading/migrating configuration: invalid input has no disk/runtime effects.
     endpoint.listen = proxy_config::normalize_listen(&endpoint.listen, default_listen_of(edition))?;
     proxy_config::update(
-        || Ok(load_proxy_config_unlocked(false)),
+        || load_proxy_config_unlocked(path, false, read),
         |cfg| {
             *cfg.endpoint_mut(edition) = endpoint;
             if let Some(upstream) = upstream_proxy { cfg.upstream_proxy = upstream; }
             Ok(())
         },
-        write_proxy_config,
-        |cfg| vec![(edition, apply_endpoint(cfg, edition))],
+        |cfg| write_proxy_config_at(path, cfg),
+        apply,
     )
 }
 
-fn write_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
-    let path = config_path();
+fn write_proxy_config_at(path: &std::path::Path, cfg: &ProxyConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------- 账号池
@@ -4731,6 +4751,245 @@ pub fn restart_proxy_server() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod config_loader_regressions {
+        use super::*;
+        use std::{fs, io, path::{Path, PathBuf}};
+
+        const V1: &str = r#"{"enabled":true,"listen":"127.0.0.1:9999","api_key":"legacy-cn","accounts":["legacy-user"]}"#;
+        const V2: &str = r#"{"domestic":{"enabled":true,"api_key":"v2-cn"},"international":{"enabled":true,"api_key":"v2-intl"},"accounts":["shared-user"]}"#;
+        const V3: &str = r#"{
+            "domestic":{"enabled":true,"listen":"127.0.0.1:8863","api_key":"keep-cn","api_keys":[],"accounts":["cn-user"],"extra_models":[],"aliases":{},"min_credits":0.0},
+            "international":{"enabled":true,"listen":"127.0.0.1:8864","api_key":"keep-intl","api_keys":[{"key":"extra-intl","note":"fixture","models":["model-*"]}],"accounts":["intl-user"],"extra_models":["model-extra"],"aliases":{"alias":"model-extra"},"min_credits":12.5},
+            "upstream_proxy":"http://127.0.0.1:7897"
+        }"#;
+
+        struct Fixture {
+            dir: PathBuf,
+            path: PathBuf,
+        }
+
+        impl Fixture {
+            fn new(contents: Option<&[u8]>) -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "wb-proxy-loader-test-{}-{}", std::process::id(), uuid::Uuid::new_v4()
+                ));
+                fs::create_dir(&dir).unwrap();
+                let path = dir.join("proxy.json");
+                if let Some(contents) = contents { fs::write(&path, contents).unwrap(); }
+                Self { dir, path }
+            }
+
+            fn applied(&self) -> PathBuf { self.dir.join("applied") }
+
+            fn patch(
+                &self,
+                edition: Edition,
+                upstream: Option<Option<String>>,
+                read: impl FnOnce(&Path) -> io::Result<String>,
+            ) -> Result<(), String> {
+                save_proxy_edition_config_at(
+                    &self.path,
+                    edition,
+                    Endpoint {
+                        enabled: true,
+                        listen: " 127.0.0.1:8873 ".to_string(),
+                        api_key: "patched-key".to_string(),
+                        accounts: vec!["patched-user".to_string()],
+                        ..Endpoint::default()
+                    },
+                    upstream,
+                    read,
+                    |cfg| {
+                        let persisted: Value = serde_json::from_slice(&fs::read(&self.path).unwrap()).unwrap();
+                        assert_eq!(persisted, serde_json::to_value(cfg).unwrap(), "persist before apply");
+                        // Replace only the external runtime boundary: never open a listener or read accounts.
+                        fs::write(self.applied(), edition.key()).unwrap();
+                    },
+                )
+            }
+
+            fn assert_rejected(&self, original: &[u8], result: Result<(), String>) {
+                let after = fs::read(&self.path).unwrap();
+                let applied = self.applied().exists();
+                assert!(result.is_err(), "loader must abort the patch; bytes_unchanged={}, applied={applied}", after == original);
+                assert_eq!(after, original, "a loader failure must not overwrite either edition or shared upstream");
+                assert!(!applied, "a loader failure must not reach apply");
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+        }
+
+        #[test]
+        fn invalid_json_blocks_patch_without_writing_or_applying() {
+            let original = &V3.as_bytes()[..V3.len() - 1];
+            let fixture = Fixture::new(Some(original));
+            let result = fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path));
+            fixture.assert_rejected(original, result);
+        }
+
+        #[test]
+        fn wrong_schema_cannot_overwrite_the_other_edition_or_shared_upstream() {
+            let original = V3.replacen("\"enabled\":true", "\"enabled\":\"not-a-bool\"", 1);
+            let fixture = Fixture::new(Some(original.as_bytes()));
+            let result = fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path));
+            fixture.assert_rejected(original.as_bytes(), result);
+        }
+
+        #[test]
+        fn unrecognized_documents_are_not_default_first_run_configs() {
+            for original in ["null", "[]", "{}", r#"{"unrelated":true}"#] {
+                let fixture = Fixture::new(Some(original.as_bytes()));
+                let result = fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path));
+                fixture.assert_rejected(original.as_bytes(), result);
+            }
+        }
+
+        #[test]
+        fn invalid_legacy_and_v2_migrations_cannot_write_or_apply() {
+            for original in [
+                r#"{"enabled":true,"accounts":"not-an-array"}"#,
+                r#"{"domestic":{"enabled":true},"international":{"enabled":"bad","api_key":"keep-intl"},"accounts":["shared-user"]}"#,
+            ] {
+                let fixture = Fixture::new(Some(original.as_bytes()));
+                let result = fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path));
+                fixture.assert_rejected(original.as_bytes(), result);
+            }
+        }
+
+        #[test]
+        fn read_errors_are_not_first_run_not_found() {
+            for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+                let fixture = Fixture::new(Some(V3.as_bytes()));
+                let result = fixture.patch(Edition::Domestic, None, |path| {
+                    assert_eq!(path, fixture.path.as_path());
+                    Err(io::Error::new(kind, "simulated config read failure"))
+                });
+                fixture.assert_rejected(V3.as_bytes(), result);
+            }
+        }
+
+        #[test]
+        fn invalid_utf8_is_a_read_error_not_an_empty_config() {
+            let original = b"\xff\xfe";
+            let fixture = Fixture::new(Some(original));
+            let result = fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path));
+            fixture.assert_rejected(original, result);
+        }
+
+        #[test]
+        fn not_found_creates_and_persists_before_applying() {
+            let fixture = Fixture::new(None);
+            fixture.patch(Edition::Domestic, None, |path| fs::read_to_string(path)).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&fixture.path).unwrap()).unwrap();
+            assert_eq!(saved["domestic"]["listen"], "127.0.0.1:8873");
+            assert_eq!(saved["domestic"]["api_key"], "patched-key");
+            assert_eq!(saved["domestic"]["accounts"], json!(["patched-user"]));
+            assert_eq!(saved["international"]["enabled"], false);
+            assert_eq!(saved["international"]["listen"], "127.0.0.1:7864");
+            assert_eq!(saved["international"]["accounts"], json!([]));
+            assert!(saved.get("upstream_proxy").is_none());
+            assert_eq!(fs::read_to_string(fixture.applied()).unwrap(), "domestic");
+        }
+
+        #[test]
+        fn legacy_v2_and_v3_fixtures_load_and_migrate_on_real_paths() {
+            for (text, cn_key, intl_key, cn_users, intl_users) in [
+                (V1, "legacy-cn", "", json!(["legacy-user"]), json!([])),
+                (V2, "v2-cn", "v2-intl", json!(["shared-user"]), json!(["shared-user"])),
+                (V3, "keep-cn", "keep-intl", json!(["cn-user"]), json!(["intl-user"])),
+            ] {
+                let fixture = Fixture::new(Some(text.as_bytes()));
+                let cfg = proxy_config::locked(|| load_proxy_config_unlocked(
+                    &fixture.path, false, |path| fs::read_to_string(path)
+                )).unwrap();
+                assert_eq!(cfg.domestic.api_key, cn_key);
+                assert_eq!(cfg.international.api_key, intl_key);
+                assert_eq!(serde_json::to_value(&cfg.domestic.accounts).unwrap(), cn_users);
+                assert_eq!(serde_json::to_value(&cfg.international.accounts).unwrap(), intl_users);
+                assert_eq!(fs::read(&fixture.path).unwrap(), text.as_bytes(), "transaction read must not migrate on disk");
+                proxy_config::locked(|| load_proxy_config_unlocked(
+                    &fixture.path, true, |path| fs::read_to_string(path)
+                )).unwrap();
+                let migrated_bytes = fs::read(&fixture.path).unwrap();
+                let migrated: Value = serde_json::from_slice(&migrated_bytes).unwrap();
+                assert!(migrated.get("accounts").is_none());
+                assert_eq!(migrated["domestic"]["accounts"], cn_users);
+                assert_eq!(migrated["international"]["accounts"], intl_users);
+                proxy_config::locked(|| load_proxy_config_unlocked(
+                    &fixture.path, true, |path| fs::read_to_string(path)
+                )).unwrap();
+                assert_eq!(fs::read(&fixture.path).unwrap(), migrated_bytes, "migration must be idempotent");
+                if text == V3 {
+                    assert_eq!(migrated["upstream_proxy"], "http://127.0.0.1:7897");
+                    assert_eq!(migrated_bytes, text.as_bytes(), "v3 needs no migration write");
+                }
+            }
+        }
+
+        #[test]
+        fn successful_patch_preserves_other_edition_and_omitted_upstream() {
+            let original: Value = serde_json::from_str(V3).unwrap();
+            for edition in Edition::ALL {
+                let fixture = Fixture::new(Some(V3.as_bytes()));
+                fixture.patch(edition, None, |path| fs::read_to_string(path)).unwrap();
+                let saved: Value = serde_json::from_slice(&fs::read(&fixture.path).unwrap()).unwrap();
+                let other = if edition == Edition::Domestic { "international" } else { "domestic" };
+                assert_eq!(saved[other], original[other]);
+                assert_eq!(saved["upstream_proxy"], "http://127.0.0.1:7897");
+                assert_eq!(saved[edition.key()]["api_key"], "patched-key");
+                assert_eq!(fs::read_to_string(fixture.applied()).unwrap(), edition.key());
+            }
+        }
+
+        #[test]
+        fn explicit_shared_proxy_patch_still_supports_set_and_clear() {
+            let original: Value = serde_json::from_str(V3).unwrap();
+            for upstream in [None, Some("http://127.0.0.1:7898".to_string())] {
+                let fixture = Fixture::new(Some(V3.as_bytes()));
+                fixture.patch(Edition::Domestic, Some(upstream.clone()), |path| fs::read_to_string(path)).unwrap();
+                let saved: Value = serde_json::from_slice(&fs::read(&fixture.path).unwrap()).unwrap();
+                assert_eq!(saved["international"], original["international"]);
+                assert_eq!(saved.get("upstream_proxy").and_then(Value::as_str), upstream.as_deref());
+            }
+        }
+
+        #[test]
+        fn full_save_remains_an_explicit_replacement_of_a_corrupt_base() {
+            let fixture = Fixture::new(Some(b"invalid old JSON"));
+            let cfg: ProxyConfig = serde_json::from_str(V3).unwrap();
+            save_proxy_config_at(&fixture.path, &cfg, |saved| {
+                let persisted: Value = serde_json::from_slice(&fs::read(&fixture.path).unwrap()).unwrap();
+                assert_eq!(persisted, serde_json::to_value(saved).unwrap());
+                fs::write(fixture.applied(), "full").unwrap();
+            }).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&fixture.path).unwrap()).unwrap();
+            assert_eq!(saved, serde_json::from_str::<Value>(V3).unwrap());
+            assert_eq!(fs::read_to_string(fixture.applied()).unwrap(), "full");
+        }
+
+        #[test]
+        fn migration_write_errors_are_returned_instead_of_accepted() {
+            let fixture = Fixture::new(Some(V1.as_bytes()));
+            let blocked_destination = fixture.dir.join("directory-not-a-config-file");
+            fs::create_dir(&blocked_destination).unwrap();
+            let sentinel = blocked_destination.join("keep");
+            fs::write(&sentinel, "unchanged").unwrap();
+            // Real serde migration and real failed filesystem write; inject only the read boundary.
+            let result = proxy_config::locked(|| load_proxy_config_unlocked(
+                &blocked_destination, true, |path| {
+                    assert_eq!(path, blocked_destination.as_path());
+                    fs::read_to_string(&fixture.path)
+                },
+            ));
+            assert!(result.is_err(), "a failed migration write must be reported to the caller");
+            assert_eq!(fs::read(&fixture.path).unwrap(), V1.as_bytes());
+            assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
+            assert!(!fixture.applied().exists());
+        }
+    }
 
     /// 60004 的双层转义 JSON 必须能解析出重置时刻 —— 这是「按重置时间
     /// 暂停账号」而不是「120 秒后回池再 429」的依据。
