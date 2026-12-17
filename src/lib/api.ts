@@ -936,8 +936,8 @@ export function cacheMoveBackups(): Promise<{ backups: CacheBackupItem[] }> {
 /**
  * 删除选中的备份目录。
  *
- * `permanent = false`（默认）：整份移入回收站，删错了还能还原，空间要清空回收站才释放。
- * `permanent = true`：不经过回收站，直接永久删除。
+ * `permanent = false`（默认）：请求回收；当前 Windows 实现为安全起见拒绝该操作并保留备份，绝不自动永久删除。
+ * `permanent = true`：仅在用户明确确认后使用，不经过回收站，直接永久删除。
  */
 export function cacheMoveCleanup(
   paths: string[],

@@ -152,8 +152,9 @@ export default function CacheMovePage() {
   // `?confirm=1`：直接展开确认弹窗（截图 / 演示用）。
   const [confirmOpen, setConfirmOpen] = useState(params.get("confirm") === "1");
   const [cleanupOpen, setCleanupOpen] = useState(false);
-  /** 删除方式：进回收站（可还原）还是直接永久删掉。 */
-  const [cleanupMode, setCleanupMode] = useState<"recycle" | "permanent">("recycle");
+  const [cleanupPaths, setCleanupPaths] = useState<string[]>([]);
+  // Only an explicit permanent-delete choice can authorize the confirmation handler.
+  const cleanupRequest = useRef<string[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   /** 正在删备份（几十万个小文件要几十秒，必须给进度）。 */
@@ -429,8 +430,23 @@ export default function CacheMovePage() {
     }
   }
 
-  async function doCleanup() {
+  function changeCleanupOpen(open: boolean) {
+    if (!open) cleanupRequest.current = null;
+    setCleanupOpen(open);
+  }
+
+  function requestPermanentCleanup() {
     if (operation.current || demo || selected.length === 0) return;
+    const paths = [...selected];
+    cleanupRequest.current = paths;
+    setCleanupPaths(paths);
+    setCleanupOpen(true);
+  }
+
+  async function doCleanup() {
+    const paths = cleanupPaths;
+    if (operation.current || demo || !paths.length || cleanupRequest.current !== paths) return;
+    cleanupRequest.current = null;
     operation.current = true;
     planRequest.current++;
     verifyRequest.current++;
@@ -440,20 +456,16 @@ export default function CacheMovePage() {
     setProgress(null);
     setCleanupLogs([]);
     try {
-      const permanent = cleanupMode === "permanent";
-      const r = await api.cacheMoveCleanup(selected, permanent);
+      const r = await api.cacheMoveCleanup(paths, true);
       setCleanupLogs(r.logs);
       const okCount = r.removed.length;
       if (okCount) {
         toast.success(
-          permanent ? t("已彻底删除 {p0} 个备份", { p0: (okCount) }) : t("{p0} 个备份已移入回收站", { p0: (okCount) }),
+          t("已彻底删除 {p0} 个备份", { p0: (okCount) }),
           {
-            description:
-              !permanent && r.removed.length === selected.length
-                ? t("想真正腾出空间，右键回收站 → 清空")
-                : r.removed.length === selected.length
-                  ? t("空间已经释放了")
-                  : t("有没删掉的，看下面的日志"),
+            description: r.removed.length === paths.length
+              ? t("空间已经释放了")
+              : t("有没删掉的，看下面的日志"),
           },
         );
         // 删成功的从选中里去掉，失败的留着方便重试
@@ -979,12 +991,8 @@ export default function CacheMovePage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={selected.length === 0 || operationPending}
-                  onClick={() => {
-                    setCleanupMode("recycle");
-                    setCleanupOpen(true);
-                  }}
-                  title={t("整份移入回收站：文件再多也快，删错了还能还原")}
+                  disabled
+                  title={t("Windows 应用内回收暂不可用，备份已保留。")}
                 >
                   {cleaning ? (
                     <Loader2 className="size-3.5 animate-spin" />
@@ -997,10 +1005,7 @@ export default function CacheMovePage() {
                   size="sm"
                   variant="outline"
                   disabled={selected.length === 0 || operationPending}
-                  onClick={() => {
-                    setCleanupMode("permanent");
-                    setCleanupOpen(true);
-                  }}
+                  onClick={requestPermanentCleanup}
                   className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
                   title={t("不经过回收站直接删除，删掉就找不回来了")}
                 >
@@ -1011,8 +1016,8 @@ export default function CacheMovePage() {
             </div>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
               {t("这些是迁移时改名留下的源目录。确认客户端一切正常之后再删。")}
-              <span className="font-medium">{t("移到回收站")}</span>：整份移走、快，删错了还能还原，
-              但空间要清空回收站之后才腾出来；<span className="font-medium">{t("彻底删除")}</span>{t("：不经过回收站、空间立刻释放，但不可还原。")}
+              {t("Windows 应用内回收暂不可用，备份已保留。")}
+              {t("可以继续保留备份；永久删除必须另行确认，且无法还原。")}
             </p>
 
             {cleaning && (
@@ -1021,7 +1026,7 @@ export default function CacheMovePage() {
                   <span>
                     {progress?.phase === "cleanup"
                       ? t("正在删除 · {p0}", { p0: (progress.detail) })
-                      : t("正在移入回收站…（文件多的时候要等一会）")}
+                      : t("清理中…")}
                   </span>
                   <span className="tabular-nums">{progress?.percent ?? 0}%</span>
                 </div>
@@ -1150,30 +1155,18 @@ export default function CacheMovePage() {
       </Dialog>
 
       {/* ---------------------------------------------------------- 清理确认 */}
-      <Dialog open={cleanupOpen} onOpenChange={setCleanupOpen}>
+      <Dialog open={cleanupOpen} onOpenChange={changeCleanupOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>
-              {cleanupMode === "permanent" ? "彻底删除这些备份？" : "把备份移入回收站？"}
-            </DialogTitle>
+            <DialogTitle>{t("彻底删除这些备份？")}</DialogTitle>
             <DialogDescription>
-              {cleanupMode === "permanent" ? (
-                <>
-                  {t("不经过回收站，")}<span className="font-medium">{t("直接删掉、无法还原")}</span>，
-                  但空间立刻释放，不用再去清空回收站。
-                </>
-              ) : (
-                <>
-                  {t("会把整个备份目录移入回收站 —— 数据可以从回收站还原，但")}
-                  <span className="font-medium">{t("清空回收站之后就没得恢复了")}</span>。
-                  腾出系统盘空间要靠清空回收站那一步。
-                </>
-              )}
+              {t("不经过回收站，")}<span className="font-medium">{t("直接删掉、无法还原")}</span>。
+              {t("可以继续保留备份；永久删除必须另行确认，且无法还原。")}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 text-[13px] leading-6">
             <div className="rounded-lg bg-muted/50 p-3">
-              {selected.map((p) => (
+              {cleanupPaths.map((p) => (
                 <div key={p} className="break-all font-mono text-xs">
                   {p}
                 </div>
@@ -1184,23 +1177,17 @@ export default function CacheMovePage() {
               <span>
                 <span className="font-semibold">{t("动手之前先确认：")}</span>
                 客户端能正常打开、记忆与历史会话都在，并且已经正常使用过一段时间。
-                {cleanupMode === "permanent"
-                  ? t("这一步不可逆 —— 删掉之后就找不回来了。")
-                  : t("这一步可以还原（在回收站里），但清空回收站之后就找不回来了。")}
+                {t("这一步不可逆 —— 删掉之后就找不回来了。")}
               </span>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCleanupOpen(false)}>
+            <Button variant="outline" onClick={() => changeCleanupOpen(false)}>
               {t("取消")}
             </Button>
-            <Button variant="destructive" onClick={() => void doCleanup()} disabled={operationPending || demo}>
-              {cleanupMode === "permanent" ? (
-                <Trash2 className="size-3.5" />
-              ) : (
-                <Recycle className="size-3.5" />
-              )}
-              {cleanupMode === "permanent" ? "彻底删除" : "移入回收站"}
+            <Button variant="destructive" onClick={() => void doCleanup()} disabled={!cleanupOpen || operationPending || demo}>
+              <Trash2 className="size-3.5" />
+              {t("彻底删除")}
             </Button>
           </DialogFooter>
         </DialogContent>

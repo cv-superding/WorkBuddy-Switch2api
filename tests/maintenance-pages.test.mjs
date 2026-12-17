@@ -6,6 +6,57 @@ const ready = async (driver) => { driver.render(); await settle(); return driver
 const click = async (tree, label) => { button(tree, label).props.onClick(); await settle(); };
 const selectBackup = (tree) => walk(tree, (node) => node.type === "input" && node.props.type === "checkbox" && !node.props.checked).at(-1).props.onChange({ target: { checked: true } });
 const errorText = (entries) => entries.map(([title, options]) => `${title} ${options?.description ?? ""}`).join("\n");
+const cleanupDialog = (tree) => walk(tree, (node) => node.type?.name === "Dialog" && text(node).includes("动手之前先确认："))[0];
+const cleanupConfirm = (tree) => walk(cleanupDialog(tree), (node) => node.type?.name === "Button").at(-1);
+
+test("unavailable Windows recycling is disabled and explains that backups are preserved", async (t) => {
+  const requests = [];
+  const f = await loadMaintenance(t, { desktop: true, api: { cacheMoveCleanup: async (...args) => { requests.push(args); return { ok: true, removed: [backup.path], logs: [] }; } } });
+  const driver = f.mount(f.CacheMovePage);
+  selectBackup(await ready(driver));
+  const tree = driver.render();
+  const recycle = button(tree, "回收站");
+  assert.equal(recycle.props.disabled, true);
+  assert.match(text(tree), /回收.*暂不可用|暂不支持.*回收/);
+  assert.match(text(tree), /备份.*保留|保留.*备份/);
+  assert.doesNotMatch(recycle.props.title ?? "", /文件再多也快|删错了还能还原/);
+  recycle.props.onClick?.();
+  assert.equal(cleanupDialog(driver.render()).props.open, false);
+  assert.deepEqual(requests, []);
+  assert.equal(walk(driver.render(), (node) => node.type === "input" && node.props.type === "checkbox" && node.props.checked).length, 1);
+});
+
+test("hidden cleanup confirmation cannot submit without an explicit permanent-delete choice", async (t) => {
+  const requests = [];
+  const f = await loadMaintenance(t, { desktop: true, api: { cacheMoveCleanup: async (...args) => { requests.push(args); return { ok: true, removed: [], logs: [] }; } } });
+  const driver = f.mount(f.CacheMovePage);
+  selectBackup(await ready(driver));
+  const tree = driver.render();
+  assert.equal(cleanupDialog(tree).props.open, false);
+  await cleanupConfirm(tree).props.onClick();
+  assert.deepEqual(requests, []);
+});
+
+test("permanent cleanup requires its own confirmation and cancelled handlers cannot delete", async (t) => {
+  const requests = [];
+  const f = await loadMaintenance(t, { desktop: true, api: { cacheMoveCleanup: async (...args) => { requests.push(args); return { ok: true, removed: [], logs: [] }; } } });
+  const driver = f.mount(f.CacheMovePage);
+  selectBackup(await ready(driver));
+  button(driver.render(), "彻底删除").props.onClick();
+  const opened = driver.render();
+  assert.equal(cleanupDialog(opened).props.open, true);
+  assert.match(text(cleanupDialog(opened)), /无法还原/);
+  const staleConfirm = cleanupConfirm(opened).props.onClick;
+  assert.deepEqual(requests, []);
+  button(cleanupDialog(opened), "取消").props.onClick();
+  await staleConfirm();
+  assert.deepEqual(requests, []);
+  button(driver.render(), "彻底删除").props.onClick();
+  await staleConfirm();
+  assert.deepEqual(requests, [], "a cancelled session cannot confirm a later dialog");
+  await cleanupConfirm(driver.render()).props.onClick();
+  assert.deepEqual(requests, [[[backup.path], true]]);
+});
 
 test("cache cleanup locks every destructive action immediately, including handlers captured before render", async (t) => {
   const cleaning = deferred(); let cleanCalls = 0, runCalls = 0, rollbackCalls = 0;
@@ -16,9 +67,9 @@ test("cache cleanup locks every destructive action immediately, including handle
   } });
   const driver = f.mount(f.CacheMovePage);
   selectBackup(await ready(driver));
-  button(driver.render(), "移到回收站").props.onClick();
+  button(driver.render(), "彻底删除").props.onClick();
   const tree = driver.render();
-  const clean = button(tree, "移入回收站").props.onClick;
+  const clean = cleanupConfirm(tree).props.onClick;
   const revert = button(tree, "回滚到迁移前").props.onClick;
   const execute = walk(tree, (node) => node.type?.name === "Button" && text(node) === "开始迁移").at(-1).props.onClick;
   clean(); clean(); revert(); execute();
@@ -48,14 +99,17 @@ test("cache rollback reports a partial failure rather than an unconditional succ
   assert.match(text(step.type(step.props)), /backup missing/);
 });
 
-test("failed trash cleanup never claims backups were moved to the recycle bin", async (t) => {
-  const f = await loadMaintenance(t, { desktop: true, api: { cacheMoveCleanup: async () => ({ ok: false, removed: [], logs: [{ name: backup.path, ok: false, message: "recycle bin unavailable" }] }) } });
+test("failed cleanup preserves the selected backup and never retries another deletion mode", async (t) => {
+  const requests = [];
+  const f = await loadMaintenance(t, { desktop: true, api: { cacheMoveCleanup: async (...args) => { requests.push(args); return { ok: false, removed: [], logs: [{ name: backup.path, ok: false, message: "backup busy; backup kept" }] }; } } });
   const driver = f.mount(f.CacheMovePage);
   selectBackup(await ready(driver));
-  button(driver.render(), "移到回收站").props.onClick();
-  await click(driver.render(), "移入回收站");
+  button(driver.render(), "彻底删除").props.onClick();
+  cleanupConfirm(driver.render()).props.onClick(); await settle();
   assert.equal(f.toasts.success.length, 0);
-  assert.match(errorText(f.toasts.error), /recycle bin unavailable/);
+  assert.match(errorText(f.toasts.error), /backup busy/);
+  assert.deepEqual(requests, [[[backup.path], true]]);
+  assert.equal(walk(driver.render(), (node) => node.type === "input" && node.props.type === "checkbox" && node.props.checked).length, 1);
 });
 
 test("first cache scan cannot overwrite a destination typed while it was pending", async (t) => {
