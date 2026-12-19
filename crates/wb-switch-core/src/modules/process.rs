@@ -114,7 +114,7 @@ fn is_workbuddy_image_name(name: &str) -> bool {
         return false;
     }
     const FAMILY_PREFIX: [&str; 2] = ["workbuddy", "codebuddy"];
-    const HELPER_PARTS: [&str; 9] = [
+    const HELPER_PARTS: [&str; 10] = [
         "updateservice",
         "sharetarget",
         "uninstall",
@@ -124,6 +124,8 @@ fn is_workbuddy_image_name(name: &str) -> bool {
         "helper",
         "installer",
         "setup",
+        // resources/workbuddy-editor-sdk-supervisor.exe：编辑器 SDK 守护，不是主客户端
+        "supervisor",
     ];
     FAMILY_PREFIX.iter().any(|p| stem.starts_with(*p))
         && !HELPER_PARTS.iter().any(|bad| stem.contains(*bad))
@@ -1309,6 +1311,11 @@ mod tests {
         assert!(!is_workbuddy_image_name("MyWorkBuddy.exe"));
         // 5.13.1 起桌面主进程改名，旧白名单会让「关客户端」整步落空
         assert!(is_workbuddy_image_name("WorkBuddy-app.exe"));
+        // 家族前缀匹配不能把辅助进程当成客户端：更新服务 / 分享目标 / 编辑器 SDK 守护
+        assert!(!is_workbuddy_image_name("WorkBuddyUpdateService.exe"));
+        assert!(!is_workbuddy_image_name("WorkBuddyShareTarget.exe"));
+        assert!(!is_workbuddy_image_name("workbuddy-editor-sdk-supervisor.exe"));
+        assert!(is_workbuddy_image_name("WorkBuddyAI.exe"));
         assert!(is_workbuddy_image_name("CodeBuddy-app.exe"));
         // 同目录的更新服务不能被当成客户端杀
         assert!(!is_workbuddy_image_name("WorkBuddyUpdateService.exe"));

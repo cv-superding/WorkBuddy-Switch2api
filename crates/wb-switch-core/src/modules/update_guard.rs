@@ -655,6 +655,10 @@ fn product_json_in(dir: &Path) -> Option<PathBuf> {
     let mut found: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
+        // 跳过 `.5.14.0.staging` 之类的隐藏/临时目录（VersionsGC 的进行中目录，不能当正式安装读）
+        if name.starts_with('.') {
+            continue;
+        }
         let p = e.path().join(PRODUCT_JSON_REL);
         if p.is_file() {
             found.push((version_sort_key(&name), name, p));

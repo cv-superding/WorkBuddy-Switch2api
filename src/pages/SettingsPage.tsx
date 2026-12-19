@@ -126,6 +126,12 @@ function AutoCheckinCard() {
   const accounts = useAccountsStore((s) => s.accounts);
   // 只有支持签到的档位（国内版）才需要「不签到」开关；国际版没有签到接口
   const checkinAccounts = accounts.filter((a) => a.edition !== "international");
+  // 账号列表平时由账号页拉取；直接打开设置页时 store 可能是空的，这里补拉一次
+  useEffect(() => {
+    if (useAccountsStore.getState().accounts.length === 0) {
+      void useAccountsStore.getState().fetchAll();
+    }
+  }, []);
   const [cfg, setCfg] = useState<CheckinConfig | null>(null);
   const draftRevision = useRef(0);
   const readEpoch = useRef(0);

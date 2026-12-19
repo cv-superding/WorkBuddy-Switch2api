@@ -899,15 +899,26 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 
     // 企业版分流：企业配额不在个人版资源接口里，必须放在三路个人接口之前。
     if is_enterprise_account(account) {
+        let mut enterprise_account = account.clone();
         let enterprise_id = match enterprise_id_of(account) {
             Some(id) => Some(id),
             None => {
                 let url = new_resource_url(account, ENTERPRISE_ACCOUNTS_PATH);
-                enterprise_id_from_accounts(&authenticated_get(account, &url).await)
+                let resolved =
+                    enterprise_id_from_accounts(&authenticated_get(account, &url).await);
+                if let (Some(id), Some(obj)) = (resolved.as_ref(), enterprise_account.as_object_mut())
+                {
+                    // 补到的企业 ID 回写账号库：以后查积分/刷新直接带 X-Enterprise-Id 头
+                    obj.insert("enterpriseId".to_string(), Value::String(id.clone()));
+                    let _ = crate::modules::account::upsert_account(&enterprise_account);
+                }
+                resolved
             }
         };
         return match enterprise_id {
-            Some(enterprise_id) => fetch_enterprise_credit(account, &enterprise_id, now).await,
+            Some(enterprise_id) => {
+                fetch_enterprise_credit(&enterprise_account, &enterprise_id, now).await
+            }
             None => enterprise_credit_error(
                 account,
                 "企业账号缺少企业 ID，无法查询企业配额".to_string(),
