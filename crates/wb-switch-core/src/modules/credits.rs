@@ -22,6 +22,11 @@ const RESOURCE_PAID_PACKAGES_PATH: &str = "/billing/meter/get-user-resource-paid
 const RESOURCE_FREE_PACKAGES_PATH: &str = "/billing/meter/get-user-resource-free-packages";
 const PRODUCT_CODE: &str = "p_tcaca";
 const EXPIRING_SOON_DAYS: i64 = 7;
+/// 企业配额接口：企业账号不走个人版资源接口，官方按 `enterpriseId` 分流到该接口；
+/// 国内版与国际版路径同构（对齐 workbuddy-shift issue #167 的实测结论）。
+const ENTERPRISE_USAGE_PATH: &str = "/v2/billing/meter/get-enterprise-user-usage";
+/// 企业 ID 补拉：历史账号记录只有 `type=ultimate/exclusive` 而缺 `enterpriseId` 时用。
+const ENTERPRISE_ACCOUNTS_PATH: &str = "/console/accounts";
 
 // WorkBuddy CN UserCenter 的商品码（来自其公开套餐配置）。解析器不会依赖
 // 这些常量，因此上游新增商品时仍可通过 summary/明细返回资源。
@@ -543,6 +548,176 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
     }
 }
 
+fn enterprise_id_of(account: &Value) -> Option<String> {
+    get_str(account, "enterpriseId")
+        .or_else(|| get_str(account, "enterprise_id"))
+        .or_else(|| {
+            account
+                .pointer("/profile_raw/enterpriseId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn account_type_of(account: &Value) -> Option<String> {
+    get_str(account, "type")
+        .or_else(|| {
+            account
+                .pointer("/profile_raw/type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|t| t.trim().to_ascii_lowercase())
+}
+
+/// 是否企业版账号：有企业 ID 直接命中；历史备份可能只带 `type=ultimate/exclusive`
+/// 缺 ID（对齐 workbuddy-shift 的兜底判定），这类账号也要走企业分流、补拉 ID 后再查。
+pub fn is_enterprise_account(account: &Value) -> bool {
+    enterprise_id_of(account).is_some()
+        || matches!(
+            account_type_of(account).as_deref(),
+            Some("ultimate" | "exclusive")
+        )
+}
+
+fn enterprise_id_from_accounts(response: &Value) -> Option<String> {
+    if !is_success(response) {
+        return None;
+    }
+    let accounts = response
+        .pointer("/data/accounts")
+        .or_else(|| response.pointer("/data/Accounts"))
+        .and_then(Value::as_array)?;
+    accounts.first().and_then(enterprise_id_of)
+}
+
+async fn get_with_account(account: &Value, url: &str) -> Value {
+    if get_str(account, "access_token").is_none() {
+        return json!({"code": 401, "message": "没有可用的明文 access token，无法查询积分"});
+    }
+    let headers = resource_auth_headers(account, request_origin(url));
+    let response = http_request(url, "GET", None, Some(&headers)).await;
+    if is_transport_error(&response) {
+        http_request(url, "GET", None, Some(&headers)).await
+    } else {
+        response
+    }
+}
+
+async fn authenticated_get(account: &Value, url: &str) -> Value {
+    let config = load_checkin_config();
+    let mut working = ensure_fresh_token(account.clone(), &config).await;
+    let mut response = get_with_account(&working, url).await;
+    if is_unauthorized(&response)
+        && working.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+        && !working
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+    {
+        working = refresh_account_token(working).await;
+        response = get_with_account(&working, url).await;
+    }
+    response
+}
+
+/// `/v2/billing/meter/get-enterprise-user-usage` 的解析结果：
+/// `limitNum = -1` 表示不限量；`credit` 是已用额度；`cycleResetTime` 是周期重置时间。
+fn parse_enterprise_usage(response: &Value) -> Option<(f64, f64, Option<i64>)> {
+    let data = response.get("data").unwrap_or(&Value::Null);
+    let nested = data.get("data").unwrap_or(&Value::Null);
+    for payload in [nested, data, response] {
+        if !payload.is_object() {
+            continue;
+        }
+        let Some(limit_num) = first_number(payload, &["limitNum", "limit_num"]) else {
+            continue;
+        };
+        if !limit_num.is_finite() {
+            continue;
+        }
+        let used = first_number(payload, &["credit", "used_num"])
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let cycle_reset_at =
+            parse_timestamp_ms(first_value(payload, &["cycleResetTime", "CycleResetTime"]));
+        return Some((limit_num, used, cycle_reset_at));
+    }
+    None
+}
+
+fn enterprise_credit_error(account: &Value, error: String) -> Value {
+    json!({
+        "ok": false,
+        "accountId": account.get("id").cloned().unwrap_or(Value::Null),
+        "accountName": account_display_name(account),
+        "error": error,
+    })
+}
+
+fn enterprise_credit_result(account: &Value, response: &Value, now: i64) -> Value {
+    if !is_success(response) {
+        return enterprise_credit_error(account, response_error(response));
+    }
+    let Some((limit_num, used, cycle_reset_at)) = parse_enterprise_usage(response) else {
+        return enterprise_credit_error(account, "企业配额数据无法解析".to_string());
+    };
+    if limit_num == -1.0 {
+        // 不限量：数字字段留空（前端按 unlimited 展示）；不写 0/0 的积分快照。
+        return json!({
+            "ok": true,
+            "accountId": account.get("id").cloned().unwrap_or(Value::Null),
+            "accountName": account_display_name(account),
+            "updatedAt": now,
+            "unlimited": true,
+            "totalCapacity": Value::Null,
+            "totalRemaining": Value::Null,
+            "expiringSoonRemaining": 0,
+            "expiredRemaining": 0,
+            "soonestExpireAt": Value::Null,
+            "expiringSoon": false,
+            "expired": false,
+            "resources": [],
+        });
+    }
+    let remaining = (limit_num - used).max(0.0);
+    let resource = json!({
+        "packageCode": Value::Null,
+        "packageName": "企业配额",
+        "total": limit_num,
+        "remaining": remaining,
+        "used": used,
+        "status": Value::Null,
+        "expireAt": cycle_reset_at,
+        "expired": false,
+        "expiringSoon": false,
+    });
+    let mut result = credit_result(account, vec![resource], now);
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("unlimited".to_string(), Value::Bool(false));
+    }
+    result
+}
+
+async fn fetch_enterprise_credit(account: &Value, enterprise_id: &str, now: i64) -> Value {
+    let mut account = account.clone();
+    if let Some(obj) = account.as_object_mut() {
+        // 补拉场景账号里没有 enterpriseId：先注入再发请求，让请求头链路带上
+        // X-Enterprise-Id / X-Tenant-Id。
+        obj.insert(
+            "enterpriseId".to_string(),
+            Value::String(enterprise_id.to_string()),
+        );
+    }
+    let url = new_resource_url(&account, ENTERPRISE_USAGE_PATH);
+    let response = authenticated_post(&account, &url, json!({})).await;
+    enterprise_credit_result(&account, &response, now)
+}
+
 async fn fetch_legacy_user_resource(account: &Value) -> Value {
     let now = Local::now();
     let begin = now.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -721,6 +896,25 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 
     let account_id = account.get("id").cloned().unwrap_or(Value::Null);
     let now = now_ms();
+
+    // 企业版分流：企业配额不在个人版资源接口里，必须放在三路个人接口之前。
+    if is_enterprise_account(account) {
+        let enterprise_id = match enterprise_id_of(account) {
+            Some(id) => Some(id),
+            None => {
+                let url = new_resource_url(account, ENTERPRISE_ACCOUNTS_PATH);
+                enterprise_id_from_accounts(&authenticated_get(account, &url).await)
+            }
+        };
+        return match enterprise_id {
+            Some(enterprise_id) => fetch_enterprise_credit(account, &enterprise_id, now).await,
+            None => enterprise_credit_error(
+                account,
+                "企业账号缺少企业 ID，无法查询企业配额".to_string(),
+            ),
+        };
+    }
+
     let responses = fetch_new_resource_responses(account).await;
     if let Some(resources) = normalized_new_resources(
         &responses.summary,
@@ -767,6 +961,33 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_enterprise_usage_with_limit_and_unlimited() {
+        let usage = parse_enterprise_usage(&json!({
+            "code": 0, "data": {"credit": 500, "limitNum": 2000, "cycleResetTime": "2026-11-01 00:00:00"}
+        }))
+        .expect("should parse");
+        assert_eq!(usage.0, 2000.0);
+        assert_eq!(usage.1, 500.0);
+        assert!(usage.2.is_some());
+        let (limit, _, _) =
+            parse_enterprise_usage(&json!({"data": {"credit": 0, "limitNum": -1}})).expect("unlimited");
+        assert_eq!(limit, -1.0);
+        assert!(parse_enterprise_usage(&json!({"data": {"limitNum": null}})).is_none());
+    }
+
+    #[test]
+    fn enterprise_account_detection_uses_id_or_type() {
+        assert!(is_enterprise_account(&json!({"enterpriseId": "ent_1"})));
+        assert!(is_enterprise_account(&json!({"profile_raw": {"type": "ultimate"}})));
+        assert!(is_enterprise_account(&json!({"type": "exclusive"})));
+        assert!(!is_enterprise_account(&json!({"type": "personal"})));
+        assert_eq!(
+            enterprise_id_from_accounts(&json!({"code": 0, "data": {"accounts": [{"enterpriseId": "e9"}]}})),
+            Some("e9".to_string())
+        );
+    }
 
     #[tokio::test]
     async fn resource_requests_do_not_send_an_empty_bearer_for_encrypted_access() {

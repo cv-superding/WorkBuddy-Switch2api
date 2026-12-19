@@ -3,6 +3,10 @@
  * 缺项回退中文原文；非英文语言缺项回退英文（见 i18n.ts 的 t()）。
  */
 export const UI_EN: Record<string, string> = {
+  "不限量": "Unlimited",
+  "企业配额": "Enterprise quota",
+  "企业配额数据无法解析": "Couldn't parse the enterprise quota response",
+  "企业账号缺少企业 ID，无法查询企业配额": "Enterprise account has no enterprise ID; can't query the enterprise quota",
   "模型别名格式无效，请使用 名称=模型ID": "Invalid model alias. Use name=model ID.",
   "监听地址无效，请填写 IP:端口（1–65535）": "Invalid listen address. Enter IP:port (1–65535).",
   "自选模式下至少选择一个账号，或明确切换为全部账号": "Select at least one account, or explicitly switch to all accounts.",

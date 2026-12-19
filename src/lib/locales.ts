@@ -65,6 +65,9 @@ const zhCN: Dict = {
   "settings.checkin.ok": "签到成功",
   "settings.checkin.already": "已签到",
   "settings.checkin.failed": "失败",
+  "settings.checkin.excluded": "不自动签到的账号",
+  "settings.checkin.excludedDesc": "勾选的账号不参与自动签到与批量签到；手动签到不受影响，保存后生效。",
+  "settings.checkin.excludedEmpty": "暂无国内版账号",
   "settings.checkin.running": "签到任务正在进行，请稍后再试",
 
   "settings.rotate.title": "CodeBuddy CLI 自动轮换",
@@ -157,6 +160,9 @@ const en: Dict = {
   "settings.checkin.ok": "Checked in",
   "settings.checkin.already": "Already checked in",
   "settings.checkin.failed": "Failed",
+  "settings.checkin.excluded": "Accounts skipped by auto check-in",
+  "settings.checkin.excludedDesc": "Checked accounts are skipped by auto and bulk check-in; manual check-in still works. Takes effect after saving.",
+  "settings.checkin.excludedEmpty": "No CN accounts yet",
   "settings.checkin.running": "A check-in is already running, try again later",
 
   "settings.rotate.title": "CodeBuddy CLI auto-rotate",
@@ -249,6 +255,9 @@ const zhTW: Dict = {
   "settings.checkin.ok": "簽到成功",
   "settings.checkin.already": "已簽到",
   "settings.checkin.failed": "失敗",
+  "settings.checkin.excluded": "不自動簽到的帳號",
+  "settings.checkin.excludedDesc": "勾選的帳號不參與自動簽到與批次簽到；手動簽到不受影響，儲存後生效。",
+  "settings.checkin.excludedEmpty": "暫無國內版帳號",
   "settings.checkin.running": "簽到任務正在進行，請稍後再試",
 
   "settings.rotate.title": "CodeBuddy CLI 自動輪換",
@@ -341,6 +350,9 @@ const ja: Dict = {
   "settings.checkin.ok": "チェックイン成功",
   "settings.checkin.already": "チェックイン済み",
   "settings.checkin.failed": "失敗",
+  "settings.checkin.excluded": "自動チェックイン対象外のアカウント",
+  "settings.checkin.excludedDesc": "チェックしたアカウントは自動/一括チェックインをスキップします。手動チェックインは可能です。保存後に反映されます。",
+  "settings.checkin.excludedEmpty": "国内版アカウントはありません",
   "settings.checkin.running": "チェックイン実行中です。しばらくしてから再試行してください",
 
   "settings.rotate.title": "CodeBuddy CLI 自動ローテーション",
@@ -433,6 +445,9 @@ const ru: Dict = {
   "settings.checkin.ok": "Отмечено",
   "settings.checkin.already": "Уже отмечено",
   "settings.checkin.failed": "Ошибка",
+  "settings.checkin.excluded": "Аккаунты без авто-чекин-ина",
+  "settings.checkin.excludedDesc": "Отмеченные аккаунты пропускаются при автоматическом и массовом чекин-ине; ручной чекин-ин работает. Применяется после сохранения.",
+  "settings.checkin.excludedEmpty": "Аккаунтов CN пока нет",
   "settings.checkin.running": "Отметка уже выполняется, попробуйте позже",
 
   "settings.rotate.title": "Авторотация CodeBuddy CLI",

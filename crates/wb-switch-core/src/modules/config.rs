@@ -179,6 +179,8 @@ pub fn default_checkin_config() -> Value {
         "end_hour": 12,
         "keepalive_days": 0,
         "lazy_refresh_hours": 24,
+        // 不自动签到的账号（账号 id 列表，不按昵称/邮箱匹配）：勾选后自动周期与批量签到跳过它们。
+        "excluded_account_ids": [],
     })
 }
 
@@ -199,6 +201,17 @@ fn merge_checkin_config(input: &Value) -> Value {
         if let Some(value) = map.get(key).and_then(Value::as_i64) {
             merged[key] = json!(value);
         }
+    }
+    if let Some(ids) = map.get("excluded_account_ids").and_then(Value::as_array) {
+        let mut seen = std::collections::HashSet::new();
+        let clean: Vec<Value> = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && seen.insert(id.to_string()))
+            .map(|id| Value::String(id.to_string()))
+            .collect();
+        merged["excluded_account_ids"] = Value::Array(clean);
     }
     merged
 }

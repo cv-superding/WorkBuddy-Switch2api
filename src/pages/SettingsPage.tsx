@@ -123,6 +123,9 @@ function logLabel(result: string): { text: string; tone: "success" | "warning" |
 
 /** 自动签到配置 + 一键签到 + 日志。 */
 function AutoCheckinCard() {
+  const accounts = useAccountsStore((s) => s.accounts);
+  // 只有支持签到的档位（国内版）才需要「不签到」开关；国际版没有签到接口
+  const checkinAccounts = accounts.filter((a) => a.edition !== "international");
   const [cfg, setCfg] = useState<CheckinConfig | null>(null);
   const draftRevision = useRef(0);
   const readEpoch = useRef(0);
@@ -215,6 +218,15 @@ function AutoCheckinCard() {
     editConfig({ ...cfg, [key]: Number(value) });
   }
 
+  /** 勾选「不自动签到」：按账号 id 记进 excluded_account_ids（随保存配置一起提交）。 */
+  function toggleExcluded(id: string, excluded: boolean) {
+    if (!cfg) return;
+    const ids = new Set(cfg.excluded_account_ids ?? []);
+    if (excluded) ids.add(id);
+    else ids.delete(id);
+    editConfig({ ...cfg, excluded_account_ids: [...ids] });
+  }
+
   return (
     <SettingsGroup
       id="settings-auto-checkin"
@@ -271,6 +283,27 @@ function AutoCheckinCard() {
                 onChange={(e) => setNum("lazy_refresh_hours", e.target.value)}
               />
             </SettingsFieldRow>
+
+            <div className="border-b border-border/50 px-4 py-3 sm:px-5">
+              <div className="text-[13px] font-medium leading-4">{t("settings.checkin.excluded")}</div>
+              <p className="mt-0.5 text-xs leading-4 text-muted-foreground/75">{t("settings.checkin.excludedDesc")}</p>
+              {checkinAccounts.length === 0 ? (
+                <p className="mt-2 text-xs text-muted-foreground">{t("settings.checkin.excludedEmpty")}</p>
+              ) : (
+                <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                  {checkinAccounts.map((a) => {
+                    const excluded = (cfg.excluded_account_ids ?? []).includes(a.id);
+                    const label = a.nickname || a.email || a.uid || a.id;
+                    return (
+                      <label key={a.id} className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs">
+                        <span className="min-w-0 truncate" title={label}>{label}</span>
+                        <Switch checked={!excluded} onCheckedChange={(v) => toggleExcluded(a.id, !v)} aria-label={label} />
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
               <DemoAction><Button size="sm" onClick={save} disabled={saving}>

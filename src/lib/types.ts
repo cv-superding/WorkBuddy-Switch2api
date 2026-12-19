@@ -201,6 +201,8 @@ export interface CheckinConfig {
   end_hour?: number;
   keepalive_days: number;
   lazy_refresh_hours: number;
+  /** 不自动签到的账号 id 列表（勾选后自动周期与批量签到跳过它们；手动签到不受影响）。 */
+  excluded_account_ids?: string[];
 }
 
 /** 受限 API Key：可限定可用模型（留空 = 不限），主 key 仍全权限。 */
@@ -409,6 +411,8 @@ export interface CreditExpiry {
   soonestExpireAt?: number | null;
   expiringSoon?: boolean;
   expired?: boolean;
+  /** 企业配额：limitNum = -1 表示不限量（数字字段为 null，resources 为空）。 */
+  unlimited?: boolean;
   resources?: CreditResource[];
   error?: string;
 }

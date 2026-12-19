@@ -487,7 +487,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <span className="flex min-w-0 items-center gap-2">
                 <Sparkles className="size-4 shrink-0 text-primary" aria-hidden />
-                <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{formatCredits(credit.totalRemaining ?? 0)}</strong>
+                <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{credit.unlimited ? t("不限量") : formatCredits(credit.totalRemaining ?? 0)}</strong>
               </span>
               <span className="text-xs text-muted-foreground">{t("accounts.packCount", { count: resources.length })}</span>
               <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" title={expiringAmount > 0 ? t("{p0} 积分将在 7 天内到期", { p0: (formatCredits(expiringAmount)) }) : resources[0]?.expireAt ? t("最近到期 {p0}", { p0: (formatCreditExpiry(resources[0].expireAt).replace(t(" 到期"), "")) }) : t("当前积分长期有效")}>

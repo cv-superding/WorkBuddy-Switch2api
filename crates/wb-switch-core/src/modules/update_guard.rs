@@ -204,7 +204,7 @@ fn staging_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// 列出所有暂存目录里的文件。
+/// 列出所有暂存目录里的文件（含子目录：5.13.1 的 versioned 更新把包放在 `versioned-x64/` 里）。
 fn read_cache() -> (Vec<CacheFile>, u64) {
     let mut files: Vec<CacheFile> = Vec::new();
     let mut bytes = 0u64;
@@ -212,14 +212,19 @@ fn read_cache() -> (Vec<CacheFile>, u64) {
         if !dir.is_dir() {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
-            }
-            bytes += meta.len();
+        collect_cache_files(&dir, &mut files, &mut bytes);
+    }
+    files.sort_by(|a, b| (a.dir.clone(), a.name.clone()).cmp(&(b.dir.clone(), b.name.clone())));
+    (files, bytes)
+}
+
+fn collect_cache_files(dir: &Path, files: &mut Vec<CacheFile>, bytes: &mut u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_file() {
+            *bytes += meta.len();
             files.push(CacheFile {
                 dir: dir.to_string_lossy().to_string(),
                 name: e.file_name().to_string_lossy().to_string(),
@@ -227,10 +232,10 @@ fn read_cache() -> (Vec<CacheFile>, u64) {
                 size_text: human(meta.len()),
                 modified: mtime_text(&p),
             });
+        } else if meta.is_dir() {
+            collect_cache_files(&p, files, bytes);
         }
     }
-    files.sort_by(|a, b| (a.dir.clone(), a.name.clone()).cmp(&(b.dir.clone(), b.name.clone())));
-    (files, bytes)
 }
 
 /// 缓存里的这个文件**会不会被应用**：未隔离的安装包才算。
@@ -238,7 +243,12 @@ fn read_cache() -> (Vec<CacheFile>, u64) {
 /// 抽成函数是为了让 `status()`、`quarantine_cache()` 和单测共用同一条判据 ——
 /// 三处各写一遍迟早会走偏。
 fn is_active_package(name: &str) -> bool {
-    !name.contains(QUARANTINE_MARK) && name.to_ascii_lowercase().ends_with(".exe")
+    if name.contains(QUARANTINE_MARK) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    // 旧更新器放 `WorkBuddy-Setup-*.exe`；5.13.1 的 versioned 更新放 `WorkBuddy-Versioned-*.zip`。
+    lower.ends_with(".exe") || lower.ends_with(".zip")
 }
 
 /// 把所有暂存目录里**未隔离**的包改名隔离掉（不动已经隔离过的）。
@@ -264,25 +274,34 @@ fn quarantine_cache_inner() -> Result<(Vec<String>, u64), String> {
         if !dir.is_dir() {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.contains(QUARANTINE_MARK) {
-                continue;
-            }
-            let dst = p.with_file_name(format!("{name}{QUARANTINE_MARK}{stamp}"));
-            if std::fs::rename(&p, &dst).is_ok() {
-                freed += meta.len();
-                moved.push(format!("{}（{}）", name, human(meta.len())));
-            }
-        }
+        quarantine_files_in(&dir, &stamp, &mut moved, &mut freed);
     }
     Ok((moved, freed))
+}
+
+fn quarantine_files_in(dir: &Path, stamp: &str, moved: &mut Vec<String>, freed: &mut u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            // `versioned-x64/` 之类的子目录：里面的包同样要隔离
+            quarantine_files_in(&p, stamp, moved, freed);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.contains(QUARANTINE_MARK) {
+            continue;
+        }
+        let dst = p.with_file_name(format!("{name}{QUARANTINE_MARK}{stamp}"));
+        if std::fs::rename(&p, &dst).is_ok() {
+            *freed += meta.len();
+            moved.push(format!("{}（{}）", name, human(meta.len())));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 冻结暂存目录
@@ -533,6 +552,42 @@ fn user_settings_path(data_dir_name: &str) -> Option<PathBuf> {
     Some(config::home_dir().join(name).join("settings.json"))
 }
 
+/// 5.13.1 起「用户设置」层搬到了 `<数据目录>/app/app-config.json`
+/// （`AppConfigService`，允许键里就有 `startupForceAutoUpdate`）；
+/// 实测新版日志 `userSetting=<unset>` —— `settings.json` 里那个键它不再读。
+fn app_config_path(data_dir_name: &str) -> Option<PathBuf> {
+    let name = data_dir_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(
+        config::home_dir()
+            .join(name)
+            .join("app")
+            .join("app-config.json"),
+    )
+}
+
+/// 新版用户设置层（app-config.json 存在就以它为准；没有这个键 = 未设置）。
+/// 文件不存在（旧版）才回落 settings.json。
+fn read_user_flag(data_dir_name: Option<&str>) -> Option<bool> {
+    let name = data_dir_name?;
+    if let Some(ap) = app_config_path(name) {
+        if ap.is_file() {
+            let text = std::fs::read_to_string(&ap).ok()?;
+            let j: Value = serde_json::from_str(&text).ok()?;
+            return j.get(STARTUP_UPDATE_KEY).and_then(|x| x.as_bool());
+        }
+    }
+    let p = user_settings_path(name)?;
+    if !p.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&p).ok()?;
+    let j: Value = serde_json::from_str(&text).ok()?;
+    j.get(STARTUP_UPDATE_KEY).and_then(|x| x.as_bool())
+}
+
 /// 顶层插入/翻转 `startupForceAutoUpdate`。同样是定点文本改，不重新序列化。
 fn patch_user_setting(text: &str, disable_update: bool) -> Option<String> {
     if let Some(out) = flip_existing_flag(text, disable_update) {
@@ -586,11 +641,47 @@ fn append_suffix(p: &Path, suffix: &str) -> PathBuf {
 // ---------------------------------------------------------------- 安装目录发现
 
 /// 读一个安装目录的产品身份。
-fn read_install(dir: &Path) -> Option<InstallInfo> {
-    let pj = dir.join(PRODUCT_JSON_REL);
-    if !pj.is_file() {
+/// 安装根里 product.json 的实际位置。
+///
+/// 旧布局：`<root>/resources/app.asar.unpacked/cli/product.json`
+/// 5.13.1+ 版本化布局：`<root>/versions/<ver>/resources/app.asar.unpacked/cli/product.json`
+/// （根目录不再有 `resources/`；多个版本并存时取版本号最大的那一份）。
+fn product_json_in(dir: &Path) -> Option<PathBuf> {
+    let flat = dir.join(PRODUCT_JSON_REL);
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let rd = std::fs::read_dir(dir.join("versions")).ok()?;
+    let mut found: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let p = e.path().join(PRODUCT_JSON_REL);
+        if p.is_file() {
+            found.push((version_sort_key(&name), name, p));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    found.pop().map(|(_, _, p)| p)
+}
+
+fn version_sort_key(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+}
+
+fn version_dir_of(pj: &Path, root: &Path) -> Option<String> {
+    let rel = pj.strip_prefix(root).ok()?;
+    let mut comps = rel.components();
+    if comps.next()?.as_os_str().to_str() != Some("versions") {
         return None;
     }
+    Some(comps.next()?.as_os_str().to_string_lossy().to_string())
+}
+
+fn read_install(dir: &Path) -> Option<InstallInfo> {
+    let pj = product_json_in(dir)?;
     let text = std::fs::read_to_string(&pj).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
 
@@ -608,14 +699,9 @@ fn read_install(dir: &Path) -> Option<InstallInfo> {
         .and_then(|u| u.get(STARTUP_UPDATE_KEY))
         .and_then(|x| x.as_bool());
 
-    // 第 1 层（最高优先级）：`<数据目录>/settings.json` 顶层。
-    let user_flag = data_dir_name
-        .as_deref()
-        .and_then(user_settings_path)
-        .filter(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|j| j.get(STARTUP_UPDATE_KEY).and_then(|x| x.as_bool()));
+    // 第 1 层（最高优先级）：`<数据目录>/app/app-config.json`（5.13.1+）
+    // 或 `<数据目录>/settings.json`（旧版）。
+    let user_flag = read_user_flag(data_dir_name.as_deref());
 
     // 生效值：用户设置优先。
     let startup_update = user_flag.or(product_flag);
@@ -637,10 +723,12 @@ fn read_install(dir: &Path) -> Option<InstallInfo> {
     };
     let edition = if overseas { Edition::International } else { Edition::Domestic };
 
-    let version = std::fs::read_to_string(dir.join("version"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let version = version_dir_of(&pj, dir).or_else(|| {
+        std::fs::read_to_string(dir.join("version"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let mut exes = Vec::new();
     for name in ["WorkBuddy.exe", "WorkBuddyAI.exe"] {
@@ -690,8 +778,7 @@ fn apply_startup_flag(
     let mut changed = false;
 
     // 第 4 层：product.json base
-    let pj = dir.join(PRODUCT_JSON_REL);
-    if pj.is_file() {
+    if let Some(pj) = product_json_in(dir) {
         let text = std::fs::read_to_string(&pj)
             .map_err(|e| format!("读不了 {}：{e}", pj.to_string_lossy()))?;
         let patched = patch_startup_flag(&text, disable_update).ok_or_else(|| {
@@ -712,13 +799,29 @@ fn apply_startup_flag(
         }
     }
 
-    // 第 1 层：数据目录的 settings.json（用户设置，优先级最高）
-    // 这一层没有就**跳过而不是报错** —— 用户可能还没启动过这个版本，settings.json 还没生成。
+    // 第 1 层：数据目录的用户设置（优先级最高）
+    // 这一层没有就**跳过而不是报错** —— 用户可能还没启动过这个版本，配置文件还没生成。
     if let Some(name) = data_dir_name {
         if let Some(sp) = user_settings_path(name) {
             if sp.is_file() {
                 if apply_flag_to_file(&sp, disable_update, "用户设置").unwrap_or(false) {
                     changed = true;
+                }
+            }
+        }
+        // 5.13.1+：AppConfigService 的 app-config.json。文件在就定点改；
+        // 不存在（还没启动过新版）时，禁用场景补一份只含该键的 JSON 让它按需合并。
+        if let Some(ap) = app_config_path(name) {
+            if ap.is_file() {
+                if apply_flag_to_file(&ap, disable_update, "应用配置").unwrap_or(false) {
+                    changed = true;
+                }
+            } else if disable_update {
+                if let Some(parent) = ap.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    if std::fs::write(&ap, "{\n  \"startupForceAutoUpdate\": false\n}\n").is_ok() {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1166,6 +1269,13 @@ pub fn repair_if_enabled() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_sort_key_orders_numerically() {
+        assert!(version_sort_key("5.14.0") > version_sort_key("5.13.1"));
+        assert!(version_sort_key("5.13.10") > version_sort_key("5.13.9"));
+        assert!(version_sort_key("5.13.1").len() == 3);
+    }
 
     #[test]
     fn blackhole_is_loopback_and_unreachable_port() {

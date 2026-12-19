@@ -102,16 +102,32 @@ pub(crate) fn is_self_image_name(name: &str) -> bool {
     stem.eq_ignore_ascii_case("workbuddy-switch") || stem.eq_ignore_ascii_case("wb-switch")
 }
 
-/// 精确匹配 WorkBuddy / CodeBuddy 映像，禁止子串命中 workbuddy-switch。
+/// 识别 WorkBuddy / CodeBuddy 客户端映像名。
+///
+/// 不再只认写死的四个名字（5.13.1 改名 `WorkBuddy-app.exe` 时我们漏过一次）：
+/// 以 `workbuddy` / `codebuddy` 开头（允许 `-app`、`-cn` 之类后缀）都算客户端，
+/// 但排除已知的辅助进程（更新服务、分享目标、卸载/修复、crashpad、switch 自身、带空格的杂名）。
+/// 禁止子串命中 workbuddy-switch；也拒绝 MyWorkBuddy 之类前缀不在开头的名字。
 fn is_workbuddy_image_name(name: &str) -> bool {
-    let stem = image_stem(image_name_from_path_str(name));
-    // 🔴 5.13.1 起桌面主进程改名 `WorkBuddy-app.exe`（旧名 `WorkBuddy.exe` 仍是启动器）。
-    // 5.x 前一直没有 `-app` 变体，代码里只认 WorkBuddy/CodeBuddy ⇒ 新版下
-    // 检测不到、也关不掉客户端，切号时「先关客户端」落空，写进去的登录态被活着的客户端盖掉。
-    // 不能用前缀匹配：同目录还有 `WorkBuddyUpdateService.exe`（更新服务），它不该被当客户端杀。
-    ["WorkBuddy", "WorkBuddy-app", "CodeBuddy", "CodeBuddy-app"]
-        .iter()
-        .any(|n| stem.eq_ignore_ascii_case(n))
+    let stem = image_stem(image_name_from_path_str(name)).to_ascii_lowercase();
+    if stem.is_empty() {
+        return false;
+    }
+    const FAMILY_PREFIX: [&str; 2] = ["workbuddy", "codebuddy"];
+    const HELPER_PARTS: [&str; 9] = [
+        "updateservice",
+        "sharetarget",
+        "uninstall",
+        "repair",
+        "crashpad",
+        "switch",
+        "helper",
+        "installer",
+        "setup",
+    ];
+    FAMILY_PREFIX.iter().any(|p| stem.starts_with(*p))
+        && !HELPER_PARTS.iter().any(|bad| stem.contains(*bad))
+        && !stem.contains(' ')
 }
 
 pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
@@ -405,11 +421,12 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 #[cfg(target_os = "windows")]
 fn windows_workbuddy_process_rows() -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
-    let mut rows = Vec::new();
-    rows.extend(windows_tasklist_image_rows("WorkBuddy.exe"));
-    rows.extend(windows_tasklist_image_rows("WorkBuddy-app.exe"));
-    rows.extend(windows_tasklist_image_rows("CodeBuddy.exe"));
-    rows.extend(windows_tasklist_image_rows("CodeBuddy-app.exe"));
+    // 全量枚举后在 Rust 里按「家族前缀」过滤 —— 以后客户端再改名也不用改代码。
+    // tasklist 全量输出一次 (~0.3s) 比四次 /FI 过滤还快。
+    let Some(out) = run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], 5) else {
+        return Vec::new();
+    };
+    let rows = parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout));
     filter_windows_workbuddy_rows(&rows)
         .into_iter()
         .filter(|r| r.pid != self_pid)
@@ -455,7 +472,7 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
 
 #[cfg(target_os = "windows")]
 fn windows_running_workbuddy_exe() -> Option<PathBuf> {
-    let script = "Get-Process -Name WorkBuddy,WorkBuddy-app,CodeBuddy,CodeBuddy-app -ErrorAction SilentlyContinue | \
+    let script = "Get-Process -ErrorAction SilentlyContinue | \
          ForEach-Object { $p = ''; try { $p = $_.Path } catch {}; '{0}|{1}|{2}' -f $_.Id, $_.ProcessName, $p }";
     let stdout = ps_output(script, 5)?;
     for row in filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout)) {
@@ -519,6 +536,65 @@ $out | ForEach-Object { $_ }
     parse_windows_registry_path_lines(&stdout)
 }
 
+/// 5.13.1 起安装目录是 `versions/<ver>/WorkBuddy-app.exe`（根目录只剩启动器）。
+/// 按版本号从大到小扫各安装根，补出可执行文件候选。
+#[cfg(target_os = "windows")]
+fn windows_versioned_exe_candidates() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        roots.push(base.join("Programs").join("WorkBuddy"));
+        roots.push(base.join("Programs").join("CodeBuddy"));
+        roots.push(base.join("Programs").join("WorkBuddyAI"));
+    }
+    if let Ok(pf) = std::env::var("PROGRAMFILES") {
+        let base = PathBuf::from(pf);
+        roots.push(base.join("WorkBuddy"));
+        roots.push(base.join("CodeBuddy"));
+        roots.push(base.join("WorkBuddyAI"));
+    }
+    for drive in existing_windows_drives() {
+        for name in ["WorkBuddy", "WorkBuddyAI", "CodeBuddy"] {
+            roots.push(PathBuf::from(format!("{drive}:\\AdobeAll\\{name}")));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(root.join("versions")) else {
+            continue;
+        };
+        let mut vers: Vec<(Vec<u64>, PathBuf)> = rd
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let key = name
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect::<Vec<u64>>();
+                (key, e.path())
+            })
+            .collect();
+        vers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, dir) in vers.into_iter().rev() {
+            for name in [
+                "WorkBuddy-app.exe",
+                "WorkBuddyAI-app.exe",
+                "CodeBuddy-app.exe",
+                "WorkBuddy.exe",
+                "WorkBuddyAI.exe",
+                "CodeBuddy.exe",
+            ] {
+                let p = dir.join(name);
+                if p.is_file() && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Windows：动态查找 WorkBuddy 可执行文件路径。
 ///
 /// 顺序：运行中进程 Path → 上次成功路径缓存 → 注册表 App Paths / Uninstall
@@ -539,6 +615,15 @@ pub fn windows_workbuddy_exe_path() -> Option<PathBuf> {
     }
 
     for p in windows_registry_exe_candidates() {
+        if is_existing_workbuddy_exe(&p) {
+            persist_workbuddy_exe(&p);
+            return Some(p);
+        }
+    }
+
+    // 5.13.1+ 版本化布局：`<安装根>/versions/<ver>/WorkBuddy-app.exe`。
+    // 注册表/缓存可能指向根目录的启动器或旧路径，这里直接扫各版本目录。
+    for p in windows_versioned_exe_candidates() {
         if is_existing_workbuddy_exe(&p) {
             persist_workbuddy_exe(&p);
             return Some(p);

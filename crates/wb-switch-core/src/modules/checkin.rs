@@ -34,6 +34,17 @@ pub(crate) fn unsupported_checkin_result(account: &Value) -> Value {
     })
 }
 
+/// 是否被用户勾成「不自动签到」（只按账号 `id` 匹配，不按昵称/邮箱）。
+///
+/// 勾选的账号不参与自动周期与批量「全部签到」；单账号手动签到不受影响。
+pub fn auto_checkin_excluded(account: &Value, cfg: &Value) -> bool {
+    account.get("id").and_then(Value::as_str).is_some_and(|id| {
+        cfg.get("excluded_account_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+    })
+}
+
 static CHECKIN_RUNNING: AtomicBool = AtomicBool::new(false);
 static CHECKIN_ACCOUNTS_RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -314,6 +325,15 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     }
     let mut summary = json!({"status": "ok", "accounts": []});
     for acc in accounts {
+        if auto_checkin_excluded(&acc, &cfg) {
+            summary["accounts"].as_array_mut().unwrap().push(json!({
+                "email": account_display_name(&acc),
+                "result": "skipped",
+                "reason": "auto_checkin_disabled",
+                "error": Value::Null,
+            }));
+            continue;
+        }
         let result = checkin_account(&acc).await;
         summary["accounts"].as_array_mut().unwrap().push(json!({
             "email": account_display_name(&acc),
@@ -329,11 +349,32 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
 /// Empty account list is false so the tray keeps offering 一键签到.
 /// 不支持签到的档位（国际版）不参与判定，否则托盘会永远停在「待签到」。
 pub fn all_accounts_checked_in_today() -> bool {
-    accounts_checked_in_today(&load_accounts(), &load_checkin_logs(), &date_str(None))
+    let cfg = load_checkin_config();
+    accounts_checked_in_today_with(
+        &load_accounts(),
+        &load_checkin_logs(),
+        &date_str(None),
+        Some(&cfg),
+    )
 }
 
 pub fn accounts_checked_in_today(accounts: &[Value], logs: &[Value], today: &str) -> bool {
-    let checkable: Vec<&Value> = accounts.iter().filter(|a| checkin_supported(a)).collect();
+    accounts_checked_in_today_with(accounts, logs, today, None)
+}
+
+/// 勾了「不自动签到」的账号不参与「今日是否全部已签」判定，
+/// 否则托盘的一键签到会永远停在待签状态。
+fn accounts_checked_in_today_with(
+    accounts: &[Value],
+    logs: &[Value],
+    today: &str,
+    cfg: Option<&Value>,
+) -> bool {
+    let checkable: Vec<&Value> = accounts
+        .iter()
+        .filter(|a| checkin_supported(a))
+        .filter(|a| !cfg.is_some_and(|c| auto_checkin_excluded(a, c)))
+        .collect();
     if checkable.is_empty() {
         return false;
     }
@@ -362,9 +403,20 @@ pub async fn run_checkin_all() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&CHECKIN_RUNNING) else {
         return json!({"accounts": [], "status": "skipped", "reason": "already_running"});
     };
+    let cfg = load_checkin_config();
     let accounts = load_accounts();
     let mut results: Vec<Value> = Vec::new();
     for acc in accounts {
+        if auto_checkin_excluded(&acc, &cfg) {
+            results.push(json!({
+                "accountId": acc.get("id").cloned().unwrap_or(Value::Null),
+                "email": account_display_name(&acc),
+                "result": "skipped",
+                "reason": "auto_checkin_disabled",
+                "error": Value::Null,
+            }));
+            continue;
+        }
         let r = checkin_account(&acc).await;
         results.push(json!({
             "accountId": acc.get("id").cloned().unwrap_or(Value::Null),
@@ -379,6 +431,15 @@ pub async fn run_checkin_all() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_account_ids_skip_only_matching_ids() {
+        let cfg = json!({"excluded_account_ids": ["a1"]});
+        assert!(auto_checkin_excluded(&json!({"id": "a1", "email": "x@y"}), &cfg));
+        assert!(!auto_checkin_excluded(&json!({"id": "a2"}), &cfg));
+        // 只按账号 id 匹配，不按邮箱/昵称
+        assert!(!auto_checkin_excluded(&json!({"email": "a1", "nickname": "a1"}), &cfg));
+    }
 
     #[tokio::test]
     async fn rejected_refresh_keeps_its_reason_without_submitting_a_checkin() {
