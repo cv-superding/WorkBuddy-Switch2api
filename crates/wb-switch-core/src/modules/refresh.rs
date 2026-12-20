@@ -169,15 +169,35 @@ where
             {
                 return disk;
             }
+            let disk_at = get_str(&disk, "access_token");
+            let mine_at = get_str(&account, "access_token");
+            let disk_has_fresh_at = disk_at.is_some()
+                && disk
+                    .get("expiresAt")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|expiry| expiry > now_ms())
+                && disk.get("needs_relogin").and_then(Value::as_bool) != Some(true);
             if !disk_rt.is_empty() && disk_rt != mine {
-                // 等锁时另一条链路已刷新成功，复用它的 AT，不再轮换一次新 RT。
-                if get_str(&disk, "access_token").is_some()
-                    && disk.get("expiresAt").and_then(Value::as_i64).is_some_and(|expiry| expiry > now_ms())
-                    && disk.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-                {
+                // RT 已轮换：复用最新账号，或改用磁盘中的最新 RT 再尝试。
+                if disk_has_fresh_at {
                     return disk;
                 }
                 account = disk;
+            } else if !disk_rt.is_empty() && disk_rt == mine && disk_has_fresh_at {
+                // 有些 refresh 响应省略 RT，或原样返回同一 RT。即使 RT 相同，
+                // 首个请求已经更新 AT 或 refreshedAt 时，等待者也必须复用该结果，
+                // 否则仍会把同一枚 RT 再提交一次并触发上游重用检测。
+                let disk_refreshed_at = disk
+                    .get("refreshedAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mine_refreshed_at = account
+                    .get("refreshedAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if disk_at != mine_at || disk_refreshed_at > mine_refreshed_at {
+                    return disk;
+                }
             }
         }
     }
@@ -241,16 +261,46 @@ where
     // 这里先重试一次（网络抖动多为瞬时），仍失败就**原样返回、不落盘**：
     // 旧的 access token 可能还有效，后续请求会再试；瞬时失败交给反代的失败冷却去兜，
     // 而不是给账号判死刑。
-    if resp.get("code").and_then(Value::as_i64) == Some(-1) {
+    if resp.get("http_status").is_none()
+        && resp.get("code").and_then(Value::as_i64) == Some(-1)
+    {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         resp = request(url, headers).await;
-        if resp.get("code").and_then(Value::as_i64) == Some(-1) {
+        if resp.get("http_status").is_none()
+            && resp.get("code").and_then(Value::as_i64) == Some(-1)
+        {
             return account;
         }
     }
 
+    // HTTP errors are not automatically credential failures. `http_request` keeps the
+    // transport status separately so gateway 429/5xx responses (including HTML/text
+    // bodies) leave the account eligible for a later retry instead of permanently
+    // setting `needs_relogin`. Do not retry these here: an upstream may already have
+    // processed the refresh token before a gateway failed to return its response.
+    if resp
+        .get("http_status")
+        .and_then(Value::as_u64)
+        .is_some_and(|status| status == 429 || (500..=599).contains(&status))
+    {
+        return account;
+    }
+
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
+        // A bare HTTP status is not an explicit business/auth rejection. Keep the one
+        // unambiguous HTTP auth response (401) as relogin-worthy; other status-only
+        // responses (e.g. a non-JSON 403 from a gateway) should remain retryable later.
+        if resp
+            .get("http_status")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| {
+                (400..=499).contains(&status) && status != 401 && code == status as i64
+            })
+        {
+            return account;
+        }
+
         // 先排除「我们手里的 RT 已经被别的链路换掉」这种情况：上游对重复提交的 RT
         // 会回 `revoked`，但新 RT 可能已经落盘了。此时判红标等于把好号写死。
         if !uid.is_empty() {
@@ -502,6 +552,152 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(first["needs_relogin"], true);
         assert_eq!(second["needs_relogin"], true);
+    }
+
+    #[tokio::test]
+    async fn transient_http_statuses_do_not_mark_accounts_for_relogin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for status in [429u16, 500, 502, 503] {
+            let account = json!({
+                "id": format!("transient-{status}"),
+                "uid": format!("transient-user-{status}"),
+                "access_token": "still-valid-access",
+                "refresh_token": "still-valid-refresh",
+            });
+            let saved = StdMutex::new(None::<Value>);
+            let calls = AtomicUsize::new(0);
+            let response_code = if status == 502 { -1 } else { status as i64 };
+            let request = |_: String, _: HashMap<String, String>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    json!({
+                        "code": response_code,
+                        "http_status": status,
+                        "message": "temporary gateway failure"
+                    })
+                }
+            };
+            let result = refresh_account_token_with(
+                account,
+                Vec::new,
+                |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
+                request,
+                |_: &Value, _: Option<&str>| {
+                    panic!("transient HTTP failures cannot trigger success sync")
+                },
+            )
+            .await;
+
+            assert_ne!(result["needs_relogin"], true, "HTTP {status}");
+            assert!(
+                saved.lock().unwrap().is_none(),
+                "HTTP {status} must not persist a relogin flag"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "HTTP {status} must not retry a response with an HTTP status"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_refreshes_reuse_new_access_when_refresh_token_is_unchanged_or_omitted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (case, response_rt) in [
+            ("omitted", None),
+            ("unchanged", Some("shared-refresh".to_string())),
+        ] {
+            let initial = json!({
+                "id": format!("same-rt-{case}"),
+                "uid": format!("same-rt-user-{case}"),
+                "edition": "international",
+                "access_token": "old-access",
+                "refresh_token": "shared-refresh",
+                "expiresAt": now_ms() - 1,
+                "refreshedAt": now_ms() - 1_000,
+            });
+            let store = StdMutex::new(vec![initial.clone()]);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let load = || store.lock().unwrap().clone();
+            let save = |account: &Value| store.lock().unwrap()[0] = account.clone();
+            let calls_for_request = Arc::clone(&calls);
+            let request_rt = response_rt.clone();
+            let request = move |_: String, headers: HashMap<String, String>| {
+                calls_for_request.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    headers.get("X-Refresh-Token").map(String::as_str),
+                    Some("shared-refresh")
+                );
+                let returned_rt = request_rt.clone();
+                async move {
+                    let mut data = json!({
+                        "accessToken": "new-access",
+                        "expiresIn": 3_600,
+                    });
+                    if let Some(refresh_token) = returned_rt {
+                        data["refreshToken"] = json!(refresh_token);
+                    }
+                    json!({"code": 0, "data": data})
+                }
+            };
+            let sync = |_: &Value, _: Option<&str>| {};
+            let (first, waiter) = tokio::join!(
+                refresh_account_token_with(initial.clone(), load, save, &request, sync),
+                refresh_account_token_with(initial, load, save, &request, sync),
+            );
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "case={case}");
+            for result in [first, waiter] {
+                assert_eq!(result["access_token"], "new-access", "case={case}");
+                assert_eq!(result["refresh_token"], "shared-refresh", "case={case}");
+                assert_ne!(result["needs_relogin"], true, "case={case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn network_failures_still_retry_once_without_marking_relogin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let account = json!({
+            "id": "network-retry",
+            "uid": "network-retry-user",
+            "access_token": "old-access",
+            "refresh_token": "network-refresh",
+        });
+        let calls = AtomicUsize::new(0);
+        let request = |_: String, _: HashMap<String, String>| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    json!({"code": -1, "message": "connection reset"})
+                } else {
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "accessToken": "new-access",
+                            "refreshToken": "new-refresh",
+                            "expiresIn": 3600
+                        }
+                    })
+                }
+            }
+        };
+        let result = refresh_account_token_with(
+            account,
+            Vec::new,
+            |_: &Value| {},
+            request,
+            |_: &Value, _: Option<&str>| {},
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(result["access_token"], "new-access");
+        assert_ne!(result["needs_relogin"], true);
     }
 
     #[tokio::test]

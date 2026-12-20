@@ -644,7 +644,7 @@ fn http_client() -> &'static reqwest::Client {
 ///
 /// 行为对齐 Python 版：
 /// - 2xx：解析 body 为 JSON；
-/// - HTTP 错误：body 可解析则返回其 JSON，否则 `{"code": <status>, "message": <body 前 500 字符>}`；
+/// - HTTP 错误：保留 body JSON（对象上附加 `http_status`）；非 JSON 则返回状态码、摘要和 `http_status`；
 /// - 网络错误：`{"code": -1, "message": <原因>}`。
 pub async fn http_request(
     url: &str,
@@ -653,6 +653,26 @@ pub async fn http_request(
     headers: Option<&HashMap<String, String>>,
 ) -> Value {
     http_request_with_proxy(url, method, body, headers, None).await
+}
+
+fn http_error_response(status: u16, text: &str) -> Value {
+    let summary: String = text.chars().take(500).collect();
+    let mut response = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(object)) => Value::Object(object),
+        Ok(body) => json!({
+            "code": status,
+            "message": summary,
+            "body": body,
+        }),
+        Err(_) => json!({
+            "code": status,
+            "message": summary,
+        }),
+    };
+    if let Some(object) = response.as_object_mut() {
+        object.insert("http_status".to_string(), json!(status));
+    }
+    response
 }
 
 /// 通用 HTTP 请求，可为单次请求显式指定 HTTP/HTTPS 代理。
@@ -694,12 +714,7 @@ pub async fn http_request_with_proxy(
             if status.is_success() {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             } else {
-                serde_json::from_str(&text).unwrap_or_else(|_| {
-                    json!({
-                        "code": status.as_u16(),
-                        "message": text.chars().take(500).collect::<String>(),
-                    })
-                })
+                http_error_response(status.as_u16(), &text)
             }
         }
         Err(e) => json!({"code": -1, "message": e.to_string()}),
@@ -784,6 +799,35 @@ mod tests {
             .single()
             .expect("test timestamp must be unambiguous")
             .timestamp_millis()
+    }
+
+    #[tokio::test]
+    async fn http_request_preserves_status_for_non_json_gateway_errors() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = "upstream unavailable";
+            write!(
+                stream,
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let response =
+            http_request(&format!("http://{address}/refresh"), "POST", None, None).await;
+        server.join().unwrap();
+
+        assert_eq!(response["code"], 502);
+        assert_eq!(response["http_status"], 502);
+        assert_eq!(response["message"], "upstream unavailable");
     }
 
     #[test]
