@@ -594,6 +594,47 @@ fn insert_edge_sync_mapping(db_path: &Path, new_cid: &str, target_uid: &str) -> 
     }
 }
 
+/// 把已共享会话的云端映射切到目标账号，返回实际写入的会话数量。
+fn reassign_edge_sync_mappings(db_path: &Path, session_ids: &[String], target_uid: &str) -> i64 {
+    if session_ids.is_empty() || !db_path.is_file() {
+        return 0;
+    }
+    let Some(conn) = open_db(db_path, false) else {
+        return 0;
+    };
+    if !table_exists(&conn, "edge_sync_mapping") {
+        return 0;
+    }
+
+    let channel = format!("convmsg:{target_uid}");
+    let now = now_secs();
+    let mut written = 0;
+    for session_id in session_ids {
+        let updated = conn.execute(
+            "UPDATE edge_sync_mapping SET msg_channel = ?1 \
+             WHERE session_id = ?2 OR conversation_id = ?2",
+            rusqlite::params![&channel, session_id],
+        );
+        match updated {
+            Ok(rows) if rows > 0 => written += 1,
+            Ok(_) => {
+                if conn
+                    .execute(
+                        "INSERT OR REPLACE INTO edge_sync_mapping \
+                         (session_id, conversation_id, msg_channel, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![session_id, session_id, &channel, now],
+                    )
+                    .is_ok()
+                {
+                    written += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    written
+}
+
 /// 切换前把勾选的会话复制到目标账号（国内版；保留旧签名）。
 pub fn copy_sessions_for_switch(target_acc: &Value, session_ids: &[String]) -> Option<Value> {
     copy_sessions_for_switch_for(Edition::Domestic, target_acc, session_ids)
@@ -679,11 +720,28 @@ pub fn share_sessions_for_switch_for(
         .filter(|s| !s.is_empty())
         .or_else(|| current_user_uid_for(edition))
         .ok_or_else(|| "无法确定目标账号 uid".to_string())?;
-    share_sessions_in(&workbuddy_db_path_for(edition), &uid)
+    share_sessions_in_with_mapping(
+        &workbuddy_db_path_for(edition),
+        &uid,
+        Some(&edge_sync_db_path_for(edition)),
+    )
 }
 
 /// `share_sessions_for_switch` 的实现（可传入 db 路径与目标 uid，便于单测）。
+#[cfg(test)]
 fn share_sessions_in(db: &Path, target_uid: &str) -> Result<Value, String> {
+    share_sessions_in_with_mapping(db, target_uid, None)
+}
+
+/// 共享会话并可选地把云端映射切到目标账号。
+///
+/// `sessions.user_id = ''` 只影响本地侧栏可见性；`edge_sync_mapping.msg_channel`
+/// 仍决定云端同步归属，因此切号时必须一起改写。测试可传入隔离的映射库。
+fn share_sessions_in_with_mapping(
+    db: &Path,
+    target_uid: &str,
+    edge_db: Option<&Path>,
+) -> Result<Value, String> {
     if !db.is_file() {
         return Err(format!("找不到 {db:?}"));
     }
@@ -702,11 +760,26 @@ fn share_sessions_in(db: &Path, target_uid: &str) -> Result<Value, String> {
         )
         .unwrap_or(0);
 
+    let shared_ids: Vec<String> = {
+        let sql_ids = format!(
+            "SELECT id FROM sessions \
+             WHERE deleted_at IS NULL AND {SQL_NOT_CLAW}"
+        );
+        let mut stmt = conn.prepare(&sql_ids).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+
     let sql_share = format!(
         "UPDATE sessions SET user_id = '' \
          WHERE deleted_at IS NULL AND user_id <> '' AND {SQL_NOT_CLAW}"
     );
     let shared = conn.execute(&sql_share, []).map_err(|e| e.to_string())?;
+    let mapping_reassigned = edge_db
+        .map(|path| reassign_edge_sync_mappings(path, &shared_ids, target_uid))
+        .unwrap_or(0);
 
     // 分组（spaces）归属对齐。
     //
@@ -744,6 +817,7 @@ fn share_sessions_in(db: &Path, target_uid: &str) -> Result<Value, String> {
         "total": alive,
         "shared": shared as i64,
         "skippedClaw": skipped_claw,
+        "mappingReassigned": mapping_reassigned,
         "spacesReassigned": spaces_reassigned,
         "displayNames": display_names,
     }))
@@ -919,6 +993,78 @@ mod tests {
         assert_eq!(sess_uid, "", "会话应保持无主，才能跨账号共享");
         assert_eq!(sess_space, "sp1", "分组绑定不能被清掉");
         assert_eq!(space_uid, "uid-new", "分组归属应跟到目标账号");
+    }
+
+    #[test]
+    fn share_sessions_reassigns_cloud_mapping_to_target_account() {
+        let db = temp_db("share-mapping");
+        let edge_db = temp_db("share-edge-mapping");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT, cwd TEXT, title TEXT,
+                created_at INTEGER, updated_at INTEGER, deleted_at INTEGER);
+             INSERT INTO sessions VALUES
+                ('s1','uid-old','C:/proj','普通会话',1,1,NULL),
+                ('s2','uid-old','C:/Users/x/WorkBuddy/Claw','Claw 会话',1,1,NULL),
+                ('s3','','C:/already/shared','已共享会话',1,1,NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = Connection::open(&edge_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE edge_sync_mapping (
+                session_id TEXT PRIMARY KEY,
+                conversation_id TEXT,
+                msg_channel TEXT,
+                created_at INTEGER);
+             INSERT INTO edge_sync_mapping VALUES
+                ('s1','s1','convmsg:uid-old',1),
+                ('s2','s2','convmsg:uid-old',1),
+                ('s3','s3','convmsg:uid-old',1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let report = share_sessions_in_with_mapping(&db, "uid-new", Some(&edge_db)).unwrap();
+        assert_eq!(report["shared"], 1, "只共享普通会话: {report}");
+        assert_eq!(
+            report["mappingReassigned"], 2,
+            "普通会话（含已共享会话）的云端归属应切到目标账号: {report}"
+        );
+
+        let conn = Connection::open(&edge_db).unwrap();
+        let s1: String = conn
+            .query_row(
+                "SELECT msg_channel FROM edge_sync_mapping WHERE session_id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let s2: String = conn
+            .query_row(
+                "SELECT msg_channel FROM edge_sync_mapping WHERE session_id='s2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let s3: String = conn
+            .query_row(
+                "SELECT msg_channel FROM edge_sync_mapping WHERE session_id='s3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s1, "convmsg:uid-new");
+        assert_eq!(s2, "convmsg:uid-old", "Claw 会话的云端归属不能被改动");
+        assert_eq!(
+            s3, "convmsg:uid-new",
+            "已经共享的会话再次切号也要跟随目标账号"
+        );
+
+        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_file(edge_db);
     }
 
     #[test]
