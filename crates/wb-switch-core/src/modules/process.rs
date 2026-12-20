@@ -373,6 +373,19 @@ fn parse_windows_registry_path_lines(stdout: &str) -> Vec<PathBuf> {
     out
 }
 
+/// A hidden directory under `versions/` is an updater staging area, not an install.
+#[cfg(any(target_os = "windows", test))]
+fn is_staging_version_path(path: &Path) -> bool {
+    let components: Vec<_> = path.components().collect();
+    components.windows(2).any(|pair| {
+        pair[0]
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("versions")
+            && pair[1].as_os_str().to_string_lossy().starts_with('.')
+    })
+}
+
 /// 路径最后一段必须是 WorkBuddy/CodeBuddy 映像名（忽略 .exe）。
 fn is_workbuddy_exe_file_name(path: &Path) -> bool {
     let owned = path
@@ -384,7 +397,7 @@ fn is_workbuddy_exe_file_name(path: &Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn is_existing_workbuddy_exe(path: &Path) -> bool {
-    path.is_file() && is_workbuddy_exe_file_name(path)
+    path.is_file() && is_workbuddy_exe_file_name(path) && !is_staging_version_path(path)
 }
 
 /// 记住已存在的 exe；缓存已是同一路径则不重复写。
@@ -560,6 +573,11 @@ fn windows_versioned_exe_candidates() -> Vec<PathBuf> {
             roots.push(PathBuf::from(format!("{drive}:\\AdobeAll\\{name}")));
         }
     }
+    windows_versioned_exe_candidates_in(&roots)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_versioned_exe_candidates_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for root in roots {
         let Ok(rd) = std::fs::read_dir(root.join("versions")) else {
@@ -567,14 +585,17 @@ fn windows_versioned_exe_candidates() -> Vec<PathBuf> {
         };
         let mut vers: Vec<(Vec<u64>, PathBuf)> = rd
             .flatten()
-            .map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !e.path().is_dir() {
+                    return None;
+                }
                 let key = name
                     .split(|c: char| !c.is_ascii_digit())
                     .filter(|s| !s.is_empty())
                     .filter_map(|s| s.parse::<u64>().ok())
                     .collect::<Vec<u64>>();
-                (key, e.path())
+                (!key.is_empty()).then(|| (key, e.path()))
             })
             .collect();
         vers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1286,6 +1307,66 @@ pub fn launch_workbuddy(progress: Option<&dyn Fn(&str)>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct VersionedInstallFixture(PathBuf);
+
+    impl VersionedInstallFixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("wb-launch-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn executable(&self, version: &str, name: &str) -> PathBuf {
+            let dir = self.0.join("versions").join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, b"synthetic fixture; never execute").unwrap();
+            path
+        }
+    }
+
+    impl Drop for VersionedInstallFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn versioned_launcher_never_selects_staging_or_hidden_installs() {
+        let fixture = VersionedInstallFixture::new();
+        let stable = fixture.executable("5.13.1", "WorkBuddy-app.exe");
+        fixture.executable(".5.14.0.staging", "WorkBuddy-app.exe");
+        fixture.executable(".99.0.0", "WorkBuddy.exe");
+        assert_eq!(
+            windows_versioned_exe_candidates_in(&[fixture.0.clone()]),
+            vec![stable]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn versioned_launcher_rejects_existing_staging_exes_from_cached_or_registry_paths() {
+        let fixture = VersionedInstallFixture::new();
+        let stable = fixture.executable("5.13.1", "WorkBuddy-app.exe");
+        let staging = fixture.executable(".5.14.0.staging", "WorkBuddy-app.exe");
+        assert!(is_existing_workbuddy_exe(&stable));
+        assert!(!is_existing_workbuddy_exe(&staging));
+    }
+
+    #[test]
+    fn versioned_launcher_preserves_numeric_order_and_existing_files_only() {
+        let fixture = VersionedInstallFixture::new();
+        let older = fixture.executable("5.9.9", "WorkBuddy-app.exe");
+        let newer = fixture.executable("5.13.1", "WorkBuddy-app.exe");
+        std::fs::create_dir_all(fixture.0.join("versions/5.99.0")).unwrap();
+        assert_eq!(
+            windows_versioned_exe_candidates_in(&[fixture.0.clone()]),
+            vec![newer, older]
+        );
+        assert!(windows_versioned_exe_candidates_in(&[fixture.0.join("missing")]).is_empty());
+    }
 
     #[test]
     fn self_image_names_are_detected() {
