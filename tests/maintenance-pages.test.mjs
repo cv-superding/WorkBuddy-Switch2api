@@ -163,6 +163,13 @@ test("cache progress listener registered after unmount is immediately released",
   assert.equal(released, 1);
 });
 
+test("opening check-in settings with an empty account store requests accounts once", async (t) => {
+  const f = await loadMaintenance(t);
+  assert.deepEqual(f.accountStore.accounts, []);
+  await ready(f.mount(f.AutoCheckinSettings));
+  assert.equal(f.accountStore.fetchAllCalls, 1);
+});
+
 for (const [name, component, getKey, saveKey, field, initial, valueA, valueB] of [
   ["check-in", "AutoCheckinSettings", "getAutoCheckinConfig", "saveAutoCheckinConfig", "ac-keep", checkinConfig(), "9", "10"],
   ["rotation", "AutoRotateSettings", "getAutoRotateConfig", "saveAutoRotateConfig", "ar-interval", rotateConfig(), "9", "10"],

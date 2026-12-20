@@ -34,6 +34,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
       export { api } from 'maintenance:api';
       export { toast } from 'maintenance:toast';
       export { events } from 'maintenance:events';
+      export { accountStore } from 'maintenance:store';
     `],
     ["maintenance:api", `
       export const api = {}; export const asError = (error) => String(error?.message ?? error); export const isDemoMode = () => false; export const isDesktop = () => Boolean(globalThis.window?.__TAURI_INTERNALS__); export const isWebui = () => !isDesktop();
@@ -47,7 +48,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
     ["maintenance:i18n", `const labels = { 'settings.saved': '已保存', 'settings.checkin.saveConfig': '保存', 'settings.checkin.checkAll': '立即签到', 'settings.rotate.checkNow': '立即检查并切换', 'settings.update.saveProxy': '保存' }; export const t = (text, values = {}) => (labels[text] ?? text).replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all)); export const useLang = () => 'zh'; export const setLang = () => {}; export const LANGS = [];`],
     ["maintenance:theme", "export const getThemePreference = () => 'system'; export const setThemePreference = () => {}; export const subscribeTheme = () => () => {};"],
     ["maintenance:update", "export const GITHUB_RELEASE_URL = 'https://example.test/releases'; export const GITHUB_REPOSITORY_URL = 'https://example.test'; export const openReleaseUrl = () => {};"],
-    ["maintenance:store", "export const useAccountsStore = (selector) => selector({ demoMode: false, switching: false, fetch: async () => {} });"],
+    ["maintenance:store", `export const accountStore = { accounts: [], demoMode: false, switching: false, fetchAllCalls: 0, async fetchAll() { this.fetchAllCalls++; } }; export const useAccountsStore = Object.assign((selector) => selector(accountStore), { getState: () => accountStore });`],
   ]);
   const stubs = new Map();
   const { module } = await runnerImport("maintenance:entry", {
