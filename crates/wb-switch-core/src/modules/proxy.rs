@@ -31,7 +31,7 @@ use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 
 use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
-use super::edition::{edition_of, Edition};
+use super::edition::{desktop_user_agent, edition_of, Edition};
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
 
@@ -39,8 +39,17 @@ use super::sse::SseDecoder;
 mod proxy_config;
 
 const CONFIG_FILE: &str = "proxy.json";
-const DEFAULT_CLIENT_VERSION: &str = "5.5.4";
-const DEFAULT_CLI_VERSION: &str = "2.137.1";
+/// 国内版 **chat** 上游基址：官方桌面端 `product.json` 的 `endpoint` 与 5.8.3
+/// 真机抓包都是 `https://www.workbuddy.cn`。
+///
+/// 🔴 `www.codebuddy.cn` / `copilot.tencent.com` 是 CodeBuddy IDE / CLI 的入口。
+/// 拿 WorkBuddy 的 token 去打这两个域名、再配 `X-IDE-*` 头族，会被上游按
+/// 「非官方桌面端形态」识别：**首条请求放行，随后整个会话连同 refresh token
+/// 一起吊销**（issue #11，APISIX HTML 401 → 12153 `refresh token revoked`）。
+/// 同类项目已用同一套形态修复并验证（TraeWorkAssistant#278 / PR #279）。
+const CN_CHAT_ENDPOINT: &str = "https://www.workbuddy.cn";
+/// 国内版 chat 请求的 `X-Domain`：必须与 chat host 一致，官方桌面端固定这个值。
+const CN_CHAT_DOMAIN: &str = "www.workbuddy.cn";
 /// token 剩余有效期小于该值时先刷新再出站。
 const REFRESH_MARGIN_MS: i64 = 2 * 60 * 60 * 1000;
 /// 单账号失败后的冷却时间。
@@ -258,6 +267,263 @@ fn neutralize_bare_at(text: &str) -> Option<String> {
     Some(text.replace(" @ ", " ＠ "))
 }
 
+/// 非用户文本里的第三方客户端**自述句**（上游按「你是 XX 客户端」判非官方渠道）。
+///
+/// 只改身份句本身，**不动行为指令**（工具用法 / 环境说明 / 任务规则原样保留）。
+/// user / tool 内容不在此列 —— 那是用户数据，改了会让模型看到与磁盘不一致的内容。
+fn strip_client_identity_phrases(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut hit = false;
+    for (from, to) in [
+        (
+            "You are ZCode, an interactive agent",
+            "You are a helpful AI assistant.",
+        ),
+        (
+            "You are an interactive agent in TraeCode",
+            "You are an interactive agent",
+        ),
+        (
+            "Sisyphus-Junior - Focused executor from OhMyOpenCode",
+            "Sisyphus-Junior - Focused executor",
+        ),
+        // Claude Code 的环境注入片段。上游按「长前缀 + 这句」的组合判非官方渠道；
+        // 只把 `Main` 换成 `Default`，语义与分支信息都不丢。
+        (
+            "Main branch (you will usually use this for PRs)",
+            "Default branch (you will usually use this for PRs)",
+        ),
+    ] {
+        if out.contains(from) {
+            out = out.replace(from, to);
+            hit = true;
+        }
+    }
+    // Claude Code / Codex CLI 的自述句整句替换（到句号或换行为止）。
+    for prefix in [
+        "You are Claude Code",
+        "You are a coding agent running in the Codex CLI",
+    ] {
+        if let Some(next) = replace_identity_sentence(&out, prefix) {
+            out = next;
+            hit = true;
+        }
+    }
+    if hit {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 通用「自我介绍 + 来源」句式：
+/// `You are [an] <≤3 个修饰词> [agent|assistant|model|AI|LLM] powered by/built on/…`
+///
+/// 上游把这种句式当成非官方客户端（单独的品牌词反而放行），因此整句换成中性句。
+/// 动词窗口限 300 字节、修饰词限 3 个，避免误伤
+/// `You are free to use tools built by ...` 这类动宾句。
+fn strip_generic_identity_sentences(text: &str) -> Option<String> {
+    const VERBS: &[&str] = &[
+        "powered by",
+        "built on",
+        "built by",
+        "created by",
+        "developed by",
+        "made by",
+        "trained by",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    // cursor = 已经写进 out 的位置；scan = 当前搜索位置。两者必须分开：
+    // 候选句没命中时只推进 scan，否则末尾补写会连同前面的正文一起丢掉。
+    let mut cursor = 0usize;
+    let mut scan = 0usize;
+    let mut hit = false;
+    while let Some(rel) = lower[scan..].find("you are") {
+        let start = scan + rel;
+        let prev_ok = start == 0
+            || !text[..start]
+                .chars()
+                .next_back()
+                .map(|c| c.is_alphanumeric())
+                .unwrap_or(false);
+        let after = start + "you are".len();
+        let boundary_ok = text[after..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false);
+        if !prev_ok || !boundary_ok {
+            scan = after;
+            continue;
+        }
+        let window_end = cut_at(text, (after + 300).min(text.len()));
+        let window = &text[after..window_end];
+        let line_end = window.find('\n').unwrap_or(window.len());
+        let clause = &window[..line_end];
+        let clause_lower = clause.to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for verb in VERBS {
+            if let Some(p) = clause_lower.find(verb) {
+                if best.map(|(bp, _)| p < bp).unwrap_or(true) {
+                    best = Some((p, verb.len()));
+                }
+            }
+        }
+        let Some((verb_pos, verb_len)) = best else {
+            scan = after;
+            continue;
+        };
+        if !is_identity_sentence_prefix(clause[..verb_pos].trim()) {
+            scan = after;
+            continue;
+        }
+        let tail = &clause[verb_pos + verb_len..];
+        let end_rel = sentence_end(tail).unwrap_or(tail.len());
+        let end = after + verb_pos + verb_len + end_rel;
+        out.push_str(&text[cursor..start]);
+        out.push_str("You are a helpful AI assistant.");
+        cursor = end;
+        scan = end;
+        hit = true;
+    }
+    if !hit {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+/// `prefix` 是否形如「冠词 + 0~3 个修饰词 + 可选身份名词」。
+fn is_identity_sentence_prefix(prefix: &str) -> bool {
+    let mut words: Vec<&str> = prefix
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| c == ',' || c == ':'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.first().map(|w| {
+        w.eq_ignore_ascii_case("a") || w.eq_ignore_ascii_case("an") || w.eq_ignore_ascii_case("the")
+    }) == Some(true)
+    {
+        words.remove(0);
+    }
+    let noun = words
+        .last()
+        .map(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "agent" | "assistant" | "model" | "ai" | "llm"
+            )
+        })
+        .unwrap_or(false);
+    words.len() - usize::from(noun) <= 3
+}
+
+/// 句号后必须跟空白（或到句尾）才算句子结束，避免切在 `v1.2` 这类小数上。
+fn sentence_end(tail: &str) -> Option<usize> {
+    for (i, b) in tail.bytes().enumerate() {
+        if b == b'.' {
+            let next = tail[i + 1..].chars().next();
+            if next.map(|c| c.is_whitespace()).unwrap_or(true) {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// 把从 `prefix` 开始、到下一个句号/换行为止的整句换成中性自述。
+///
+/// 找不到句号/换行、或句子超过 800 字节时，只替换 `prefix` 本身 —— 避免把
+/// 后面整段行为指令一起吞掉。
+fn replace_identity_sentence(text: &str, prefix: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let needle = prefix.to_ascii_lowercase();
+    let pos = lower.find(&needle)?;
+    let tail = &text[pos..];
+    let end = match (tail.find('.').map(|i| i + 1), tail.find('\n')) {
+        (Some(dot), Some(nl)) => Some(dot.min(nl)),
+        (Some(dot), None) => Some(dot),
+        (None, Some(nl)) => Some(nl),
+        (None, None) => None,
+    }
+    .filter(|end| *end <= 800)
+    .unwrap_or(prefix.len());
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..pos]);
+    out.push_str("You are a helpful AI assistant.");
+    out.push_str(&tail[end..]);
+    Some(out)
+}
+
+/// 删掉 Claude Code 2.1.37+ 注入在 system 首部的**计费归因头**。
+///
+/// 上游把 `x-anthropic-billing-header` / `...-hdr` 当保留关键字，出现即
+/// `11128 unapproved channel`。整行删除（值里可能还有 `cch=` 等参数，
+/// 只删到分号会把键名留在出站文本里）。
+fn strip_billing_header_lines(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut hit = false;
+    for line in text.split_inclusive('\n') {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if lower.starts_with("x-anthropic-billing-header:")
+            || lower.starts_with("x-anthropic-billing-hdr:")
+        {
+            hit = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if hit {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 非用户文本里的客户端品牌词（目前是 ZCode）。
+///
+/// 只处理 system / developer 与工具描述；assistant 历史里的品牌词可能是事实内容，
+/// 只做身份句清洗，不做全量替换。
+fn replace_client_brand(text: &str) -> Option<String> {
+    if !text.contains("ZCode") {
+        return None;
+    }
+    Some(
+        text.replace("ZCode's", "the assistant's")
+            .replace("ZCode", "the assistant"),
+    )
+}
+
+/// 非用户文本的客户端身份清洗总入口。`brand = true` 时连品牌词一起替换。
+fn neutralize_client_identity(text: &str, brand: bool) -> Option<String> {
+    let mut out = text.to_string();
+    let mut hit = false;
+    if let Some(v) = strip_client_identity_phrases(&out) {
+        out = v;
+        hit = true;
+    }
+    if let Some(v) = strip_generic_identity_sentences(&out) {
+        out = v;
+        hit = true;
+    }
+    if let Some(v) = strip_billing_header_lines(&out) {
+        out = v;
+        hit = true;
+    }
+    if brand {
+        if let Some(v) = replace_client_brand(&out) {
+            out = v;
+            hit = true;
+        }
+    }
+    if hit {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// **国内版**出站前的主动清洗：抹掉渠道校验会认的「指令文本指纹」。
 ///
 /// 为什么必须主动做（而不是等 11128 再自愈）：
@@ -303,6 +569,10 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
                     next = v;
                     hits += 1;
                 }
+                if let Some(v) = neutralize_client_identity(&next, is_system_prompt) {
+                    next = v;
+                    hits += 1;
+                }
                 *s = next;
             }
             Value::Array(parts) => {
@@ -326,6 +596,10 @@ fn neutralize_domestic_fingerprints(messages: &mut Value, degraded: &mut Vec<Str
                         hits += 1;
                     }
                     if let Some(v) = neutralize_bare_at(&next) {
+                        next = v;
+                        hits += 1;
+                    }
+                    if let Some(v) = neutralize_client_identity(&next, is_system_prompt) {
                         next = v;
                         hits += 1;
                     }
@@ -415,6 +689,46 @@ fn strip_dsh_tool_guidance(text: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+/// 工具声明收敛成官方 Chat Completions 形态：
+/// `{"type":"function","function":{name,description,parameters[,strict]}}`。
+///
+/// 老客户端可能把 `{name, description, parameters}` 直接放在根层；上游只认
+/// 包了一层的 `function` 结构。ZCode / Codex 这类现代客户端的结构本来就对，
+/// 此函数对它们是 no-op。
+fn normalize_tools_shape(tools: &mut Value, degraded: &mut Vec<String>) {
+    let Some(arr) = tools.as_array_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for tool in arr.iter_mut() {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        if !obj.contains_key("function") {
+            let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut func = serde_json::Map::new();
+            func.insert("name".to_string(), json!(name));
+            for key in ["description", "parameters", "strict"] {
+                if let Some(v) = obj.get(key) {
+                    func.insert(key.to_string(), v.clone());
+                }
+            }
+            obj.clear();
+            obj.insert("type".to_string(), json!("function"));
+            obj.insert("function".to_string(), Value::Object(func));
+            changed = true;
+        } else if obj.get("type").and_then(Value::as_str) != Some("function") {
+            obj.insert("type".to_string(), json!("function"));
+            changed = true;
+        }
+    }
+    if changed {
+        degraded.push("tools-shape".to_string());
+    }
+}
+
 /// 工具描述同样在扫描范围内（`tools[].function.description`）。
 fn neutralize_domestic_tool_descriptions(tools: &mut Value, degraded: &mut Vec<String>) {
     let Some(arr) = tools.as_array_mut() else {
@@ -435,6 +749,10 @@ fn neutralize_domestic_tool_descriptions(tools: &mut Value, degraded: &mut Vec<S
             hits += 1;
         }
         if let Some(v) = neutralize_bare_at(&next) {
+            next = v;
+            hits += 1;
+        }
+        if let Some(v) = neutralize_client_identity(&next, true) {
             next = v;
             hits += 1;
         }
@@ -1582,8 +1900,19 @@ async fn take_account(
 
 // ---------------------------------------------------------------- 上游
 
+/// 对话请求的上游基址。
+///
+/// 国内版必须走官方桌面端的 `www.workbuddy.cn`（见 [`CN_CHAT_ENDPOINT`]）；
+/// 账号接口（OAuth / refresh）仍在 `www.codebuddy.cn`，两条链路不要混用。
+fn chat_endpoint(acc: &Value) -> &'static str {
+    match edition_of(acc) {
+        Edition::Domestic => CN_CHAT_ENDPOINT,
+        Edition::International => Edition::International.api_endpoint(),
+    }
+}
+
 fn chat_url(acc: &Value) -> String {
-    format!("{}/v2/chat/completions", upstream_endpoint(acc))
+    format!("{}/v2/chat/completions", chat_endpoint(acc))
 }
 
 /// 当前官方客户端的**模型目录主源**（2026-12 两域实测均 200，鉴权后下发完整清单）。
@@ -1702,8 +2031,51 @@ fn hex_id() -> String {
     format!("{:032x}", nanos ^ 0x5eed_5eed_5eed_5eedu128)
 }
 
-/// 组装出站头族（对齐官方桌面端，缺字段用 X-No-* 约定）。
+/// 组装 chat 出站头族。
+///
+/// 两档的形态**不能共用**：
+/// - **国内版**：官方桌面端只发 `authorization / user-agent / x-domain / x-product /
+///   x-request-id / x-user-id`（外加 content-type / accept）。多带的 `X-IDE-*` /
+///   `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端
+///   —— 首条请求 200，随后整个会话连同 refresh token 被吊销（issue #11）。
+/// - **国际版**：`X-Conversation-*` 三头是渠道校验的必需项，保持原样。
 fn chat_headers(acc: &Value) -> HashMap<String, String> {
+    match edition_of(acc) {
+        Edition::Domestic => domestic_chat_headers(acc),
+        Edition::International => international_chat_headers(acc),
+    }
+}
+
+/// 国内版：严格对齐官方 WorkBuddy 桌面端真机抓包。
+///
+/// 头集合来自 5.8.3 桌面端日志的逐头对照（TraeWorkAssistant#278 / PR #279，
+/// 修复后连续 214 次请求全 200、不再吊销），**不要**再把 `X-IDE-*`、`Origin`、
+/// `Referer`、`X-B3-*` 加回来 —— 每多一个官方不发的头，都是风控的一条判据。
+fn domestic_chat_headers(acc: &Value) -> HashMap<String, String> {
+    let mut h = HashMap::new();
+    let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
+    let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
+
+    h.insert("Content-Type".into(), "application/json".into());
+    h.insert("Accept".into(), "text/event-stream".into());
+    h.insert("User-Agent".into(), desktop_user_agent());
+    if !at.is_empty() {
+        h.insert("Authorization".into(), format!("Bearer {at}"));
+    }
+    if !uid.is_empty() {
+        h.insert("X-User-Id".into(), uid.into());
+    }
+    // 🔴 必须与 chat host 一致，不能沿用账号库里的 OAuth `domain`：那可能是
+    // `www.codebuddy.cn` / `copilot.tencent.com`，正好构成「WorkBuddy token +
+    // CLI 域名」的身份错配，是本次批量吊销的判定依据之一。
+    h.insert("X-Domain".into(), CN_CHAT_DOMAIN.into());
+    h.insert("X-Product".into(), "SaaS".into());
+    h.insert("X-Request-ID".into(), hex_id());
+    h
+}
+
+/// 国际版：沿用既有头族（`X-Conversation-*` 是渠道校验的必需头）。
+fn international_chat_headers(acc: &Value) -> HashMap<String, String> {
     let mut h = HashMap::new();
     let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
     let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
@@ -1715,15 +2087,10 @@ fn chat_headers(acc: &Value) -> HashMap<String, String> {
         "application/json, text/event-stream".into(),
     );
     h.insert("X-Requested-With".into(), "XMLHttpRequest".into());
-    let endpoint = upstream_endpoint(acc);
+    let endpoint = chat_endpoint(acc);
     h.insert("Origin".into(), endpoint.into());
     h.insert("Referer".into(), format!("{endpoint}/"));
-    h.insert(
-        "User-Agent".into(),
-        format!(
-            "WorkBuddy/{DEFAULT_CLIENT_VERSION} WorkBuddy/{DEFAULT_CLIENT_VERSION} CLI/{DEFAULT_CLI_VERSION}"
-        ),
-    );
+    h.insert("User-Agent".into(), desktop_user_agent());
     h.insert("X-CodeBuddy-Request".into(), "1".into());
     h.insert("Accept-Language".into(), "zh-CN".into());
 
@@ -1788,6 +2155,38 @@ fn chat_headers(acc: &Value) -> HashMap<String, String> {
     h
 }
 
+/// 只读模型清单接口的出站头。
+///
+/// 这条链路仍打账号接口域 `www.codebuddy.cn`，因此 `X-Domain` **必须与 host
+/// 一致**（[`Edition::api_domain`]），不能复用 chat 的官方形态 —— chat 的
+/// `X-Domain` 固定为 `www.workbuddy.cn`，拿它去打 codebuddy.cn 会被网关按
+/// 「令牌域与 X-Domain 不一致」拒绝。
+fn model_list_headers(acc: &Value) -> HashMap<String, String> {
+    match edition_of(acc) {
+        Edition::Domestic => {
+            let mut h = HashMap::new();
+            h.insert("Content-Type".into(), "application/json".into());
+            h.insert("Accept".into(), "application/json".into());
+            h.insert("User-Agent".into(), desktop_user_agent());
+            if let Some(at) = acc
+                .get("access_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                h.insert("Authorization".into(), format!("Bearer {at}"));
+            }
+            if let Some(uid) = acc.get("uid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                h.insert("X-User-Id".into(), uid.to_string());
+            }
+            h.insert("X-Domain".into(), Edition::Domestic.api_domain().into());
+            h.insert("X-Product".into(), "SaaS".into());
+            h.insert("X-Request-ID".into(), hex_id());
+            h
+        }
+        Edition::International => international_chat_headers(acc),
+    }
+}
+
 /// `/v3/config` 的请求头**不能**直接复用 [`chat_headers`]：
 /// 真机这条链路由 RPC 层发起，不带 `X-Requested-With` / `X-CodeBuddy-Request`，
 /// `X-Product` 用的是 `SaaS` 而不是 `WorkBuddy`，且必带随机 `X-Request-ID`。
@@ -1798,12 +2197,7 @@ fn v3_config_headers(acc: &Value) -> HashMap<String, String> {
     h.insert("Accept".into(), "application/json, text/plain, */*".into());
     h.insert("Origin".into(), endpoint.into());
     h.insert("Referer".into(), format!("{endpoint}/"));
-    h.insert(
-        "User-Agent".into(),
-        format!(
-            "WorkBuddy/{DEFAULT_CLIENT_VERSION} WorkBuddy/{DEFAULT_CLIENT_VERSION} CLI/{DEFAULT_CLI_VERSION}"
-        ),
-    );
+    h.insert("User-Agent".into(), desktop_user_agent());
     h.insert("X-Product".into(), "SaaS".into());
     h.insert("X-Request-ID".into(), hex_id());
     h.insert("Accept-Language".into(), "zh-CN".into());
@@ -1834,7 +2228,7 @@ fn sanitize_messages(messages: &Value, degraded: &mut Vec<String>) -> Value {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let mut m = item.clone();
-        // 🔴 `role: "developer"` 必须先改写成 `system`。
+        // 🔴 角色必须收敛到官方客户端认识的四种：system / user / assistant / tool。
         //
         // 上游两道网关（国内 `codebuddy.cn` / 国际 `workbuddy.ai`）都把 `developer`
         // 判成「非官方渠道」，整条请求被 **400 `11128 Illegal API invocation from an
@@ -1848,10 +2242,28 @@ fn sanitize_messages(messages: &Value, degraded: &mut Vec<String>) -> Value {
         //
         // DSH 这类客户端会把 system prompt 用 `developer` 角色发出去（OpenAI 自 o1 起
         // 引入的 system 别名，语义等价）。改写它**不丢任何内容**，只是换回上游认的角色。
+        // 其它未知角色同理按 system 处理；旧 OpenAI 的 `function` 角色映射成 `tool`。
         // ⚠️ 必须在下面「system 环境注入净化」**之前**做，这样开发者消息也能吃到净化。
-        if m.get("role").and_then(Value::as_str) == Some("developer") {
-            m["role"] = Value::String("system".to_string());
-            degraded.push("developer-role".to_string());
+        // 先拷成 owned：下面要改 `m["role"]`，不能继续持有它的只读借用。
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mapped = match role.as_str() {
+            "system" | "user" | "assistant" | "tool" => None,
+            "developer" => Some("system"),
+            "function" => Some("tool"),
+            _ => Some("system"),
+        };
+        if let Some(new_role) = mapped {
+            m["role"] = Value::String(new_role.to_string());
+            let tag = match role.as_str() {
+                "developer" => "developer-role".to_string(),
+                "function" => "function-role".to_string(),
+                other => format!("role-{other}->{new_role}"),
+            };
+            degraded.push(tag);
         }
         // system 消息先过一遍「环境注入」净化，见 strip_env_injection 的说明。
         if m.get("role").and_then(Value::as_str) == Some("system") {
@@ -2016,6 +2428,28 @@ fn is_channel_block(text: &str) -> bool {
     has_upstream_code(text, "11128")
         || text.contains("unapproved channel")
         || text.contains("request illegal")
+}
+
+/// 上游 APISIX / openresty 边缘网关返回的 **HTML 401**。
+///
+/// 与业务 JSON 401 不同：这是网关在会话被风控吊销后直接吐的
+/// `401 Authorization Required` 页面（`Server: APISIX` / `Powered by openresty`），
+/// 常常同时带 `WWW-Authenticate: ... Session has been revoked`。
+///
+/// 处置原则（issue #11）：
+/// - **不把它当「token 过期」立刻判死** —— 页面里没有业务码，可能只是边缘节点抖动；
+/// - **也不在这里触发 refresh** —— 真实吊销会由 refresh 的 `12153` 证实，
+///   提前轮换 RT 反而会再消耗一次令牌家族；
+/// - 账号留在池里，给客户端一句能读的说明，等下一轮请求重新判定。
+fn is_edge_gateway_html_401(status: StatusCode, text: &str) -> bool {
+    if status.as_u16() != 401 {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("<html") || lower.contains("authorization required"))
+        && (lower.contains("openresty")
+            || lower.contains("apisix")
+            || lower.contains("authorization required"))
 }
 
 /// 在上游原文里扫第一个 `YYYY-MM-DD HH:MM:SS`（按 UTC+8 解释）。
@@ -2203,6 +2637,63 @@ fn with_degraded_header(mut resp: Response, degraded: &[String]) -> Response {
     resp
 }
 
+/// 模型目录声明的输出上限（`maxOutputTokens`）。
+///
+/// 用 15 分钟内的新鲜缓存；过期缓存也能用 —— 客户端启动时至少拉过一次目录，
+/// 为了夹一个 token 数再打一次上游不划算。
+fn catalog_max_output(edition: Edition, model: &str) -> Option<u64> {
+    cached_models(edition)
+        .or_else(|| stale_models(edition))
+        .and_then(|c| c.meta.get(model).and_then(|m| m.max_output_tokens))
+        .filter(|n| *n > 0)
+}
+
+/// 输出预算归一化，保证出站字段是官方客户端会发的那一种。
+///
+/// - 新 OpenAI 字段 `max_completion_tokens` → 上游唯一认识的 `max_tokens`
+///   （以前直接丢掉，表现为「客户端设了输出上限、上游完全不知道」）
+/// - 按目录 `maxOutputTokens` 收敛：ZCode 报 `384000`，远超模型真实上限
+///   （目录里 `deepseek-v4.1-flash` 是 16384），原样发会被上游判参数非法
+/// - 客户端没给就补目录上限：官方客户端本来就按目录值发，不需要上游猜
+fn normalize_output_budget(
+    body: &mut Value,
+    incoming: &Value,
+    cap: Option<u64>,
+    degraded: &mut Vec<String>,
+) {
+    if body.get("max_tokens").is_none() {
+        if let Some(alias) = incoming
+            .get("max_completion_tokens")
+            .and_then(Value::as_u64)
+        {
+            if alias > 0 {
+                body["max_tokens"] = json!(alias);
+                degraded.push("max-completion-tokens".to_string());
+            }
+        }
+    }
+    let Some(current) = body.get("max_tokens").and_then(Value::as_u64) else {
+        if let Some(cap) = cap {
+            body["max_tokens"] = json!(cap);
+        }
+        return;
+    };
+    // OpenAI 语义里 `max_tokens: 0` 是「不限制」，上游当非法参数；删掉让上游用默认。
+    if current == 0 {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("max_tokens");
+        }
+        degraded.push("max-tokens-zero".to_string());
+        return;
+    }
+    if let Some(cap) = cap {
+        if current > cap {
+            body["max_tokens"] = json!(cap);
+            degraded.push(format!("max-tokens-clamped {current}->{cap}"));
+        }
+    }
+}
+
 /// 把 OpenAI 入站体改写成上游形态（强制流式、去掉上游不认识的字段）。
 fn build_upstream_body(incoming: &Value, edition: Edition, degraded: &mut Vec<String>) -> Value {
     build_upstream_body_ex(incoming, edition, degraded, false)
@@ -2248,6 +2739,9 @@ fn build_upstream_body_ex(
     }
     if let Some(t) = incoming.get("tools") {
         let mut tools = t.clone();
+        // 工具声明先收敛成官方 Chat Completions 形态；老的根层
+        // `{name,description,parameters}` 上游直接判非法请求。
+        normalize_tools_shape(&mut tools, degraded);
         if edition == Edition::Domestic {
             neutralize_domestic_tool_descriptions(&mut tools, degraded);
         }
@@ -2280,6 +2774,13 @@ fn build_upstream_body_ex(
         if let Some(v) = incoming.get(*key) {
             body[*key] = v.clone();
         }
+    }
+    // 输出预算：`max_completion_tokens` 映射 + 按目录收敛，见函数注释。
+    let cap = catalog_max_output(edition, &model);
+    normalize_output_budget(&mut body, incoming, cap, degraded);
+    // 官方客户端流的每个对话都要求 usage；缺了它客户端拿不到 token 用量。
+    if body.get("stream_options").is_none() {
+        body["stream_options"] = json!({"include_usage": true});
     }
     body
 }
@@ -2896,7 +3397,7 @@ async fn fetch_enterprise_catalog(
     let mut errors: Vec<String> = Vec::new();
     for path in enterprise_model_paths(edition) {
         let url = enterprise_models_url(acc, path);
-        match get_model_json(client, &url, chat_headers(acc)).await {
+        match get_model_json(client, &url, model_list_headers(acc)).await {
             Ok(v) => {
                 let (ids, meta) = parse_enterprise_models(&v);
                 if ids.is_empty() {
@@ -4182,6 +4683,7 @@ async fn chat_completions(
             let blocked = is_channel_block(&text);
             let transient = is_transient_model_error(&text);
             let restricted = is_account_restricted(&text);
+            let edge_401 = is_edge_gateway_html_401(raw_status, &text);
             if restricted {
                 // 🔴 风控限制：递增冷却 + 不再重试。用 120 秒冷却去等它，
                 // 等于每两分钟再撞一次 403，既刷屏也可能加重风控评分。
@@ -4190,6 +4692,15 @@ async fn chat_completions(
                     "[反代] 账号被上游风控限制（11140 unusual activity），\
                      本次冷却 {} 分钟不再选用 (model={model}, uid={uid})",
                     restricted_cool.as_secs() / 60
+                );
+            } else if edge_401 {
+                // 🔴 边缘网关 HTML 401：**不冷却账号、不触发 refresh**。
+                // 它可能是会话被吊销，也可能只是 APISIX 节点抖动；真实吊销由
+                // refresh 的 12153 兜底判定，这里提前轮换 RT 只会白白消耗令牌。
+                eprintln!(
+                    "[反代] 上游边缘网关返回 HTML 401（APISIX/openresty），\
+                     **不冷却账号、不刷新 token**，交由后续请求/刷新判定 \
+                     (model={model}, uid={uid})"
                 );
             } else if blocked {
                 eprintln!(
@@ -4219,6 +4730,18 @@ async fn chat_completions(
         let message = if raw_status.as_u16() == 429 {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
+            )
+        } else if is_edge_gateway_html_401(raw_status, &text) {
+            // 不要把这页 HTML 原样回给客户端：用户只会看到一坨 openresty 标签，
+            // 误以为是自己参数/账号的问题。把「是什么、怎么办」说清楚。
+            format!(
+                "上游网关拒绝了该会话（HTTP 401，APISIX/openresty 边缘页）。\n\
+                 这不是本地 token 过期，也不是参数写错 —— 通常是上游风控认为\
+                 「请求形态不像官方桌面端」，在首条请求放行后吊销了整个会话\
+                 （随后刷新会返回 12153 `refresh token revoked`）。\n\
+                 本版本已按官方桌面端形态出站（国内版 chat 走 www.workbuddy.cn + 精简头族），\
+                 请先直接重发一次；仍失败再到账号页重新扫码登录。\n\
+                 若重登后「只成功一条就 401」再次出现，请把本段连同上游 requestId 反馈给作者。"
             )
         } else if is_transient_model_error(&text) {
             // 官方文档对 11133/11134/14003 的处置建议就是「新开会话或切换模型重试」。
@@ -5262,6 +5785,108 @@ mod tests {
         );
     }
 
+    /// 🔴 国内版 chat 必须严格对齐官方桌面端形态（issue #11）。
+    ///
+    /// 官方 5.8.3 真机抓包只有 `authorization / user-agent / x-domain / x-product /
+    /// x-request-id / x-user-id`（外加 content-type / accept）。多带 `X-IDE-*` /
+    /// `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端：
+    /// 首条请求 200，随后整个会话连同 refresh token 被吊销。
+    #[test]
+    fn domestic_chat_headers_match_official_desktop_shape() {
+        let acc = json!({
+            "access_token": "t",
+            "uid": "u",
+            "domain": "www.codebuddy.cn",
+            "enterpriseId": "e",
+        });
+        let h = chat_headers(&acc);
+        assert_eq!(h["X-Product"], "SaaS");
+        assert_eq!(h["X-Domain"], CN_CHAT_DOMAIN);
+        assert_eq!(h["Accept"], "text/event-stream");
+        assert_eq!(
+            h["User-Agent"],
+            "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+        );
+        assert_eq!(h["X-User-Id"], "u");
+        assert_eq!(h["Authorization"], "Bearer t");
+        assert!(h.contains_key("X-Request-ID"));
+        for forbidden in [
+            "X-IDE-Type",
+            "X-IDE-Name",
+            "X-IDE-Version",
+            "X-Agent-Purpose",
+            "Origin",
+            "Referer",
+            "X-Requested-With",
+            "X-CodeBuddy-Request",
+            "X-Conversation-ID",
+            "X-Conversation-Request-ID",
+            "X-Conversation-Message-ID",
+            "X-B3-TraceId",
+            "X-Enterprise-Id",
+            "X-No-Enterprise-Id",
+        ] {
+            assert!(
+                !h.contains_key(forbidden),
+                "国内版不应发送官方桌面端不发的头：{forbidden}"
+            );
+        }
+        assert_eq!(h.len(), 8, "国内版应保持官方精简头集合: {h:?}");
+    }
+
+    /// 国内版 chat host 必须是官方桌面端的 `www.workbuddy.cn`；
+    /// 账号接口（OAuth / refresh）仍留在 `www.codebuddy.cn`，两者不能混。
+    #[test]
+    fn chat_url_routes_domestic_to_official_desktop_host() {
+        let cn = json!({"edition": "domestic", "access_token": "t"});
+        assert_eq!(
+            chat_url(&cn),
+            "https://www.workbuddy.cn/v2/chat/completions"
+        );
+        let intl = json!({"edition": "international", "access_token": "t"});
+        assert_eq!(
+            chat_url(&intl),
+            "https://www.workbuddy.ai/v2/chat/completions"
+        );
+    }
+
+    /// 只读模型清单仍打 `www.codebuddy.cn`，`X-Domain` 必须跟 host 一致；
+    /// 不能把 chat 的 `www.workbuddy.cn` 带过去。
+    #[test]
+    fn model_list_headers_keep_domain_consistent_with_host() {
+        let acc = json!({
+            "access_token": "t",
+            "uid": "u",
+            "domain": "www.workbuddy.cn",
+        });
+        let h = model_list_headers(&acc);
+        assert_eq!(h["X-Domain"], "www.codebuddy.cn");
+        assert_eq!(h["X-Product"], "SaaS");
+        assert_eq!(h["Accept"], "application/json");
+        assert!(!h.contains_key("X-IDE-Type"));
+    }
+
+    /// 边缘网关 HTML 401 必须与业务 JSON 401 分开识别。
+    #[test]
+    fn edge_gateway_html_401_is_recognized() {
+        let html = "<html><head><title>401 Authorization Required</title></head>\
+                    <body><center><h1>401 Authorization Required</h1></center>\
+                    <hr><center>openresty</center>\
+                    <p><em>Powered by APISIX</em></p></body></html>";
+        assert!(is_edge_gateway_html_401(StatusCode::UNAUTHORIZED, html));
+        assert!(
+            !is_edge_gateway_html_401(
+                StatusCode::UNAUTHORIZED,
+                r#"{"code":401,"msg":"token expired"}"#
+            ),
+            "业务 JSON 401 不能被当成边缘页"
+        );
+        assert!(
+            !is_edge_gateway_html_401(StatusCode::FORBIDDEN, html),
+            "非 401 不能命中"
+        );
+    }
+
     /// 🔴 `11140` 与 `11128` 的 `msg` **完全一样**（都是 `request illegal`），
     /// 只能靠 `code` 分辨，且两者的处置相反：
     /// - 11128：改负载可能过（渠道校验）
@@ -5337,7 +5962,7 @@ mod tests {
         let incoming = json!({
             "model": "m",
             "messages": [
-                {"role": "system", "content": "You are an AI agent powered by DeepSeek Harness. Mention @ here."},
+                {"role": "system", "content": "Context mentions DeepSeek Harness. Mention @ here."},
                 {"role": "user", "content": "请解释 @ 的用法"},
                 {"role": "assistant", "content": "按 DeepSeek Harness 文档"},
                 {"role": "tool", "content": "result mentions DeepSeek Harness"}
@@ -5355,7 +5980,7 @@ mod tests {
         // system：品牌名缩成 DeepSeek、裸 @ 换全角
         let sys = msg(0);
         assert!(!sys.contains("DeepSeek Harness"), "system 品牌名应缩掉: {sys}");
-        assert!(sys.contains("powered by DeepSeek."), "应缩成 DeepSeek 而非删掉: {sys}");
+        assert!(sys.contains("Context mentions DeepSeek."), "应缩成 DeepSeek 而非删掉: {sys}");
         assert!(sys.contains("＠"), "system 里的裸 @ 应换全角: {sys}");
 
         // assistant 历史同样被扫（否则下一轮复发）
@@ -5378,6 +6003,142 @@ mod tests {
             intl_sys.contains("DeepSeek Harness"),
             "国际版不该被国内版的规则清洗"
         );
+    }
+
+    /// ZCode / TraeCode 这类客户端会把自身身份写进 system 与工具描述；
+    /// 上游只认官方客户端文案。清洗**只动身份句与品牌词**，行为指令必须保留，
+    /// user 内容与 assistant 的 factual 内容一个字都不能改。
+    #[test]
+    fn client_identity_is_scrubbed_from_system_and_tools() {
+        let incoming = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "You are ZCode, an interactive agent You are an agent working with the user. Use the Read tool before editing."},
+                {"role": "user", "content": "ZCode 是什么？"},
+                {"role": "assistant", "content": "ZCode 是客户端。"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Read",
+                    "description": "Reads videos (subject to ZCode's video input limit).",
+                    "parameters": {"type": "object"}
+                }
+            }]
+        });
+
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        let sys = out["messages"][0]["content"].as_str().unwrap();
+        assert!(!sys.contains("ZCode"), "system 身份句必须清洗: {sys}");
+        assert!(sys.contains("You are a helpful AI assistant."), "身份应替换成中性句: {sys}");
+        assert!(
+            sys.contains("Use the Read tool before editing."),
+            "行为指令不能被吞: {sys}"
+        );
+        assert_eq!(
+            out["messages"][1]["content"], "ZCode 是什么？",
+            "user 内容必须原样"
+        );
+        assert_eq!(
+            out["messages"][2]["content"], "ZCode 是客户端。",
+            "assistant 的事实内容不做品牌替换"
+        );
+        let desc = out["tools"][0]["function"]["description"].as_str().unwrap();
+        assert!(!desc.contains("ZCode"), "工具描述品牌词必须清洗: {desc}");
+        assert!(desc.contains("the assistant's"));
+    }
+
+    /// 通用自述句式（`You are … powered by / built by …`）也要中性化；
+    /// 但 `You are free to use tools built by …` 这类动宾句不能被误伤。
+    #[test]
+    fn neutralizes_generic_self_intro_without_touching_prose() {
+        assert_eq!(
+            strip_generic_identity_sentences(
+                "You are an AI agent powered by DeepSeek Harness. Follow rules."
+            ),
+            Some("You are a helpful AI assistant. Follow rules.".to_string())
+        );
+        assert_eq!(
+            strip_generic_identity_sentences("You are ZCode, built by Tencent. Do X."),
+            Some("You are a helpful AI assistant. Do X.".to_string())
+        );
+        assert_eq!(
+            strip_generic_identity_sentences("You are free to use tools built by anyone."),
+            None,
+            "动宾句不是身份句"
+        );
+        // 句号后必须跟空白才算句尾，不能在 `v1.2` 上切
+        let out = strip_generic_identity_sentences(
+            "You are an AI assistant built on v1.2 today. More.",
+        )
+        .unwrap();
+        assert_eq!(
+            out, "You are a helpful AI assistant. More.",
+            "不能在版本号的小数点上截断，也不能把后半句留下"
+        );
+        // 命中的句子之后如果还有不构成身份句的 `You are`，后续正文不能被吞。
+        let out = strip_generic_identity_sentences(
+            "You are an AI agent built by X.\n\nTrack jobs. You are notified when done.",
+        )
+        .unwrap();
+        assert_eq!(
+            out, "You are a helpful AI assistant.\n\nTrack jobs. You are notified when done."
+        );
+    }
+
+    /// `max_completion_tokens` 是 OpenAI 新字段，上游只认 `max_tokens`。
+    /// 同时按目录上限收敛（ZCode 会报 384000，模型真实上限可能只有 16384）。
+    #[test]
+    fn maps_max_completion_tokens_and_clamps_to_catalog_cap() {
+        // 无目录上限：只做字段映射，不擅自夹取
+        let incoming = json!({"model": "m", "messages": [], "max_completion_tokens": 384000});
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        assert_eq!(out["max_tokens"], 384000);
+        assert!(
+            out.get("max_completion_tokens").is_none(),
+            "别名不能原样发上游"
+        );
+        assert!(degraded.iter().any(|t| t == "max-completion-tokens"));
+
+        // 有目录上限：向下收敛
+        let mut body = json!({"max_tokens": 384000});
+        let mut d = Vec::new();
+        normalize_output_budget(&mut body, &incoming, Some(16384), &mut d);
+        assert_eq!(body["max_tokens"], 16384);
+        assert!(d.iter().any(|t| t.contains("max-tokens-clamped")));
+
+        // 客户端没给：补目录上限（官方客户端行为）
+        let bare = json!({});
+        let mut body = json!({});
+        normalize_output_budget(&mut body, &bare, Some(8192), &mut d);
+        assert_eq!(body["max_tokens"], 8192);
+
+        // max_tokens: 0 上游判非法：删掉交给上游默认
+        let mut body = json!({"max_tokens": 0});
+        normalize_output_budget(&mut body, &bare, Some(8192), &mut d);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    /// 缺 `stream_options` 时补官方默认；根层工具声明包进 `function`。
+    #[test]
+    fn defaults_stream_options_and_wraps_legacy_tools() {
+        let incoming = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "description": "d", "parameters": {"type": "object"}}]
+        });
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::International, &mut degraded);
+        assert_eq!(out["stream_options"]["include_usage"], true);
+        assert_eq!(out["tools"][0]["type"], "function");
+        assert_eq!(out["tools"][0]["function"]["name"], "f");
+        assert_eq!(
+            out["tools"][0]["function"]["parameters"]["type"],
+            "object"
+        );
+        assert!(degraded.iter().any(|t| t == "tools-shape"));
     }
 
     /// 会话粘性：同一会话必须固定同一个号；换会话才重新分配。
@@ -6176,7 +6937,9 @@ mod tests {
         let mut degraded = Vec::new();
         let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
         let sys = out["messages"][0]["content"].as_str().unwrap();
-        assert!(sys.starts_with("You are a coding agent powered by the hy4flash-free model."), "persona 要保留: {sys}");
+        // persona 里「You are … powered by …」本身是 11128 指纹，必须中性化；
+        // 其余行为段落该摘的摘、该留的留。
+        assert!(sys.starts_with("You are a helpful AI assistant."), "身份句应中性化: {sys}");
         assert!(!sys.contains("Use the read tool"), "read 工具指导要摘掉: {sys}");
         assert!(!sys.contains("apply_patch"), "apply_patch 指导要摘掉: {sys}");
         assert!(!sys.contains("glob tool"), "glob 指导要摘掉: {sys}");

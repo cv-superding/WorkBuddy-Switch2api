@@ -209,6 +209,9 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "auth_raw": data,
         "profile_raw": acc_data,
         "createdAt": now_ms(),
+        // 刚拿到的 token 不需要立刻轮换；不写这个字段的话，下一次启动的保活会
+        // 马上再刷新一次，白白多一轮 refresh token 轮换（上游会判重用并吊销）。
+        "refreshedAt": now_ms(),
     });
 
     let account = match account::save_collected_account(account) {

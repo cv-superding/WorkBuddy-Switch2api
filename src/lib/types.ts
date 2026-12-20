@@ -15,6 +15,8 @@ export interface AccountMeta {
   lastSwitchedAt?: number | null;
   needsRelogin: boolean;
   needsReloginReason: string | null;
+  /** 上游已明确吊销会话（12153 refresh token revoked），不是本地自然过期。 */
+  sessionRevoked?: boolean;
   /** 凭据为加密信封（只能切换客户端）—— 中性能力边界，不是故障。 */
   credentialsEncrypted?: boolean;
   /** 账号分组："desktop"=桌面端 / "proxy"=反代API / 缺失=未分组 */

@@ -18,6 +18,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// 官方桌面端版本号（chat 反代与 token 刷新共用，避免两处各写一份漂移）。
+pub const DESKTOP_VERSION: &str = "5.13.1";
+/// 官方桌面端内置 CLI 的版本号（UA 第三段）。
+pub const DESKTOP_CLI_VERSION: &str = "2.185.0";
+
+/// 官方桌面端三段式 UA。
+///
+/// 国内 chat 与 token 刷新都必须带它：上游按「UA 是否像官方桌面端」判渠道，
+/// 刷新链路拿浏览器 UA 去打，会被风控连同 refresh token 一起吊销。
+pub fn desktop_user_agent() -> String {
+    format!(
+        "WorkBuddy/{DESKTOP_VERSION} WorkBuddy/{DESKTOP_VERSION} CLI/{DESKTOP_CLI_VERSION}"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Edition {

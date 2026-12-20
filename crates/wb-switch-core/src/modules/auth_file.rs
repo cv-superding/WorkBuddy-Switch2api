@@ -485,6 +485,9 @@ fn imported_account_from_root(root: Value) -> Option<Value> {
         "auth_raw": root,
         "profile_raw": account_obj,
         "createdAt": now_ms(),
+        // 导入的是客户端当前登录态，刚由客户端签发/轮换过；不写这个字段的话，
+        // 下次启动保活会立刻再刷新一轮，把同一个 refresh token 家族多转一次。
+        "refreshedAt": now_ms(),
     }))
 }
 

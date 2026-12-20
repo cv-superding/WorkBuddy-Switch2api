@@ -164,6 +164,9 @@ pub fn account_meta(acc: &Value) -> Value {
         "lastSwitchedAt": num_or_null(acc.get("lastSwitchedAt")),
         "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
         "needsReloginReason": str_or_null(acc.get("needs_relogin_reason")),
+        // 上游已明确吊销会话（12153 `refresh token revoked` / externalRevocation）——
+        // 与「本地自然过期」区分开，前端据此给出不同的徽标与处理建议。
+        "sessionRevoked": acc.get("session_revoked").and_then(|v| v.as_bool()) == Some(true),
         // 凭据为加密信封（只能切换客户端）。前端据此显示中性徽标，
         // 不与「需重新登录」混用 —— 前者是能力边界，后者才是故障。
         "credentialsEncrypted": (is_envelope(acc, "access_token") || is_envelope(acc, "refresh_token"))

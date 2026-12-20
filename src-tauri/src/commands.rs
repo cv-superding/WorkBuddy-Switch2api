@@ -159,6 +159,8 @@ pub async fn detect_codebuddy_cn_ide_account() -> Result<Value, String> {
 #[tauri::command]
 pub fn delete_account(account_id: String) -> Result<Value, String> {
     account::delete_account(&account_id)?;
+    // 池里可能还留着这个 uid；不重建的话，下一个请求仍会选中已删除的号。
+    refresh_proxy_pool();
     Ok(json!({ "ok": true }))
 }
 
@@ -172,10 +174,30 @@ pub async fn oauth_start(edition: Option<String>) -> Result<Value, String> {
     oauth::oauth_start_for(edition).await
 }
 
+/// 账号库发生「可用性」变化后重建反代池。
+///
+/// 🔴 反代的可用账号是在**入口启动时**快照进 `Pool` 的。如果启动时账号池为空
+/// （典型：所有号都在 `needs_relogin`），入口会按设计拒绝监听；之后即使重新
+/// 扫码登录成功，不重建 Pool 也永远不会监听 —— ZCode 侧看到的就是
+/// `connect ECONNREFUSED 127.0.0.1:7863`（issue #11 实测踩到）。
+fn refresh_proxy_pool() {
+    if let Err(error) = proxy::restart_proxy_server() {
+        eprintln!("[反代] 账号变更后重建失败: {error}");
+    }
+}
+
 /// GET /api/oauth/status —— 轮询采集结果。
 #[tauri::command]
 pub async fn oauth_status(login_id: String) -> Value {
-    oauth::oauth_poll(&login_id).await
+    let result = oauth::oauth_poll(&login_id).await;
+    // 只有「登录成功并已入库」才重建；超时 / 失败不碰现有监听。
+    if result.get("done").and_then(Value::as_bool) == Some(true)
+        && result.get("result").is_some()
+    {
+        // restart 会 join 监听线程，别阻塞异步运行时。
+        let _ = tauri::async_runtime::spawn_blocking(refresh_proxy_pool);
+    }
+    result
 }
 
 /// POST /api/import-local —— 导入本机当前账号。
@@ -184,8 +206,9 @@ pub async fn oauth_status(login_id: String) -> Value {
 #[tauri::command]
 pub fn import_local(edition: Option<String>) -> Result<Value, String> {
     let edition = edition.as_deref().map(parse_lenient).unwrap_or_default();
-    account::import_local_for(edition)
-        .map(|acc| json!({ "ok": true, "account": acc, "edition": edition.key() }))
+    let acc = account::import_local_for(edition)?;
+    refresh_proxy_pool();
+    Ok(json!({ "ok": true, "account": acc, "edition": edition.key() }))
 }
 
 /// GET /api/editions —— 两个版本（国内版 / 国际版）的客户端状态。
@@ -247,6 +270,9 @@ pub fn preview_import_accounts(file_text: String) -> Result<Value, String> {
 #[tauri::command]
 pub fn import_accounts(file_text: String, indexes: Vec<usize>) -> Result<Value, String> {
     let result = export_import::import_accounts(&file_text, &indexes)?;
+    if result.imported > 0 || result.overwritten > 0 {
+        refresh_proxy_pool();
+    }
     Ok(json!({
         "ok": true,
         "imported": result.imported,

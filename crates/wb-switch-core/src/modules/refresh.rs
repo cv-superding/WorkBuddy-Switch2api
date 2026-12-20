@@ -12,7 +12,7 @@ use crate::modules::account::{build_auth_headers, get_str, is_envelope, load_acc
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
-use crate::modules::edition::edition_of;
+use crate::modules::edition::{desktop_user_agent, edition_of, Edition};
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -40,6 +40,44 @@ fn recently_refreshed(account: &Value, now: i64) -> bool {
         .and_then(Value::as_i64)
         .map(|expiry| expiry > now + 60_000)
         .unwrap_or(true)
+}
+
+/// 上游 APISIX / openresty 边缘网关的 **HTML 401**（不是业务 JSON 401）。
+///
+/// `http_request` 只保留了响应体，所以按页面特征识别：`<html>` +
+/// `401 Authorization Required`（通常还带 `Powered by openresty` / `APISIX`）。
+/// 这类 401 没有业务码，可能只是边缘节点抖动，**不能**据此把账号判死。
+fn is_edge_gateway_html_401(resp: &Value) -> bool {
+    if resp.get("http_status").and_then(Value::as_u64) != Some(401) {
+        return false;
+    }
+    let text = serde_json::to_string(resp)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (text.contains("<html") || text.contains("authorization required"))
+        && (text.contains("openresty")
+            || text.contains("apisix")
+            || text.contains("authorization required"))
+}
+
+/// 刷新响应是否**明确**说明 refresh token 已被上游吊销。
+///
+/// 只认这些短语，不认裸 `12153`：同一个码还可能是
+/// `Session doesn't have required client` 之类的别的原因，判错会把可恢复的
+/// 账号标成「已吊销」。
+fn explicit_revocation(resp: &Value) -> Option<&'static str> {
+    let text = serde_json::to_string(resp)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if text.contains("refresh token revoked") {
+        Some("12153 invalid_grant: refresh token revoked")
+    } else if text.contains("externalrevocation") {
+        Some("externalRevocation（会话被上游作废）")
+    } else if text.contains("invalid_grant") {
+        Some("invalid_grant（refresh token 已失效）")
+    } else {
+        None
+    }
 }
 
 /// 每个账号一把刷新锁（进程内单飞）。
@@ -79,6 +117,7 @@ fn heal_encrypted_account(acc: &mut Value) -> bool {
     if was_misflagged {
         acc["needs_relogin"] = json!(false);
         acc["needs_relogin_reason"] = Value::Null;
+        acc["session_revoked"] = json!(false);
     }
     was_misflagged
 }
@@ -268,6 +307,7 @@ fn adopt_newer_client_credential(account: &Value, candidate: &ClientCredential) 
     map.insert("refreshedAt".to_string(), json!(now_ms()));
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
+    map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut updated);
     Some(updated)
 }
@@ -319,6 +359,47 @@ where
     Sync: Fn(&Value, Option<&str>),
 {
     refresh_account_token_with_reconcile(account, load, save, request, sync, |_| None).await
+}
+
+/// 组装刷新请求头：基础认证头 + 官方桌面端身份头。
+///
+/// 🔴 上游在刷新链路上同样按 UA / Origin / 刷新来源头判渠道；此前这里只带
+/// Authorization + X-Refresh-Token，UA 还是共享客户端默认的 Chrome —— 刷新
+/// 虽然能成功，但会话随后会被风控吊销（issue #11 后半段：12153
+/// `refresh token revoked`）。
+///
+/// 头族口径对齐同类项目的真机抓包：WorkBuddy UA、Origin/Referer、
+/// X-Requested-With、X-Auth-Refresh-Source（国内 workbuddy / 国际 plugin）、
+/// X-CodeBuddy-Request、Accept-Language。
+fn refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
+    let mut headers = build_auth_headers(account);
+    if get_str(account, "access_token").is_none() {
+        headers.remove("Authorization");
+    }
+    headers.insert("X-Refresh-Token".to_string(), rt.to_string());
+    let variant = edition_of(account);
+    let origin = variant.api_endpoint();
+    headers.insert(
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
+    );
+    headers.insert("User-Agent".to_string(), desktop_user_agent());
+    headers.insert("Origin".to_string(), origin.to_string());
+    headers.insert("Referer".to_string(), format!("{origin}/"));
+    headers.insert("X-Requested-With".to_string(), "XMLHttpRequest".to_string());
+    headers.insert(
+        "X-Auth-Refresh-Source".to_string(),
+        if variant == Edition::Domestic { "workbuddy" } else { "plugin" }.to_string(),
+    );
+    headers.insert("X-CodeBuddy-Request".to_string(), "1".to_string());
+    headers.insert(
+        "Accept-Language".to_string(),
+        if variant == Edition::Domestic { "zh-CN" } else { "en-US" }.to_string(),
+    );
+    headers
+        .entry("X-Domain".to_string())
+        .or_insert_with(|| variant.api_domain().to_string());
+    headers
 }
 
 async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Sync, Reconcile>(
@@ -441,11 +522,7 @@ where
         return account;
     }
 
-    let mut headers = build_auth_headers(&account);
-    if get_str(&account, "access_token").is_none() {
-        headers.remove("Authorization");
-    }
-    headers.insert("X-Refresh-Token".to_string(), rt.clone());
+    let headers = refresh_headers(&account, &rt);
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
     let variant = edition_of(&account);
@@ -492,6 +569,19 @@ where
         return account;
     }
 
+    // 🔴 边缘网关 HTML 401：**不判死、不落盘**。
+    //
+    // issue #11 的核心诉求之一：这类 401 没有业务码，可能只是 APISIX/openresty
+    // 节点抖动，直接标 `needs_relogin` 会把好号写死；真正的吊销会在网关恢复后
+    // 由 `12153 / refresh token revoked` 明确证实（见下面的 `explicit_revocation`）。
+    if is_edge_gateway_html_401(&resp) {
+        eprintln!(
+            "[refresh] 上游边缘网关返回 HTML 401（APISIX/openresty），\
+             暂不标记 needs_relogin，保留账号等待重试 account={uid}"
+        );
+        return account;
+    }
+
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         // A bare HTTP status is not an explicit business/auth rejection. Keep the one
@@ -526,14 +616,27 @@ where
         }
         // 走到这里说明**上游真的拒绝了**（401 / refresh token 失效 / 参数不对），
         // 这种才是需要重新登录的，照旧标记。
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!(format!(
-            "刷新失败(code={code}): {}",
-            resp.get("message")
-                .or_else(|| resp.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误")
-        ));
+        //
+        // 其中「明确吊销」单独记 `session_revoked` 并给出可执行文案：它与本地自然
+        // 过期不是一回事，重登可以立即恢复；而如果是出口/风控，重登后仍会复发。
+        if let Some(kind) = explicit_revocation(&resp) {
+            account["needs_relogin"] = json!(true);
+            account["session_revoked"] = json!(true);
+            account["needs_relogin_reason"] = json!(format!(
+                "上游已吊销该会话（{kind}）。这不是本地自然过期，通常是上游风控判定\
+                 「请求形态不像官方桌面端」后把整个会话连同 refresh token 一起作废。\
+                 请重新扫码登录；本版本已按官方桌面端形态出站，重登后不应再复发。"
+            ));
+        } else {
+            account["needs_relogin"] = json!(true);
+            account["needs_relogin_reason"] = json!(format!(
+                "刷新失败(code={code}): {}",
+                resp.get("message")
+                    .or_else(|| resp.get("msg"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未知错误")
+            ));
+        }
         save(&account);
         return account;
     }
@@ -585,6 +688,7 @@ where
     let map = account.as_object_mut().unwrap();
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
+    map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut account);
     save(&account);
     // 同步失败不阻断保活；生产入口负责 Windows CLI 配置同步。
@@ -685,6 +789,41 @@ pub async fn run_keepalive_cycle() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
+    #[test]
+    fn refresh_headers_carry_official_desktop_identity() {
+        let cn = json!({
+            "uid": "u1",
+            "edition": "domestic",
+            "access_token": "at",
+            "refresh_token": "rt",
+            "domain": "www.codebuddy.cn",
+        });
+        let h = refresh_headers(&cn, "rt");
+        assert_eq!(
+            h.get("User-Agent").map(String::as_str),
+            Some("WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0")
+        );
+        assert_eq!(h.get("X-Auth-Refresh-Source").map(String::as_str), Some("workbuddy"));
+        assert_eq!(h.get("X-CodeBuddy-Request").map(String::as_str), Some("1"));
+        assert_eq!(h.get("X-Requested-With").map(String::as_str), Some("XMLHttpRequest"));
+        assert_eq!(h.get("X-Refresh-Token").map(String::as_str), Some("rt"));
+        assert_eq!(h.get("X-Domain").map(String::as_str), Some("www.codebuddy.cn"));
+        assert_eq!(h.get("Origin").map(String::as_str), Some("https://www.codebuddy.cn"));
+        assert_eq!(h.get("Accept-Language").map(String::as_str), Some("zh-CN"));
+
+        let intl = json!({
+            "uid": "u2",
+            "edition": "international",
+            "access_token": "at",
+            "refresh_token": "rt",
+        });
+        let h2 = refresh_headers(&intl, "rt");
+        assert_eq!(h2.get("X-Auth-Refresh-Source").map(String::as_str), Some("plugin"));
+        assert_eq!(h2.get("X-Domain").map(String::as_str), Some("www.workbuddy.ai"));
+        assert_eq!(h2.get("Accept-Language").map(String::as_str), Some("en-US"));
+    }
 
     /// 加密信封凭据要能被识别 —— 否则导入的加密账号会被当成「缺少 refresh token」
     /// 直接标 `needs_relogin` 并落盘，表现为「刚导进来就坏了」。
@@ -810,6 +949,106 @@ mod tests {
                 "HTTP {status} must not retry a response with an HTTP status"
             );
         }
+    }
+
+    /// 🔴 边缘网关 HTML 401 不能把账号判死（issue #11 的处置诉求）。
+    ///
+    /// 它没有业务码，可能只是 APISIX/openresty 节点抖动；真正的吊销会由后续
+    /// `12153 refresh token revoked` 明确证实。这里验证：不落盘、不标
+    /// `needs_relogin`、保留原账号等待重试。
+    #[tokio::test]
+    async fn edge_gateway_html_401_does_not_mark_relogin() {
+        let account = json!({
+            "id": "edge-401",
+            "uid": "edge-user",
+            "access_token": "still-valid-access",
+            "refresh_token": "still-valid-refresh",
+        });
+        let saved = StdMutex::new(None::<Value>);
+        let request = |_: String, _: HashMap<String, String>| async {
+            json!({
+                "code": 401,
+                "http_status": 401,
+                "message": "<html><head><title>401 Authorization Required</title></head>\
+                            <body><center><h1>401 Authorization Required</h1></center>\
+                            <hr><center>openresty</center>\
+                            <p><em>Powered by APISIX</em></p></body></html>"
+            })
+        };
+        let result = refresh_account_token_with(
+            account,
+            Vec::new,
+            |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
+            request,
+            |_: &Value, _: Option<&str>| panic!("边缘 401 不能触发成功同步"),
+        )
+        .await;
+
+        assert_ne!(result["needs_relogin"], true);
+        assert_ne!(result["session_revoked"], true);
+        assert!(
+            saved.lock().unwrap().is_none(),
+            "边缘 401 不能落盘判死"
+        );
+    }
+
+    /// 明确吊销（12153 / invalid_grant / externalRevocation）要单独标记
+    /// `session_revoked` 并给出可执行文案；裸 12153（如 Session doesn't have
+    /// required client）不能误判成吊销。
+    #[tokio::test]
+    async fn explicit_revocation_marks_session_revoked_with_clear_reason() {
+        let account = json!({
+            "id": "revoked",
+            "uid": "revoked-user",
+            "access_token": "old-access",
+            "refresh_token": "revoked-refresh",
+        });
+        let saved = StdMutex::new(None::<Value>);
+        let request = |_: String, _: HashMap<String, String>| async {
+            json!({
+                "code": 12153,
+                "http_status": 401,
+                "msg": "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
+            })
+        };
+        let result = refresh_account_token_with(
+            account,
+            Vec::new,
+            |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
+            request,
+            |_: &Value, _: Option<&str>| panic!("吊销不能触发成功同步"),
+        )
+        .await;
+
+        assert_eq!(result["needs_relogin"], true);
+        assert_eq!(result["session_revoked"], true);
+        let reason = result["needs_relogin_reason"].as_str().unwrap();
+        assert!(reason.contains("12153"), "{reason}");
+        assert!(reason.contains("吊销"), "{reason}");
+        assert!(reason.contains("重新扫码登录"), "{reason}");
+        assert!(saved.lock().unwrap().is_some(), "吊销状态必须落盘");
+    }
+
+    #[test]
+    fn revocation_detection_requires_revoked_phrase() {
+        assert!(explicit_revocation(&json!({
+            "code": 12153,
+            "msg": "invalid_grant: refresh token revoked"
+        }))
+        .is_some());
+        assert!(explicit_revocation(&json!({
+            "code": 12153,
+            "msg": "externalRevocation"
+        }))
+        .is_some());
+        assert!(
+            explicit_revocation(&json!({
+                "code": 12153,
+                "msg": "Session doesn't have required client"
+            }))
+            .is_none(),
+            "裸 12153 不等于吊销"
+        );
     }
 
     #[tokio::test]

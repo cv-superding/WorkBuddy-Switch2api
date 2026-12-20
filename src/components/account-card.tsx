@@ -302,7 +302,20 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
             {t("该账号凭据由客户端加密存储（信封），switch 只能用它切换客户端；查积分、签到、走反代需要重新登录。")}
           </TooltipContent>
         </Tooltip>
-      ) : (account.needsRelogin || expired) && <Badge variant="warning" className={chipClass}>{account.needsRelogin ? t("需重新登录") : t("Token 已过期")}</Badge>}
+      ) : account.needsRelogin ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant="warning" className={chipClass}>
+              {account.sessionRevoked ? t("会话已被上游吊销") : t("需重新登录")}
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="max-w-72">
+            {account.sessionRevoked
+              ? t("上游已明确吊销该会话的 refresh token（12153 revoked），不是本地自然过期。重新扫码登录即可恢复；重登后请使用最新版本。")
+              : account.needsReloginReason || t("登录态已失效，需要重新扫码登录。")}
+          </TooltipContent>
+        </Tooltip>
+      ) : expired && <Badge variant="warning" className={chipClass}>{t("Token 已过期")}</Badge>}
       {creditPriority && (
         <Tooltip>
           <TooltipTrigger asChild>
