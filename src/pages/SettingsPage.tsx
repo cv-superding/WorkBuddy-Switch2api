@@ -22,6 +22,7 @@ import type {
 import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import { cn } from "@/lib/utils";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
+import { StarPetCard } from "@/components/star-pet-card";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
 import { LANGS, setLang, t, useLang, type Lang } from "@/lib/i18n";
@@ -1089,6 +1090,7 @@ export default function SettingsPage() {
         <AutoRotateCard />
         {api.isDesktop() || api.isDemoMode() ? <StartupCard /> : null}
         {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard />}
+        <StarPetCard />
       </div>
     </div>
   );

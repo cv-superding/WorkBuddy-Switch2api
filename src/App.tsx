@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeftRight, ArrowUp, ChartColumn, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
@@ -15,6 +15,7 @@ import SettingsPage from "@/pages/SettingsPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { PageErrorBoundary } from "@/components/error-boundary";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
+import { UpdateNoticeDialog } from "@/components/update-notice-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
@@ -67,6 +68,33 @@ function RouteLoading() {
   );
 }
 
+const UPDATE_NOTICE_SEEN_PREFIX = "wb-switch:update-notice:";
+
+function updateNoticeKey(info: UpdateInfo): string | null {
+  const version = info.latestTag || info.latest;
+  return version ? `${UPDATE_NOTICE_SEEN_PREFIX}${version}` : null;
+}
+
+function hasSeenUpdateNotice(info: UpdateInfo): boolean {
+  const key = updateNoticeKey(info);
+  if (!key) return true;
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markUpdateNoticeSeen(info: UpdateInfo): void {
+  const key = updateNoticeKey(info);
+  if (!key) return;
+  try {
+    localStorage.setItem(key, "1");
+  } catch {
+    // Private browsing or a locked-down WebView can reject localStorage.
+  }
+}
+
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
   // 侧栏底部显示「当前登录的是哪个号」—— 切换后一眼能确认，不用翻账号页。
@@ -76,6 +104,8 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
   );
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const noticePrompted = useRef(false);
 
   useEffect(() => {
     let disposed = false;
@@ -83,7 +113,21 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
     async function checkForUpdate() {
       try {
         const result = await api.checkUpdate();
-        if (!disposed) setInfo(result.ok ? result : null);
+        if (disposed) return;
+        const next = result.ok ? result : null;
+        setInfo(next);
+        const visible = typeof document === "undefined" || document.visibilityState !== "hidden";
+        if (
+          next?.hasUpdate &&
+          next.latest &&
+          visible &&
+          !noticePrompted.current &&
+          !hasSeenUpdateNotice(next)
+        ) {
+          noticePrompted.current = true;
+          markUpdateNoticeSeen(next);
+          setNoticeOpen(true);
+        }
       } catch {
         // 左下角只展示可操作的升级状态，网络错误不打扰正常使用。
       }
@@ -121,6 +165,12 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
           </Tooltip>
         )}
       </section>
+      <UpdateNoticeDialog
+        open={noticeOpen}
+        onOpenChange={setNoticeOpen}
+        update={info}
+        onInstall={() => setDialogOpen(true)}
+      />
       <UpdateInstallDialog open={dialogOpen} onOpenChange={setDialogOpen} update={info} />
     </>
   );
