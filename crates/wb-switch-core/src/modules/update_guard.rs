@@ -808,7 +808,7 @@ fn apply_startup_flag(
     if let Some(name) = data_dir_name {
         if let Some(sp) = user_settings_path(name) {
             if sp.is_file() {
-                if apply_flag_to_file(&sp, disable_update, "用户设置").unwrap_or(false) {
+                if apply_flag_to_file(&sp, disable_update, "用户设置")? {
                     changed = true;
                 }
             }
@@ -817,21 +817,51 @@ fn apply_startup_flag(
         // 不存在（还没启动过新版）时，禁用场景补一份只含该键的 JSON 让它按需合并。
         if let Some(ap) = app_config_path(name) {
             if ap.is_file() {
-                if apply_flag_to_file(&ap, disable_update, "应用配置").unwrap_or(false) {
+                if apply_flag_to_file(&ap, disable_update, "应用配置")? {
                     changed = true;
                 }
             } else if disable_update {
                 if let Some(parent) = ap.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                    if std::fs::write(&ap, "{\n  \"startupForceAutoUpdate\": false\n}\n").is_ok() {
-                        changed = true;
-                    }
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建应用配置目录失败 {}：{e}", parent.to_string_lossy()))?;
+                    std::fs::write(&ap, "{\n  \"startupForceAutoUpdate\": false\n}\n")
+                        .map_err(|e| format!("写不了应用配置 {}：{e}", ap.to_string_lossy()))?;
+                    changed = true;
+                } else {
+                    return Err(format!("应用配置路径没有父目录：{}", ap.to_string_lossy()));
                 }
             }
         }
     }
 
     Ok(changed)
+}
+
+/// 从客户端 exe 路径还原安装根。
+///
+/// 5.13.1+ 的 exe 在 `安装根/versions/<版本>/WorkBuddy-app.exe`，
+/// 而旧逻辑直接把 exe 的父目录（版本目录）当成安装根，一级扫描自然找不到
+/// `resources/app.asar.unpacked/cli/product.json`。平面布局则保留 exe 的直接父目录。
+fn install_root_from_exe(exe: &Path) -> Option<PathBuf> {
+    let fallback = exe.parent()?.to_path_buf();
+    let mut cursor = Some(fallback.clone());
+    while let Some(path) = cursor {
+        let is_versions = path
+            .file_name()
+            .map(|name| name.to_string_lossy().eq_ignore_ascii_case("versions"))
+            .unwrap_or(false);
+        if is_versions {
+            return path.parent().map(Path::to_path_buf).or(Some(fallback));
+        }
+        cursor = path.parent().map(Path::to_path_buf);
+    }
+    Some(fallback)
+}
+
+fn push_install_root_from_exe(parents: &mut Vec<PathBuf>, exe: &Path) {
+    if let Some(root) = install_root_from_exe(exe) {
+        parents.push(root);
+    }
 }
 
 /// 候选父目录 → 逐个看一级子目录里有没有产品身份文件。
@@ -846,6 +876,13 @@ fn discover_installs() -> Vec<InstallInfo> {
             parents.push(PathBuf::from(local).join("Programs"));
         }
     }
+    for env_name in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Ok(program_files) = std::env::var(env_name) {
+            if !program_files.trim().is_empty() {
+                parents.push(PathBuf::from(program_files));
+            }
+        }
+    }
     for drive in ["C:", "D:", "E:", "F:", "G:"] {
         let p = PathBuf::from(format!("{drive}/AdobeAll"));
         if p.is_dir() {
@@ -854,9 +891,13 @@ fn discover_installs() -> Vec<InstallInfo> {
     }
     // 上次成功启动过的 exe 所在目录也算一个候选（装在别处时兜底）。
     if let Some(exe) = config::load_workbuddy_exe_cache() {
-        if let Some(d) = exe.parent() {
-            parents.push(d.to_path_buf());
-        }
+        push_install_root_from_exe(&mut parents, &exe);
+    }
+    // 注册表/运行进程探测到的版本化 exe 也要还原到安装根，否则 5.13.1+
+    // 只会拿到 `versions/<ver>`，导致更新防护找不到 product.json。
+    #[cfg(target_os = "windows")]
+    if let Some(exe) = process::windows_workbuddy_exe_path() {
+        push_install_root_from_exe(&mut parents, &exe);
     }
 
     let mut out: Vec<InstallInfo> = Vec::new();
@@ -1279,6 +1320,26 @@ mod tests {
         assert!(version_sort_key("5.14.0") > version_sort_key("5.13.1"));
         assert!(version_sort_key("5.13.10") > version_sort_key("5.13.9"));
         assert!(version_sort_key("5.13.1").len() == 3);
+    }
+
+    #[test]
+    fn install_root_from_exe_handles_versioned_and_flat_layouts() {
+        let root = PathBuf::from("fixture").join("WorkBuddy");
+        let versioned = root
+            .join("versions")
+            .join("5.13.2")
+            .join("WorkBuddy-app.exe");
+        assert_eq!(install_root_from_exe(&versioned), Some(root.clone()));
+
+        let flat = root.join("WorkBuddy.exe");
+        assert_eq!(install_root_from_exe(&flat), Some(root));
+    }
+
+    #[test]
+    fn install_root_from_exe_does_not_treat_nested_folder_as_install_root() {
+        let root = PathBuf::from("fixture").join("WorkBuddy");
+        let nested = root.join("resources").join("WorkBuddy.exe");
+        assert_eq!(install_root_from_exe(&nested), Some(root.join("resources")));
     }
 
     #[test]
