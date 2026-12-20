@@ -168,6 +168,21 @@ impl Edition {
         super::config::home_dir().join(self.data_dir_name())
     }
 
+    /// 客户端配置根目录：优先 `WORKBUDDY_CONFIG_DIR`，否则 `~/.workbuddy` / `~/.workbuddy-ai`。
+    pub fn config_root(self) -> PathBuf {
+        self.config_root_in(&super::config::home_dir())
+    }
+
+    fn config_root_in(self, home: &Path) -> PathBuf {
+        if let Ok(dir) = std::env::var("WORKBUDDY_CONFIG_DIR") {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        home.join(self.data_dir_name())
+    }
+
     /// 官方认证文件完整路径。
     ///
     /// 🔴 **5.13.1 起客户端把认证文件迁到数据目录下的 `auth/`**（issue #8）：
@@ -178,17 +193,48 @@ impl Edition {
     /// ```
     ///
     /// 迁移是「复制」，旧路径那份**还在**，但客户端只读新路径 ⇒ 继续写旧路径等于没写，
-    /// 切换静默失效。所以：新路径存在就一律用它；不存在（老客户端 / 未迁移）才回落旧路径。
+    /// 切换静默失效。所以：新路径存在（或客户端已写迁移/登出标记）就一律用它；
+    /// 不存在（老客户端 / 未迁移）才回落旧路径。
     pub fn auth_file_path(self) -> PathBuf {
         self.auth_file_path_in(&super::config::home_dir())
     }
 
     pub(crate) fn auth_file_path_in(self, home: &Path) -> PathBuf {
-        let migrated = home.join(self.data_dir_name()).join("auth").join(self.auth_file_name());
-        if migrated.exists() {
+        let migrated = self
+            .config_root_in(home)
+            .join("auth")
+            .join(self.auth_file_name());
+        let migrated_marker = append_suffix(&migrated, ".migrated");
+        let logged_out_marker = append_suffix(&migrated, ".logged-out");
+        if migrated.exists() || migrated_marker.exists() || logged_out_marker.exists() {
             return migrated;
         }
-        self.legacy_auth_file_path_in(home)
+        let legacy = self.legacy_auth_file_path_in(home);
+        if legacy.exists() {
+            return legacy;
+        }
+        if self.client_supports_relocated_auth(home).unwrap_or(false) {
+            return migrated;
+        }
+        legacy
+    }
+
+    fn client_supports_relocated_auth(self, home: &Path) -> Option<bool> {
+        let root = self.config_root_in(home);
+        for file in ["last-launch.json", "startup-seed-version.json"] {
+            let text = std::fs::read_to_string(root.join(file)).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let version = value
+                .get("version")
+                .or_else(|| value.get("appVersion"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if let Some(version) = version {
+                return Some(version_at_least(version, (5, 13, 0)));
+            }
+        }
+        None
     }
 
     /// 5.13.1 之前的认证文件路径（迁移后客户端不再读，仅用于兼容性双写与回滚）。
@@ -309,6 +355,24 @@ impl Edition {
     }
 }
 
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn version_at_least(version: &str, want: (u32, u32, u32)) -> bool {
+    let mut parts = version.trim().split('.');
+    let (Some(major), Some(minor), Some(patch)) = (
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+    ) else {
+        return false;
+    };
+    (major, minor, patch) >= want
+}
+
 /// 宽松解析：兼容上游的 `cn`/`ai`，以及 `intl`/`global`/`国内版` 等写法。
 /// 未知值回落到国内版（与上游 `WbVariant::parse` 一致，保持向后兼容）。
 pub fn parse_lenient(raw: &str) -> Edition {
@@ -400,6 +464,38 @@ mod tests {
             Edition::International.edge_sync_db_name(),
             "edge-sync-mapping-v3.db"
         );
+    }
+
+    #[test]
+    fn auth_path_uses_config_override_and_migration_markers() {
+        let home = std::env::temp_dir().join(format!("wb-edition-auth-{}", uuid::Uuid::new_v4()));
+        let edition = Edition::Domestic;
+        let legacy = edition.legacy_auth_file_path_in(&home);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(edition.auth_file_path_in(&home), legacy);
+
+        let migrated = home.join(".workbuddy").join("auth").join(edition.auth_file_name());
+        std::fs::create_dir_all(migrated.parent().unwrap()).unwrap();
+        std::fs::write(append_suffix(&migrated, ".migrated"), b"").unwrap();
+        assert_eq!(edition.auth_file_path_in(&home), migrated);
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn auth_path_uses_config_dir_environment_override() {
+        let home = std::env::temp_dir().join(format!("wb-edition-config-{}", uuid::Uuid::new_v4()));
+        let config = std::env::temp_dir().join(format!("wb-edition-override-{}", uuid::Uuid::new_v4()));
+        let edition = Edition::Domestic;
+        let migrated = config.join("auth").join(edition.auth_file_name());
+        std::fs::create_dir_all(migrated.parent().unwrap()).unwrap();
+        std::fs::write(&migrated, b"{}").unwrap();
+
+        std::env::set_var("WORKBUDDY_CONFIG_DIR", &config);
+        assert_eq!(edition.auth_file_path_in(&home), migrated);
+        std::env::remove_var("WORKBUDDY_CONFIG_DIR");
+        std::fs::remove_dir_all(config).unwrap();
     }
 
     #[test]
