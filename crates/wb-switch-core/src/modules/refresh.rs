@@ -16,6 +16,32 @@ use crate::modules::edition::edition_of;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// 同一账号两次自动刷新（启动补跑 / 每日保活）的最小间隔：20 小时。
+///
+/// `keepalive_days` 默认 0 时，每次启动或后台补跑都可能刷新全部账号；一天重启
+/// 几次就会把 refresh token 轮换几次，而同一账号同时还在 WorkBuddy 客户端 /
+/// CodeBuddy IDE 里被独立轮换，容易被上游判成 token 重用并吊销整个会话。
+const MIN_AUTO_REFRESH_INTERVAL_MS: i64 = 20 * 3600 * 1000;
+
+/// 最近一次刷新是否仍在最小自动刷新间隔内，且 access token 还未临近过期。
+fn recently_refreshed(account: &Value, now: i64) -> bool {
+    let Some(refreshed_at) = account.get("refreshedAt").and_then(Value::as_i64) else {
+        return false;
+    };
+    if refreshed_at <= 0 {
+        return false;
+    }
+    let elapsed = now.saturating_sub(refreshed_at);
+    if elapsed < 0 || elapsed >= MIN_AUTO_REFRESH_INTERVAL_MS {
+        return false;
+    }
+    account
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .map(|expiry| expiry > now + 60_000)
+        .unwrap_or(true)
+}
+
 /// 每个账号一把刷新锁（进程内单飞）。
 ///
 /// 🔴 事故取证：两个账号同时被判 `invalid_grant: refresh token revoked`，
@@ -105,7 +131,7 @@ fn needs_refresh(account: &Value, cfg: &Value) -> bool {
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
-    refresh_account_token_with(
+    refresh_account_token_with_reconcile(
         account,
         load_accounts,
         |account| { let _ = upsert_account(account); },
@@ -117,12 +143,169 @@ pub async fn refresh_account_token(account: Value) -> Value {
                 let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(account, previous_access_token);
             }
         },
+        reconcile_latest_client_credentials,
     ).await
 }
 
+/// 本机客户端当前登录态里属于该账号的一代明文凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientCredential {
+    source: &'static str,
+    access_token: String,
+    refresh_token: String,
+    expires_at: i64,
+}
+
+fn epoch_ms(value: Option<&Value>) -> Option<i64> {
+    let raw = match value? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
+        Value::String(s) => s.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    if raw <= 0 {
+        return None;
+    }
+    Some(if raw < 10_000_000_000 { raw.saturating_mul(1000) } else { raw })
+}
+
+fn jwt_exp_ms(token: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    epoch_ms(value.get("exp"))
+}
+
+fn client_credential_from_account(candidate: &Value, source: &'static str) -> Option<ClientCredential> {
+    let access_token = get_str(candidate, "access_token")?;
+    let refresh_token = get_str(candidate, "refresh_token")?;
+    let expires_at = epoch_ms(candidate.get("expiresAt")).or_else(|| jwt_exp_ms(&access_token))?;
+    Some(ClientCredential { source, access_token, refresh_token, expires_at })
+}
+
+fn client_credential_from_secret(
+    secret: &str,
+    expected_uid: &str,
+    source: &'static str,
+) -> Option<ClientCredential> {
+    let value: Value = serde_json::from_str(secret.trim()).ok()?;
+    let raw_access = value
+        .get("token")
+        .or_else(|| value.get("access_token"))
+        .or_else(|| value.get("accessToken"))
+        .or_else(|| value.pointer("/auth/accessToken"))
+        .or_else(|| value.pointer("/account/accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let mut uid = value
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .pointer("/account/uid")
+                .or_else(|| value.pointer("/account/id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|uid| !uid.is_empty())
+                .map(str::to_string)
+        });
+    let access_token = if let Some((prefix, suffix)) = raw_access.split_once('+') {
+        let suffix = suffix.trim();
+        if !suffix.is_empty() {
+            if uid.is_none() {
+                let prefix = prefix.trim();
+                if !prefix.is_empty() {
+                    uid = Some(prefix.to_string());
+                }
+            }
+            suffix.to_string()
+        } else {
+            raw_access.to_string()
+        }
+    } else {
+        raw_access.to_string()
+    };
+    if uid.as_deref() != Some(expected_uid.trim()) {
+        return None;
+    }
+    let refresh_token = value
+        .get("refreshToken")
+        .or_else(|| value.get("refresh_token"))
+        .or_else(|| value.pointer("/auth/refreshToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?
+        .to_string();
+    let expires_at = epoch_ms(value.get("expiresAt"))
+        .or_else(|| epoch_ms(value.pointer("/auth/expiresAt")))
+        .or_else(|| jwt_exp_ms(&access_token))?;
+    Some(ClientCredential { source, access_token, refresh_token, expires_at })
+}
+
+fn adopt_newer_client_credential(account: &Value, candidate: &ClientCredential) -> Option<Value> {
+    let current_exp = epoch_ms(account.get("expiresAt"))
+        .or_else(|| get_str(account, "access_token").and_then(|token| jwt_exp_ms(&token)))
+        .unwrap_or(0);
+    if candidate.expires_at <= current_exp.saturating_add(1000) {
+        return None;
+    }
+    let same_access = get_str(account, "access_token").as_deref() == Some(candidate.access_token.as_str());
+    let same_refresh = get_str(account, "refresh_token").as_deref() == Some(candidate.refresh_token.as_str());
+    if same_access && same_refresh {
+        return None;
+    }
+    let mut updated = account.clone();
+    let map = updated.as_object_mut()?;
+    map.insert("access_token".to_string(), json!(candidate.access_token));
+    map.insert("refresh_token".to_string(), json!(candidate.refresh_token));
+    map.insert("expiresAt".to_string(), json!(candidate.expires_at));
+    map.insert("refreshedAt".to_string(), json!(now_ms()));
+    map.remove("needs_relogin");
+    map.remove("needs_relogin_reason");
+    sync_credentials_encrypted(&mut updated);
+    Some(updated)
+}
+
+fn reconcile_latest_client_credentials(account: &Value) -> Option<Value> {
+    let uid = get_str(account, "uid")?;
+    let edition = edition_of(account);
+    let mut best: Option<ClientCredential> = None;
+    let mut consider = |candidate: Option<ClientCredential>| {
+        if let Some(candidate) = candidate {
+            if best.as_ref().map(|current| candidate.expires_at > current.expires_at).unwrap_or(true) {
+                best = Some(candidate);
+            }
+        }
+    };
+    if let Some(current) = crate::modules::auth_file::import_from_auth_file_for(edition) {
+        if get_str(&current, "uid").as_deref() == Some(uid.as_str()) {
+            consider(client_credential_from_account(&current, "workbuddy-client"));
+        }
+    }
+    if edition == crate::modules::edition::Edition::Domestic {
+        if let Ok(Some(secret)) = crate::modules::vscode_cn_inject::read_codebuddy_cn_secret(None) {
+            consider(client_credential_from_secret(&secret, &uid, "codebuddy-ide"));
+        }
+    }
+    let candidate = best?;
+    let updated = adopt_newer_client_credential(account, &candidate)?;
+    eprintln!(
+        "[refresh] 回捕本地客户端更新代次 account={} source={} expiresAt={}",
+        uid, candidate.source, candidate.expires_at
+    );
+    Some(updated)
+}
+
 // 隔离 I/O，测试用虚构凭据验证真实刷新流程，不读取账号库或调用官方接口。
+#[cfg(test)]
 async fn refresh_account_token_with<Load, Save, Request, Response, Sync>(
-    mut account: Value,
+    account: Value,
     load: Load,
     save: Save,
     request: Request,
@@ -134,6 +317,25 @@ where
     Request: Fn(String, HashMap<String, String>) -> Response,
     Response: std::future::Future<Output = Value>,
     Sync: Fn(&Value, Option<&str>),
+{
+    refresh_account_token_with_reconcile(account, load, save, request, sync, |_| None).await
+}
+
+async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Sync, Reconcile>(
+    mut account: Value,
+    load: Load,
+    save: Save,
+    request: Request,
+    sync: Sync,
+    reconcile: Reconcile,
+) -> Value
+where
+    Load: Fn() -> Vec<Value>,
+    Save: Fn(&Value),
+    Request: Fn(String, HashMap<String, String>) -> Response,
+    Response: std::future::Future<Output = Value>,
+    Sync: Fn(&Value, Option<&str>),
+    Reconcile: Fn(&Value) -> Option<Value>,
 {
     let uid = account
         .get("uid")
@@ -205,6 +407,10 @@ where
     account = restore_plaintext_from(&account, &load());
     if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
         return account;
+    }
+    if let Some(reconciled) = reconcile(&account) {
+        save(&reconciled);
+        return reconciled;
     }
     let previous_access_token = account
         .get("access_token")
@@ -415,10 +621,14 @@ pub async fn run_keepalive_cycle() -> Value {
     let mut results: Vec<Value> = Vec::new();
     for acc in accounts {
         let mut acc = restore_stored_credentials(&acc);
+        let now = now_ms();
+        if recently_refreshed(&acc, now) {
+            continue;
+        }
         let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
         let stale = get_str(&acc, "access_token").is_none() || keep_days <= 0
             || match exp {
-                Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
+                Some(e) => now >= e || e - now < keep_days * 24 * 3600 * 1000,
                 None => true,
             };
         if !stale {
@@ -783,6 +993,117 @@ mod tests {
     }
 
     /// 没被误标过的信封账号只落密文标记，不得凭空生出 needs_relogin。
+    #[test]
+    fn recently_refreshed_blocks_repeated_automatic_rotation_until_interval_or_expiry() {
+        let now = 1_800_000_000_000i64;
+        let fresh = json!({
+            "refreshedAt": now - 3_600_000,
+            "expiresAt": now + 86_400_000,
+        });
+        assert!(recently_refreshed(&fresh, now), "20 小时内刚刷新且 AT 未过期应跳过");
+
+        let old = json!({
+            "refreshedAt": now - MIN_AUTO_REFRESH_INTERVAL_MS,
+            "expiresAt": now + 86_400_000,
+        });
+        assert!(!recently_refreshed(&old, now), "超过最小间隔应允许刷新");
+
+        let expiring = json!({
+            "refreshedAt": now - 3_600_000,
+            "expiresAt": now + 30_000,
+        });
+        assert!(!recently_refreshed(&expiring, now), "AT 临近过期不能被间隔挡住");
+
+        let no_timestamp = json!({"expiresAt": now + 86_400_000});
+        assert!(!recently_refreshed(&no_timestamp, now), "缺少 refreshedAt 时按旧逻辑尝试");
+    }
+
+    #[test]
+    fn client_credential_reconcile_accepts_only_matching_uid_and_newer_generation() {
+        let secret = json!({
+            "token": "uid-1+new-access",
+            "refreshToken": "new-refresh",
+            "expiresAt": 1_800_000_000_000i64,
+            "account": {"uid": "uid-1"},
+        })
+        .to_string();
+        let candidate = client_credential_from_secret(&secret, "uid-1", "codebuddy-ide")
+            .expect("matching uid should parse");
+        assert_eq!(candidate.access_token, "new-access");
+        assert_eq!(candidate.refresh_token, "new-refresh");
+        assert!(client_credential_from_secret(&secret, "other-uid", "codebuddy-ide").is_none());
+
+        let stale = json!({
+            "uid": "uid-1",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expiresAt": 1_700_000_000_000i64,
+            "refreshedAt": 1_700_000_000_000i64,
+        });
+        let adopted = adopt_newer_client_credential(&stale, &candidate).expect("newer generation");
+        assert_eq!(adopted["access_token"], "new-access");
+        assert_eq!(adopted["refresh_token"], "new-refresh");
+        assert_eq!(adopted["expiresAt"], json!(1_800_000_000_000i64));
+        assert!(adopted.get("needs_relogin").is_none());
+
+        let newer = json!({
+            "uid": "uid-1",
+            "access_token": "even-newer-access",
+            "refresh_token": "even-newer-refresh",
+            "expiresAt": 1_900_000_000_000i64,
+        });
+        assert!(
+            adopt_newer_client_credential(&newer, &candidate).is_none(),
+            "older client generation must not overwrite newer library credentials"
+        );
+
+        let same = json!({
+            "uid": "uid-1",
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expiresAt": 1_800_000_000_000i64,
+        });
+        assert!(adopt_newer_client_credential(&same, &candidate).is_none());
+    }
+
+    #[tokio::test]
+    async fn reconciled_client_generation_skips_network_refresh() {
+        let initial = json!({
+            "id": "reconcile-test",
+            "uid": "reconcile-user",
+            "edition": "domestic",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expiresAt": 1_700_000_000_000i64,
+        });
+        let reconciled = json!({
+            "id": "reconcile-test",
+            "uid": "reconcile-user",
+            "edition": "domestic",
+            "access_token": "client-access",
+            "refresh_token": "client-refresh",
+            "expiresAt": 1_800_000_000_000i64,
+            "refreshedAt": now_ms(),
+        });
+        let store = StdMutex::new(vec![initial.clone()]);
+        let load = || store.lock().unwrap().clone();
+        let save = |account: &Value| store.lock().unwrap()[0] = account.clone();
+        let result = refresh_account_token_with_reconcile(
+            initial,
+            load,
+            save,
+            |_: String, _: HashMap<String, String>| async {
+                panic!("reconciled client generation must skip network refresh")
+            },
+            |_: &Value, _: Option<&str>| {},
+            |_: &Value| Some(reconciled.clone()),
+        )
+        .await;
+        assert_eq!(result["access_token"], "client-access");
+        assert_eq!(result["refresh_token"], "client-refresh");
+        assert_eq!(store.lock().unwrap()[0]["access_token"], "client-access");
+    }
+
     #[test]
     fn heal_encrypted_account_marks_clean_account_without_side_effects() {
         let mut acc = json!({

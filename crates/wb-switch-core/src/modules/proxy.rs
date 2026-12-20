@@ -1092,17 +1092,22 @@ fn lease_usable(lease: &AccountLease, want: Option<Edition>, model: Option<&str>
 struct LeaseGuard {
     pool: Arc<Pool>,
     uid: String,
+    edition: Edition,
 }
 
 impl LeaseGuard {
     fn uid(&self) -> &str {
         &self.uid
     }
+
+    fn edition(&self) -> Edition {
+        self.edition
+    }
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        self.pool.release(&self.uid);
+        self.pool.release(&self.uid, self.edition);
     }
 }
 
@@ -1199,27 +1204,55 @@ impl Pool {
 
         // ① 粘性：该会话已绑定的号若仍健康，直接续期使用。
         if let Some(key) = session {
+            let sticky_lookup = want.map(|edition| format!("{}:{key}", edition.key()));
             let bound = self
                 .sticky
                 .lock()
                 .ok()
-                .and_then(|m| m.get(key).map(|(uid, until)| (uid.clone(), *until)));
-            if let Some((uid, until)) = bound {
-                if until > Instant::now()
-                    && !below_floor(balances.as_ref(), &uid, floor)
-                    && self.try_acquire(&uid, want, model)
-                {
-                    if let Ok(mut m) = self.sticky.lock() {
-                        m.insert(key.to_string(), (uid.clone(), Instant::now() + STICKY_TTL));
+                .and_then(|m| {
+                    if let Some(sticky_key) = &sticky_lookup {
+                        m.get(sticky_key).cloned()
+                    } else {
+                        let suffix = format!(":{key}");
+                        m.iter()
+                            .find(|(sticky_key, _)| sticky_key.ends_with(&suffix))
+                            .map(|(_, bound)| bound.clone())
                     }
-                    return Some(LeaseGuard {
-                        pool: Arc::clone(self),
-                        uid,
-                    });
+                });
+            if let Some((uid, until)) = bound {
+                let bound_edition = want.or_else(|| {
+                    self.leases.iter().find_map(|slot| {
+                        slot.lock().ok().and_then(|lease| {
+                            (lease.uid == uid).then_some(lease.edition)
+                        })
+                    })
+                });
+                if let Some(edition) = bound_edition {
+                    if until > Instant::now()
+                        && !below_floor(balances.as_ref(), &uid, floor)
+                        && self.try_acquire(&uid, edition, want, model)
+                    {
+                        if let Ok(mut m) = self.sticky.lock() {
+                            m.insert(
+                                format!("{}:{key}", edition.key()),
+                                (uid.clone(), Instant::now() + STICKY_TTL),
+                            );
+                        }
+                        return Some(LeaseGuard {
+                            pool: Arc::clone(self),
+                            uid,
+                            edition,
+                        });
+                    }
                 }
                 // 绑定的号已失效 → 解绑，走下面的重新分配
                 if let Ok(mut m) = self.sticky.lock() {
-                    m.remove(key);
+                    if let Some(sticky_key) = &sticky_lookup {
+                        m.remove(sticky_key);
+                    } else {
+                        let suffix = format!(":{key}");
+                        m.retain(|sticky_key, _| !sticky_key.ends_with(&suffix));
+                    }
                 }
             }
         }
@@ -1228,12 +1261,12 @@ impl Pool {
         let start = self.cursor.fetch_add(1, Ordering::Relaxed);
         for i in 0..self.leases.len() {
             let idx = (start + i) % self.leases.len();
-            let uid = {
+            let (uid, edition) = {
                 let Ok(lease) = self.leases[idx].lock() else {
                     continue;
                 };
                 if lease_usable(&lease, want, model) {
-                    lease.uid.clone()
+                    (lease.uid.clone(), lease.edition)
                 } else {
                     continue;
                 }
@@ -1241,27 +1274,38 @@ impl Pool {
             if below_floor(balances.as_ref(), &uid, floor) {
                 continue;
             }
-            if !self.try_acquire(&uid, want, model) {
+            if !self.try_acquire(&uid, edition, want, model) {
                 continue;
             }
             if let Some(key) = session {
+                let sticky_key = match want {
+                    Some(wanted) => format!("{}:{key}", wanted.key()),
+                    None => key.to_string(),
+                };
                 if let Ok(mut m) = self.sticky.lock() {
-                    m.insert(key.to_string(), (uid.clone(), Instant::now() + STICKY_TTL));
+                    m.insert(sticky_key, (uid.clone(), Instant::now() + STICKY_TTL));
                 }
             }
             return Some(LeaseGuard {
                 pool: Arc::clone(self),
                 uid,
+                edition,
             });
         }
         None
     }
 
     /// 在并发上限内占用一个号；成功则 inflight +1。
-    fn try_acquire(&self, uid: &str, want: Option<Edition>, model: Option<&str>) -> bool {
+    fn try_acquire(
+        &self,
+        uid: &str,
+        edition: Edition,
+        want: Option<Edition>,
+        model: Option<&str>,
+    ) -> bool {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid != uid {
+            if lease.uid != uid || lease.edition != edition {
                 continue;
             }
             if !lease_usable(&lease, want, model) {
@@ -1282,10 +1326,10 @@ impl Pool {
     }
 
     /// 归还在途计数（由 [`LeaseGuard`] 的 Drop 调用）。
-    fn release(&self, uid: &str) {
+    fn release(&self, uid: &str, edition: Edition) {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.inflight = lease.inflight.saturating_sub(1);
                 self.inflight_total.fetch_sub(1, Ordering::Relaxed);
                 return;
@@ -1294,10 +1338,10 @@ impl Pool {
     }
 
     /// 成功出字：清掉 5xx 连败计数（熔断靠它复位）。
-    fn mark_ok(&self, uid: &str) {
+    fn mark_ok(&self, uid: &str, edition: Edition) {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.consecutive_5xx = 0;
                 lease.open_until = None;
                 return;
@@ -1307,10 +1351,10 @@ impl Pool {
 
     /// 429：软冷却 600s 基数指数退避、封顶 2h；**已在冷却中不翻倍**
     /// （否则用户狂点重试会把冷却越堆越厚）。返回本次剩余冷却。
-    fn mark_rate_limited(&self, uid: &str) -> Duration {
+    fn mark_rate_limited(&self, uid: &str, edition: Edition) -> Duration {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid != uid {
+            if lease.uid != uid || lease.edition != edition {
                 continue;
             }
             let now = Instant::now();
@@ -1331,10 +1375,10 @@ impl Pool {
     }
 
     /// 5xx：连续 3 次熔断，时长 30m 起翻倍、封顶 6h。返回断开时长（未断则 None）。
-    fn mark_server_error(&self, uid: &str) -> Option<Duration> {
+    fn mark_server_error(&self, uid: &str, edition: Edition) -> Option<Duration> {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid != uid {
+            if lease.uid != uid || lease.edition != edition {
                 continue;
             }
             lease.consecutive_5xx = lease.consecutive_5xx.saturating_add(1);
@@ -1361,10 +1405,10 @@ impl Pool {
         })
     }
 
-    fn mark_failed(&self, uid: &str) {
+    fn mark_failed(&self, uid: &str, edition: Edition) {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.failed_at = Some(Instant::now());
             }
         }
@@ -1377,11 +1421,11 @@ impl Pool {
     ///
     /// 递增序列：3h → 6h → 12h → 24h（封顶）。理由见 `RESTRICTED_COOLDOWN_BASE`：
     /// 实测等 2 天仍不恢复，固定 3 小时只会让人每小时白撞一次。
-    fn mark_restricted(&self, uid: &str) -> Duration {
+    fn mark_restricted(&self, uid: &str, edition: Edition) -> Duration {
         let mut applied = RESTRICTED_COOLDOWN_BASE;
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.restrict_strikes = lease.restrict_strikes.saturating_add(1);
                 let factor = 1u32 << lease.restrict_strikes.saturating_sub(1).min(4);
                 let secs = RESTRICTED_COOLDOWN_BASE.as_secs().saturating_mul(factor as u64);
@@ -1394,10 +1438,10 @@ impl Pool {
     }
 
     /// 该号成功出字 → 清掉风控计数，下次再被限从最短档重新开始。
-    fn clear_restrict(&self, uid: &str) {
+    fn clear_restrict(&self, uid: &str, edition: Edition) {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.restrict_strikes = 0;
                 lease.restricted_until = None;
                 break;
@@ -1409,7 +1453,7 @@ impl Pool {
     ///
     /// 固定的 120 秒短冷却对付频率超限不够：120 秒后号回池立刻又 429，循环空转。
     /// `until_ms` 是上游声明的重置时刻（毫秒）；已过期则视为不冷却。
-    fn mark_model_failed_until(&self, uid: &str, model: &str, until_ms: i64) {
+    fn mark_model_failed_until(&self, uid: &str, edition: Edition, model: &str, until_ms: i64) {
         let now = now_ms_i64();
         if until_ms <= now {
             return;
@@ -1417,7 +1461,7 @@ impl Pool {
         let until = Instant::now() + Duration::from_millis((until_ms - now) as u64);
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
-            if lease.uid == uid {
+            if lease.uid == uid && lease.edition == edition {
                 lease.model_cooldowns.insert(model.to_string(), until);
             }
         }
@@ -1425,11 +1469,11 @@ impl Pool {
 
     /// 该账号剩余冷却毫秒数：短冷却与**所有模型**长冷却里最晚的那个。
     /// 不在冷却中返回 None。
-    fn cooling_for(&self, uid: &str) -> Option<i64> {
+    fn cooling_for(&self, uid: &str, edition: Edition) -> Option<i64> {
         let now = Instant::now();
         for slot in &self.leases {
             let Ok(lease) = slot.lock() else { continue };
-            if lease.uid != uid {
+            if lease.uid != uid || lease.edition != edition {
                 continue;
             }
             let short = lease
@@ -1503,8 +1547,10 @@ async fn take_account(
     let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
     let guard = pool.pick(want, model, session, floor)?;
     let uid = guard.uid().to_string();
+    let edition = guard.edition();
     let mut acc = load_accounts().into_iter().find(|a| {
         a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
+            && edition_of(a) == edition
             && a.get("needs_relogin").and_then(Value::as_bool) != Some(true)
     })?;
 
@@ -1518,14 +1564,14 @@ async fn take_account(
         {
             Ok(refreshed) => {
                 if refreshed.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
-                    pool.mark_failed(&uid);
+                    pool.mark_failed(&uid, edition);
                     return None;
                 }
                 acc = refreshed;
             }
             Err(_) => {
                 eprintln!("[反代] 刷新超时 uid={uid}");
-                pool.mark_failed(&uid);
+                pool.mark_failed(&uid, edition);
                 return None;
             }
         }
@@ -3844,6 +3890,7 @@ async fn chat_completions(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let mut lease_edition = lease.edition();
     let nickname = acc
         .get("nickname")
         .and_then(Value::as_str)
@@ -3956,8 +4003,8 @@ async fn chat_completions(
         };
         if r.status().is_success() {
             // 出字即视为恢复正常：清掉风控计数与 5xx 连败，下次再被限从最短档重新起步。
-            st.pool.clear_restrict(&uid);
-            st.pool.mark_ok(&uid);
+            st.pool.clear_restrict(&uid, lease_edition);
+            st.pool.mark_ok(&uid, lease_edition);
             break r;
         }
         let raw_status = r.status();
@@ -3972,14 +4019,14 @@ async fn chat_completions(
         if (is_rate || is_5xx) && account_retry < MAX_ACCOUNT_RETRY {
             account_retry += 1;
             if is_rate {
-                let cool = st.pool.mark_rate_limited(&uid);
+                let cool = st.pool.mark_rate_limited(&uid, lease_edition);
                 eprintln!(
                     "[反代] 429 限流，账号冷却 {}s，换号重试 {}/{} (uid={uid})",
                     cool.as_secs(),
                     account_retry,
                     MAX_ACCOUNT_RETRY
                 );
-            } else if let Some(open) = st.pool.mark_server_error(&uid) {
+            } else if let Some(open) = st.pool.mark_server_error(&uid, lease_edition) {
                 eprintln!(
                     "[反代] 5xx 连败达阈值，熔断 {}s，换号重试 {}/{} (uid={uid})",
                     open.as_secs(),
@@ -4003,6 +4050,7 @@ async fn chat_completions(
                 acc = next_acc;
                 lease = next_lease;
                 uid = lease.uid().to_string();
+                lease_edition = lease.edition();
                 meta.uid = uid.clone();
                 meta.nickname = acc
                     .get("nickname")
@@ -4088,8 +4136,8 @@ async fn chat_completions(
             // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
             // 这个口径 ——「您也可以切换其他模型继续使用」）。另外给一次账号级
             // 短冷却，把并发请求从「立刻又撞同一个失败号」里拉出来。
-            st.pool.mark_model_failed_until(&uid, &model, until_ms);
-            st.pool.mark_failed(&uid);
+            st.pool.mark_model_failed_until(&uid, lease_edition, &model, until_ms);
+            st.pool.mark_failed(&uid, lease_edition);
             let reset_at = Local
                 .timestamp_millis_opt(until_ms)
                 .single()
@@ -4137,7 +4185,7 @@ async fn chat_completions(
             if restricted {
                 // 🔴 风控限制：递增冷却 + 不再重试。用 120 秒冷却去等它，
                 // 等于每两分钟再撞一次 403，既刷屏也可能加重风控评分。
-                restricted_cool = st.pool.mark_restricted(&uid);
+                restricted_cool = st.pool.mark_restricted(&uid, lease_edition);
                 eprintln!(
                     "[反代] 账号被上游风控限制（11140 unusual activity），\
                      本次冷却 {} 分钟不再选用 (model={model}, uid={uid})",
@@ -4156,7 +4204,7 @@ async fn chat_completions(
                      **不冷却账号** (model={model}, uid={uid})"
                 );
             } else {
-                st.pool.mark_failed(&uid);
+                st.pool.mark_failed(&uid, lease_edition);
             }
         } else {
             eprintln!(
@@ -4388,7 +4436,7 @@ async fn proxy_status(State(st): State<AppState>) -> impl IntoResponse {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let cooling_ms = st.pool.cooling_for(&uid);
+            let cooling_ms = st.pool.cooling_for(&uid, st.edition);
             json!({
                 "uid": a.get("uid").and_then(Value::as_str),
                 "nickname": a.get("nickname").and_then(Value::as_str),
@@ -5245,23 +5293,23 @@ mod tests {
         let pool = Pool::new(vec![("u1".to_string(), Edition::International)]);
         let h = |d: Duration| d.as_secs() / 3600;
 
-        assert_eq!(h(pool.mark_restricted("u1")), 3, "第 1 次 3 小时");
-        assert_eq!(h(pool.mark_restricted("u1")), 6, "第 2 次 6 小时");
-        assert_eq!(h(pool.mark_restricted("u1")), 12, "第 3 次 12 小时");
-        assert_eq!(h(pool.mark_restricted("u1")), 24, "第 4 次 24 小时");
-        assert_eq!(h(pool.mark_restricted("u1")), 24, "第 5 次仍是 24 小时（封顶）");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 3, "第 1 次 3 小时");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 6, "第 2 次 6 小时");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 12, "第 3 次 12 小时");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 24, "第 4 次 24 小时");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 24, "第 5 次仍是 24 小时（封顶）");
 
         // 受限期间不选它
         assert!(pool.next_uid_of(Some(Edition::International), None).is_none());
 
         // 恢复后清零：再被限从头（3 小时）开始
-        pool.clear_restrict("u1");
+        pool.clear_restrict("u1", Edition::International);
         assert_eq!(
             pool.next_uid_of(Some(Edition::International), None).as_deref(),
             Some("u1"),
             "清零后应重新可选"
         );
-        assert_eq!(h(pool.mark_restricted("u1")), 3, "清零后回到最短档");
+        assert_eq!(h(pool.mark_restricted("u1", Edition::International)), 3, "清零后回到最短档");
     }
 
     /// 申诉要 Trace ID：上游的 `requestId` 就是它，必须能从失败体里抠出来。
@@ -5358,6 +5406,37 @@ mod tests {
         assert_ne!(gb.uid(), first, "不同会话应分散到不同账号");
     }
 
+    #[test]
+    fn same_uid_in_both_editions_uses_distinct_leases() {
+        let pool = Arc::new(Pool::new(vec![
+            ("shared-uid".to_string(), Edition::Domestic),
+            ("shared-uid".to_string(), Edition::International),
+        ]));
+
+        let domestic = pool
+            .pick(Some(Edition::Domestic), None, Some("session-shared"), 0.0)
+            .expect("domestic lease");
+        let international = pool
+            .pick(Some(Edition::International), None, Some("session-shared"), 0.0)
+            .expect("international lease");
+        assert_eq!(domestic.uid(), "shared-uid");
+        assert_eq!(international.uid(), "shared-uid");
+        assert_eq!(domestic.edition(), Edition::Domestic);
+        assert_eq!(international.edition(), Edition::International);
+
+        drop(domestic);
+        pool.mark_failed("shared-uid", Edition::International);
+        assert!(
+            pool.pick(Some(Edition::International), None, None, 0.0).is_none(),
+            "国际版失败不能影响国内版"
+        );
+        assert!(
+            pool.pick(Some(Edition::Domestic), None, None, 0.0).is_some(),
+            "国内版租约应仍可用"
+        );
+        pool.mark_ok("shared-uid", Edition::Domestic);
+    }
+
     /// 并发上限：单账号占满后不再放行，归还后恢复。
     #[test]
     fn inflight_cap_blocks_then_recovers() {
@@ -5383,9 +5462,9 @@ mod tests {
     #[test]
     fn rate_limit_backoff_does_not_stack_while_cooling() {
         let pool = Pool::new(vec![("u1".to_string(), Edition::Domestic)]);
-        let d1 = pool.mark_rate_limited("u1");
+        let d1 = pool.mark_rate_limited("u1", Edition::Domestic);
         assert_eq!(d1.as_secs(), 600, "首次 600s");
-        let d2 = pool.mark_rate_limited("u1");
+        let d2 = pool.mark_rate_limited("u1", Edition::Domestic);
         assert!(
             d2 <= d1,
             "冷却期内再次 429 不能翻倍（否则越点越久）: {d2:?} > {d1:?}"
@@ -5397,15 +5476,15 @@ mod tests {
     #[test]
     fn five_xx_opens_breaker_after_three() {
         let pool = Pool::new(vec![("u1".to_string(), Edition::Domestic)]);
-        assert!(pool.mark_server_error("u1").is_none(), "第 1 次不断");
-        assert!(pool.mark_server_error("u1").is_none(), "第 2 次不断");
-        let open = pool.mark_server_error("u1").expect("第 3 次应熔断");
+        assert!(pool.mark_server_error("u1", Edition::Domestic).is_none(), "第 1 次不断");
+        assert!(pool.mark_server_error("u1", Edition::Domestic).is_none(), "第 2 次不断");
+        let open = pool.mark_server_error("u1", Edition::Domestic).expect("第 3 次应熔断");
         assert_eq!(open.as_secs(), 30 * 60);
         assert!(
             pool.next_uid_of(Some(Edition::Domestic), None).is_none(),
             "熔断期间不选它"
         );
-        pool.mark_ok("u1");
+        pool.mark_ok("u1", Edition::Domestic);
         assert_eq!(
             pool.next_uid_of(Some(Edition::Domestic), None).as_deref(),
             Some("u1"),
@@ -5766,7 +5845,7 @@ mod tests {
             "号没被冷却时应仍可选"
         );
         // 对照：真正需要冷却的失败（鉴权类）仍然生效 —— 别把这条护栏理解成「永不冷却」
-        pool.mark_failed("u1");
+        pool.mark_failed("u1", Edition::International);
         assert_eq!(pool.next_uid_of(Some(Edition::International), None), None);
     }
 
@@ -5847,7 +5926,7 @@ mod tests {
     #[test]
     fn model_cooldown_only_blocks_that_model() {
         let pool = Pool::new(vec![("u1".to_string(), Edition::Domestic)]);
-        pool.mark_model_failed_until("u1", "model-a", now_ms_i64() + 3_600_000);
+        pool.mark_model_failed_until("u1", Edition::Domestic, "model-a", now_ms_i64() + 3_600_000);
 
         assert_eq!(
             pool.next_uid_of(Some(Edition::Domestic), Some("model-a")),
@@ -5867,7 +5946,7 @@ mod tests {
 
         // 已过期的冷确不应生效（mark_model_failed_until 会直接忽略过去时刻）
         let fresh = Pool::new(vec![("u1".to_string(), Edition::Domestic)]);
-        fresh.mark_model_failed_until("u1", "model-a", now_ms_i64() - 1_000);
+        fresh.mark_model_failed_until("u1", Edition::Domestic, "model-a", now_ms_i64() - 1_000);
         assert_eq!(
             fresh
                 .next_uid_of(Some(Edition::Domestic), Some("model-a"))
