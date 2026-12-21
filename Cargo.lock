@@ -5454,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-core"
-version = "1.7.19"
+version = "1.7.20"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5481,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-rust"
-version = "1.7.19"
+version = "1.7.20"
 dependencies = [
  "indexmap 1.9.3",
  "objc2",
@@ -5503,7 +5503,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-server"
-version = "1.7.19"
+version = "1.7.20"
 dependencies = [
  "axum",
  "rust-embed",
