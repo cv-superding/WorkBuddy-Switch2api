@@ -125,7 +125,7 @@ function logLabel(result: string): { text: string; tone: "success" | "warning" |
 /** 自动签到配置 + 一键签到 + 日志。 */
 function AutoCheckinCard() {
   const accounts = useAccountsStore((s) => s.accounts);
-  // 不自动签到名单按账号 id 覆盖国内版和国际版账号。
+  // 排除名单按账号 id 覆盖国内版和国际版账号；界面开关展示的是「参与自动签到」。
   const checkinAccounts = accounts;
   // 账号列表平时由账号页拉取；直接打开设置页时 store 可能是空的，这里补拉一次
   useEffect(() => {
@@ -225,7 +225,7 @@ function AutoCheckinCard() {
     editConfig({ ...cfg, [key]: Number(value) });
   }
 
-  /** 勾选「不自动签到」：按账号 id 记进 excluded_account_ids（随保存配置一起提交）。 */
+  /** 取消勾选「自动签到」时记进 excluded_account_ids（随保存配置一起提交）。 */
   function toggleExcluded(id: string, excluded: boolean) {
     if (!cfg) return;
     const ids = new Set(cfg.excluded_account_ids ?? []);
