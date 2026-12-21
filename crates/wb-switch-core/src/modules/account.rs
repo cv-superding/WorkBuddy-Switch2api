@@ -173,8 +173,8 @@ pub fn account_meta(acc: &Value) -> Value {
             && get_str(acc, "access_token").is_none() && get_str(acc, "refresh_token").is_none(),
         // 账号分组："desktop"=桌面端 / "proxy"=反代API / 缺失=未分组
         "group": str_or_null(acc.get("group")),
-        // 客户端档位："domestic"=国内版（缺失时视为国内版）/ "international"=国际版
-        "edition": str_or_null(acc.get("edition")),
+        // 统一为 canonical key；旧记录缺少 edition 时由 variant/domain 兜底识别。
+        "edition": crate::modules::edition::edition_of(acc).key(),
     })
 }
 
@@ -456,7 +456,6 @@ mod tests {
             "enterpriseName",
             "needsReloginReason",
             "group",
-            "edition",
             "expiresAt",
             "refreshExpiresAt",
         ] {
@@ -466,6 +465,17 @@ mod tests {
         assert_eq!(meta["refreshedAt"], json!(1758700000000.0));
         assert_eq!(meta["createdAt"], json!(42));
         assert_eq!(meta["id"], "a1");
+        assert_eq!(meta["edition"], "domestic");
+    }
+
+    #[test]
+    fn account_meta_canonicalizes_legacy_editions() {
+        assert_eq!(account_meta(&json!({"variant":"ai"}))["edition"], "international");
+        assert_eq!(
+            account_meta(&json!({"domain":"www.workbuddy.ai"}))["edition"],
+            "international"
+        );
+        assert_eq!(account_meta(&json!({"domain":"www.codebuddy.cn"}))["edition"], "domestic");
     }
 
     #[test]
