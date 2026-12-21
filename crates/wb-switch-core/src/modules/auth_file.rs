@@ -111,6 +111,9 @@ pub fn active_client_uid_for(edition: Edition) -> Option<String> {
 
 pub fn current_account_summary_for(edition: Edition) -> Option<Value> {
     let auth = read_auth_file_for(edition)?;
+    if auth_explicitly_mismatches_edition(&auth, edition) {
+        return None;
+    }
     Some(current_summary_from_auth(&auth))
 }
 
@@ -373,16 +376,26 @@ fn setdefault(map: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
-/// 从当前 WorkBuddy 登录态导入账号。对照 server.py `import_from_auth_file`。
+/// 从当前 WorkBuddy 登录态读取数据（切换/刷新路径保留密文语义）。
 pub fn import_from_auth_file() -> Option<Value> {
     import_from_auth_file_for(Edition::Domestic)
 }
 
-/// 从指定版本的登录态导入账号，并在记录上打 `edition` 标记。
+/// 读取当前桌面认证数据供切换/刷新比较；不持久化，也不解密密文。
 pub fn import_from_auth_file_for(edition: Edition) -> Option<Value> {
-    let mut acc = imported_account_from_root(read_auth_file_for(edition)?)?;
-    acc["edition"] = json!(edition.key());
-    Some(acc)
+    let root = read_auth_file_for(edition)?;
+    imported_account_from_root(root, edition, false).ok()
+}
+
+/// 显式用户请求的本机导入：只读来源文件，严格校验版本，不写回来源文件。
+pub fn import_from_auth_file_for_import(edition: Edition) -> Result<Value, String> {
+    let root = read_auth_file_for(edition).ok_or_else(|| {
+        format!(
+            "未读取到本机 {} 认证文件（该版本未登录、未安装或文件无效）",
+            edition.label()
+        )
+    })?;
+    imported_account_from_root(root, edition, true)
 }
 
 /// 更新客户端自己记的「当前账号」快照（`<数据目录>/storage/skeleton/account-snapshot.json`）。
@@ -437,7 +450,136 @@ pub fn write_account_snapshot(edition: Edition, uid: &str, nickname: &str) -> Re
     Ok(true)
 }
 
-fn imported_account_from_root(root: Value) -> Option<Value> {
+fn parse_edition_marker(value: &Value) -> Option<Edition> {
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "domestic" => Some(Edition::Domestic),
+        "international" => Some(Edition::International),
+        _ => None,
+    }
+}
+
+fn detected_domain_edition(domain: &str) -> Option<Edition> {
+    let host = domain
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(|character| matches!(character, '/' | '?' | '#'))
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host == "workbuddy.ai" || host.ends_with(".workbuddy.ai") {
+        Some(Edition::International)
+    } else if host == "codebuddy.cn" || host.ends_with(".codebuddy.cn") {
+        Some(Edition::Domestic)
+    } else {
+        None
+    }
+}
+
+/// Legacy status display tolerates missing/custom domain fields; reject only clear cross-edition data.
+fn auth_explicitly_mismatches_edition(root: &Value, expected: Edition) -> bool {
+    let account = root.get("account").unwrap_or(&Value::Null);
+    if [root.get("edition"), account.get("edition")]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_edition_marker)
+        .any(|marked| marked != expected)
+    {
+        return true;
+    }
+    let auth = root.get("auth").unwrap_or(&Value::Null);
+    [root.get("domain"), auth.get("domain")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(detected_domain_edition)
+        .any(|detected| detected != expected)
+}
+
+fn validate_auth_edition(root: &Value, expected: Edition) -> Result<(), String> {
+    let account = root.get("account").unwrap_or(&Value::Null);
+    for marker in [root.get("edition"), account.get("edition")]
+        .into_iter()
+        .flatten()
+    {
+        let Some(marked_edition) = parse_edition_marker(marker) else {
+            return Err("认证文件的版本标记无法识别；为避免混用，未导入".to_string());
+        };
+        if marked_edition != expected {
+            return Err(format!(
+                "检测到该认证文件属于{}，请从对应版本导入",
+                marked_edition.label()
+            ));
+        }
+    }
+
+    let auth = root.get("auth").unwrap_or(&Value::Null);
+    for domain in [root.get("domain"), auth.get("domain")]
+        .into_iter()
+        .flatten()
+    {
+        let Some(domain) = domain
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(detected) = detected_domain_edition(domain) else {
+            return Err("认证文件域名无法验证版本；为避免混用，未导入".to_string());
+        };
+        if detected != expected {
+            return Err(format!(
+                "检测到该认证文件属于{}，请从对应版本导入",
+                detected.label()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn imported_secret(
+    objects: &[&Value],
+    keys: &[&str],
+    required: bool,
+) -> Result<Option<Value>, String> {
+    for object in objects {
+        for key in keys {
+            if let Some(value) = object.get(*key) {
+                match value {
+                    Value::String(secret) if !secret.trim().is_empty() => {
+                        return Ok(Some(Value::String(secret.trim().to_string())));
+                    }
+                    Value::Object(map) if map.contains_key("$wbEncrypted") => {
+                        // Existing desktop envelopes are copied opaquely for switch-only storage.
+                        return Ok(Some(value.clone()));
+                    }
+                    Value::String(_) | Value::Null => {}
+                    _ => return Err("本机认证文件中的 token 格式不受支持；未导入".to_string()),
+                }
+            }
+        }
+    }
+    if required {
+        Err("本机认证文件中没有 access token".to_string())
+    } else {
+        Ok(None)
+    }
+}
+
+fn imported_account_from_root(
+    root: Value,
+    edition: Edition,
+    strict_edition: bool,
+) -> Result<Value, String> {
+    if strict_edition {
+        validate_auth_edition(&root, edition)?;
+    } else if auth_explicitly_mismatches_edition(&root, edition) {
+        return Err(format!("认证文件与所选{}不匹配", edition.label()));
+    }
     let account_obj = root
         .get("account")
         .filter(|v| v.is_object())
@@ -458,22 +600,13 @@ fn imported_account_from_root(root: Value) -> Option<Value> {
     let email = get_str(&root, "email")
         .or_else(|| get_str(&account_obj, "email"))
         .or_else(|| get_str(&auth_obj, "email"));
-    // 凭据口径必须与 `account::secret_value` 对齐：**明文串或 `$wbEncrypted`
-    // 加密信封都算有效凭据**。
-    //
-    // 🔴 新版客户端（WorkBuddy 5.6+）把 `auth.accessToken` / `auth.refreshToken`
-    // 加密存储成 `{$wbEncrypted: 1, envelope: "..."}`。此前这里用 `get_str` 取值，
-    // 对着对象取字符串一律拿到 `None` ⇒ `access_token` 为空 ⇒ 整个函数返回 `None`
-    // ⇒ 界面报「未读取到本机 XX 登录信息（该版本未登录或未安装）」，
-    // 而实际上文件存在、账号也登录着。2026-10-14 实测本机国际版即为此情形。
-    let access_token = secret_value(&auth_obj, "accessToken")
-        .or_else(|| secret_value(&auth_obj, "access_token"))
-        .or_else(|| secret_value(&root, "accessToken"))
-        .or_else(|| secret_value(&root, "access_token"));
-    let refresh_token = secret_value(&auth_obj, "refreshToken")
-        .or_else(|| secret_value(&auth_obj, "refresh_token"))
-        .or_else(|| secret_value(&root, "refreshToken"))
-        .or_else(|| secret_value(&root, "refresh_token"));
+    let access_token =
+        imported_secret(&[&auth_obj, &root], &["accessToken", "access_token"], true)?;
+    let refresh_token = imported_secret(
+        &[&auth_obj, &root],
+        &["refreshToken", "refresh_token"],
+        false,
+    )?;
     let token_type = get_str(&auth_obj, "tokenType")
         .or_else(|| get_str(&auth_obj, "token_type"))
         .unwrap_or_else(|| "Bearer".to_string());
@@ -483,12 +616,14 @@ fn imported_account_from_root(root: Value) -> Option<Value> {
         root.get("refreshExpiresAt")
             .or_else(|| auth_obj.get("refreshExpiresAt")),
     );
+    let refreshed_at = parse_ts(
+        auth_obj
+            .get("lastRefreshTime")
+            .or_else(|| auth_obj.get("refreshedAt"))
+            .or_else(|| root.get("lastRefreshTime")),
+    );
 
-    if access_token.is_none() {
-        return None;
-    }
-
-    Some(json!({
+    let mut imported = json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "uid": uid,
         "nickname": nickname,
@@ -510,10 +645,14 @@ fn imported_account_from_root(root: Value) -> Option<Value> {
         "auth_raw": root,
         "profile_raw": account_obj,
         "createdAt": now_ms(),
-        // 导入的是客户端当前登录态，刚由客户端签发/轮换过；不写这个字段的话，
-        // 下次启动保活会立刻再刷新一轮，把同一个 refresh token 家族多转一次。
-        "refreshedAt": now_ms(),
-    }))
+    });
+    // Keep a refresh timestamp only when the source file supplies one; importing is not a refresh.
+    if let Some(refreshed_at) = refreshed_at {
+        imported["refreshedAt"] = json!(refreshed_at);
+    }
+    imported["edition"] = json!(edition.key());
+    crate::modules::account::sync_credentials_encrypted(&mut imported);
+    Ok(imported)
 }
 
 /// 字符串时间戳转 i64（数字原样保留，不做秒/毫秒换算）。
@@ -613,10 +752,14 @@ mod tests {
 
     #[test]
     fn import_without_email_does_not_synthesize_one() {
-        let account = imported_account_from_root(json!({
-            "account": {"uid": "u-1", "nickname": "同名用户"},
-            "auth": {"accessToken": "test-token"}
-        }))
+        let account = imported_account_from_root(
+            json!({
+                "account": {"uid": "u-1", "nickname": "同名用户"},
+                "auth": {"accessToken": "test-token"}
+            }),
+            Edition::Domestic,
+            true,
+        )
         .expect("auth payload should import");
 
         assert_eq!(account["uid"], "u-1");
@@ -624,23 +767,94 @@ mod tests {
         assert!(account["email"].is_null());
     }
 
-    /// 🔴 加密信封凭据必须也能导入。新版客户端把 `auth.accessToken` /
-    /// `auth.refreshToken` 加密存储，只用 `get_str` 取会全部落空 ⇒
-    /// 整个函数返回 None ⇒ 界面误报「该版本未登录或未安装」。
     #[test]
-    fn import_accepts_encrypted_envelope_credentials() {
-        let account = imported_account_from_root(json!({
-            "account": {
-                "uid": "u-env",
-                "nickname": {"$wbEncrypted": 1, "envelope": "nick-env"}
-            },
-            "auth": {
-                "accessToken": {"$wbEncrypted": 1, "envelope": "atok-env"},
-                "refreshToken": {"$wbEncrypted": 1, "envelope": "rtok-env"},
-                "domain": "www.workbuddy.ai"
-            }
-        }))
-        .expect("加密信封凭据必须能导入，不得因取不到明文而整条失败");
+    fn explicit_import_accepts_verified_plaintext_for_both_editions_without_inventing_refresh_time()
+    {
+        for (edition, domain) in [
+            (Edition::Domestic, "www.codebuddy.cn"),
+            (Edition::International, "www.workbuddy.ai"),
+        ] {
+            let root = json!({
+                "account": {"uid":"synthetic-user", "nickname":"Synthetic"},
+                "auth": {"accessToken":"  synthetic-access  ", "refreshToken":"synthetic-refresh", "domain":domain},
+            });
+            let account = imported_account_from_root(root, edition, true).unwrap();
+            assert_eq!(account["access_token"], "synthetic-access");
+            assert_eq!(account["refresh_token"], "synthetic-refresh");
+            assert_eq!(account["edition"], edition.key());
+            assert!(
+                account.get("refreshedAt").is_none(),
+                "import is not a refresh"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_import_rejects_wrong_edition_unknown_domain_and_unknown_marker_without_secrets() {
+        let secret = "synthetic-never-echo-this-token";
+        let wrong_edition = json!({"account":{"uid":"u"},"auth":{"accessToken":secret,"domain":"www.workbuddy.ai"}});
+        assert!(auth_explicitly_mismatches_edition(&wrong_edition, Edition::Domestic));
+        let err = imported_account_from_root(wrong_edition, Edition::Domestic, true).unwrap_err();
+        assert!(err.contains("国际版"));
+        assert!(!err.contains(secret));
+
+        let unknown_domain = json!({"auth":{"accessToken":secret,"domain":"auth.example.invalid"}});
+        let err = imported_account_from_root(unknown_domain, Edition::Domestic, true).unwrap_err();
+        assert!(err.contains("域名无法验证"));
+        assert!(!err.contains(secret));
+
+        let unknown_marker =
+            json!({"edition":"mystery", "auth":{"accessToken":secret,"domain":"www.codebuddy.cn"}});
+        let err = imported_account_from_root(unknown_marker, Edition::Domestic, true).unwrap_err();
+        assert!(err.contains("版本标记无法识别"));
+        assert!(!err.contains(secret));
+    }
+
+    #[test]
+    fn legacy_or_custom_domain_is_displayed_but_not_strictly_imported() {
+        let legacy =
+            json!({"account":{"uid":"synthetic-user"},"auth":{"accessToken":"synthetic-access"}});
+        assert!(!auth_explicitly_mismatches_edition(
+            &legacy,
+            Edition::Domestic
+        ));
+        assert!(imported_account_from_root(legacy.clone(), Edition::Domestic, true).is_ok());
+
+        let custom = json!({"account":{"uid":"synthetic-user"},"auth":{"accessToken":"synthetic-access", "domain":"auth.custom.invalid"}});
+        assert!(!auth_explicitly_mismatches_edition(
+            &custom,
+            Edition::Domestic
+        ));
+        assert!(imported_account_from_root(custom, Edition::Domestic, true).is_err());
+    }
+
+    #[test]
+    fn only_source_refresh_metadata_is_preserved_on_local_import() {
+        let imported = imported_account_from_root(json!({
+            "auth": {"accessToken":"synthetic-access", "domain":"www.codebuddy.cn", "lastRefreshTime":"1700000000123"}
+        }), Edition::Domestic, true).unwrap();
+        assert_eq!(imported["refreshedAt"], 1700000000123_i64);
+    }
+
+    /// Internal switch/refresh reads preserve encrypted envelopes opaquely.
+    #[test]
+    fn read_for_switch_preserves_encrypted_envelope_credentials() {
+        let account = imported_account_from_root(
+            json!({
+                "account": {
+                    "uid": "u-env",
+                    "nickname": {"$wbEncrypted": 1, "envelope": "nick-env"}
+                },
+                "auth": {
+                    "accessToken": {"$wbEncrypted": 1, "envelope": "atok-env"},
+                    "refreshToken": {"$wbEncrypted": 1, "envelope": "rtok-env"},
+                    "domain": "www.workbuddy.ai"
+                }
+            }),
+            Edition::International,
+            false,
+        )
+        .expect("switch reads preserve envelope credentials without decrypting them");
 
         assert_eq!(account["uid"], "u-env");
         assert_eq!(account["domain"], "www.workbuddy.ai");

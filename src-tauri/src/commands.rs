@@ -220,12 +220,8 @@ pub fn get_editions() -> Value {
         .iter()
         .map(|e| {
             let auth = auth_file::read_auth_file_for(*e);
-            let current_uid = auth
-                .as_ref()
-                .and_then(|a| a.get("account"))
-                .and_then(|a| a.get("uid"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            let current_uid = auth_file::current_account_summary_for(*e)
+                .and_then(|summary| summary.get("uid").and_then(Value::as_str).map(str::to_string));
             json!({
                 "key": e.key(),
                 "label": e.label(),

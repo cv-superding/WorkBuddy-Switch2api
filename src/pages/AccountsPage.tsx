@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -213,15 +213,8 @@ export default function AccountsPage() {
     });
   }
 
-  const [initialized, setInitialized] = useState(false);
   useEffect(() => {
-    let cancelled = false;
-    void fetchAll().then(() => {
-      if (!cancelled) setInitialized(true);
-    });
-    return () => {
-      cancelled = true;
-    };
+    void fetchAll();
   }, [fetchAll]);
 
   useEffect(() => {
@@ -257,18 +250,6 @@ export default function AccountsPage() {
       cancelled = true;
     };
   }, []);
-
-  /** 首次启动自动导入本机账号（本会话只尝试一次，无本机账号时静默） */
-  const autoImportTried = useRef(false);
-  useEffect(() => {
-    if (!initialized || autoImportTried.current || loading || error || accounts.length > 0) return;
-    autoImportTried.current = true;
-    void importLocal()
-      .then(() => void fetchAll())
-      .catch(() => {
-        /* 本机无 WorkBuddy 登录态时静默，不打扰用户 */
-      });
-  }, [initialized, accounts.length, loading, error, importLocal, fetchAll]);
 
   async function refreshCodebuddyCliStatus() {
     try {
@@ -900,7 +881,7 @@ export default function AccountsPage() {
           <div className="rounded-xl border border-dashed border-input bg-card px-4 py-14 text-center text-sm leading-6 text-muted-foreground">
             <WorkBuddyMark size={36} className="mx-auto mb-3 flex" />
             {accounts.length === 0
-              ? t("暂无账号。点击上方按钮导入本机账号或扫码登录。")
+              ? t("账号不会自动从本机认证文件导入。点击上方「导入{p0}账号」可只读读取并保存到本工具账号库，或扫码登录。", { p0: editionLabel(editionTab) })
               : t("暂无{p0}账号。切换上方版本标签查看另一版本，或点击「导入{p1}账号」/「OAuth 扫码添加」。", { p0: (editionLabel(editionTab)), p1: (editionLabel(editionTab)) })}
           </div>
         ) : (

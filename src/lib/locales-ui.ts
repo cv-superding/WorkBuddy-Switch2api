@@ -386,7 +386,7 @@ export const UI_EN: Record<string, string> = {
   "暂无统计数据": "No stats yet",
   "暂无统计数据，请点击刷新重试。": "No stats — click Refresh to retry.",
   "暂无记录": "No records",
-  "暂无账号。点击上方按钮导入本机账号或扫码登录。": "No accounts yet. Import local accounts or sign in with QR above.",
+  "账号不会自动从本机认证文件导入。点击上方「导入{p0}账号」可只读读取并保存到本工具账号库，或扫码登录。": "Accounts are not imported automatically from local auth files. Click “Import {p0} account” above to read one and save it to this app, or sign in with QR.",
   "暂无账号可导出。": "No accounts to export.",
   "暂无账号统计。": "No account stats.",
   "暂无账号资源包。": "No account resource packs.",
