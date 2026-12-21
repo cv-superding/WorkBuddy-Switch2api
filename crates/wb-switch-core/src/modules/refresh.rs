@@ -12,7 +12,7 @@ use crate::modules::account::{build_auth_headers, get_str, is_envelope, load_acc
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
-use crate::modules::edition::{desktop_user_agent, edition_of, Edition};
+use crate::modules::edition::{desktop_user_agent, edition_of, ClientPlatform, Edition};
 use crate::modules::official;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -617,6 +617,18 @@ fn refresh_headers(
     rt: &str,
     device_token: Option<&str>,
 ) -> HashMap<String, String> {
+    refresh_headers_for(ClientPlatform::current(), account, rt, device_token)
+}
+
+fn refresh_headers_for(
+    platform: ClientPlatform,
+    account: &Value,
+    rt: &str,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
+    if edition_of(account) == Edition::Domestic && platform == ClientPlatform::Linux {
+        return linux_refresh_headers(account, rt);
+    }
     let mut headers = build_auth_headers(account);
     if get_str(account, "access_token").is_none() {
         headers.remove("Authorization");
@@ -661,6 +673,68 @@ fn refresh_headers(
     for (k, v) in official::trace_headers() {
         headers.insert(k, v);
     }
+    headers
+}
+
+/// 官方 Linux 客户端刷新 token 的出站主机。
+///
+/// 官方 Linux 5.11.8 由内置 CLI 发起刷新，打的是 `www.workbuddy.cn`（与 chat
+/// 同一主机），`X-Domain` 与之一致；不是账号库里记的 `www.codebuddy.cn`。
+const LINUX_REFRESH_ENDPOINT: &str = "https://www.workbuddy.cn";
+const LINUX_REFRESH_DOMAIN: &str = "www.workbuddy.cn";
+
+/// 刷新端点。国内版在 Linux 上对齐官方 Linux 客户端的主机，其余不变。
+fn refresh_url(variant: Edition) -> String {
+    refresh_url_for(ClientPlatform::current(), variant)
+}
+
+fn refresh_url_for(platform: ClientPlatform, variant: Edition) -> String {
+    let endpoint = if variant == Edition::Domestic && platform == ClientPlatform::Linux {
+        LINUX_REFRESH_ENDPOINT
+    } else {
+        variant.api_endpoint()
+    };
+    format!("{endpoint}{}/auth/token/refresh", variant.api_prefix())
+}
+
+/// 官方 Linux 客户端（WorkBuddy 5.11.8 / CLI 2.176.0）刷新请求的头族。
+///
+/// 2026-12-22 真机抓包（Ubuntu 26.04，会话持续可用）逐头对齐：
+///
+/// ```text
+/// Accept: application/json, text/plain, */*
+/// Content-Type: application/json
+/// X-Requested-With: XMLHttpRequest
+/// X-Domain: www.workbuddy.cn
+/// X-Refresh-Token / X-Auth-Refresh-Source: plugin
+/// X-Client-Version / X-Client-Platform: linux / X-Client-Product: WorkBuddy
+/// Authorization / X-User-Id / X-Product: SaaS
+/// User-Agent: WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0
+/// X-Request-ID: <32 hex>
+/// ```
+///
+/// 与 Windows 形态的差别：**没有** Origin / Referer / X-CodeBuddy-Request /
+/// Accept-Language / trace 头族，也**没有**任何设备令牌头（刷新由 CLI 进程发起，
+/// 不经桌面端的设备令牌注入）。`Content-Type` 由 `http_request` 统一设置，
+/// 这里不重复放，否则会出现两个 `Content-Type`。
+fn linux_refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
+    let mut headers = build_auth_headers(account);
+    headers.remove("Content-Type");
+    if get_str(account, "access_token").is_none() {
+        headers.remove("Authorization");
+    }
+    headers.insert(
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
+    );
+    headers.insert("X-Requested-With".to_string(), "XMLHttpRequest".to_string());
+    headers.insert("X-Domain".to_string(), LINUX_REFRESH_DOMAIN.to_string());
+    headers.insert("X-Refresh-Token".to_string(), rt.to_string());
+    headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
+    headers.extend(official::client_identity_headers(ClientPlatform::Linux));
+    headers.insert("X-Product".to_string(), "SaaS".to_string());
+    headers.insert("User-Agent".to_string(), desktop_user_agent());
+    headers.insert("X-Request-ID".to_string(), official::hex_v7());
     headers
 }
 
@@ -806,11 +880,7 @@ where
         None
     };
     let headers = refresh_headers(&account, &rt, device_token.as_deref());
-    let url = format!(
-        "{}{}/auth/token/refresh",
-        variant.api_endpoint(),
-        variant.api_prefix()
-    );
+    let url = refresh_url(variant);
     let resp = request(url, headers).await;
 
     // 🔴🔴 `code == -1` 是 **HTTP 层的网络失败**（DNS 解析不了 / 超时 / 连接被拒），
@@ -1184,9 +1254,10 @@ mod tests {
             "refresh_token": "rt",
             "domain": "www.codebuddy.cn",
         });
-        let h = refresh_headers(&cn, "rt", Some("v3:refresh-token"));
+        let h = refresh_headers_for(ClientPlatform::Windows, &cn, "rt", Some("v3:refresh-token"));
         let version = crate::modules::edition::desktop_version();
-        let expected_ua = format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0");
+        let cli = crate::modules::edition::desktop_cli_version();
+        let expected_ua = format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}");
         assert_eq!(h.get("User-Agent").map(String::as_str), Some(expected_ua.as_str()));
         assert_eq!(h.get("X-Auth-Refresh-Source").map(String::as_str), Some("workbuddy"));
         assert_eq!(h.get("X-CodeBuddy-Request").map(String::as_str), Some("1"));
@@ -1212,10 +1283,81 @@ mod tests {
             "access_token": "at",
             "refresh_token": "rt",
         });
-        let h2 = refresh_headers(&intl, "rt", None);
+        let h2 = refresh_headers_for(ClientPlatform::Windows, &intl, "rt", None);
         assert_eq!(h2.get("X-Auth-Refresh-Source").map(String::as_str), Some("plugin"));
         assert_eq!(h2.get("X-Domain").map(String::as_str), Some("www.workbuddy.ai"));
         assert_eq!(h2.get("Accept-Language").map(String::as_str), Some("en-US"));
+    }
+
+    /// Linux 上国内版刷新必须与官方 Linux 客户端（5.11.8 真机抓包）逐头一致：
+    /// 自报 `X-Client-Platform: linux`，打 www.workbuddy.cn，不带 Windows 才有的
+    /// Origin / Referer / X-CodeBuddy-Request / trace 头和任何设备令牌头。
+    #[test]
+    fn linux_refresh_matches_official_linux_client() {
+        let cn = json!({
+            "uid": "u1",
+            "edition": "domestic",
+            "access_token": "at",
+            "refresh_token": "rt",
+            "domain": "www.codebuddy.cn",
+        });
+        let h = refresh_headers_for(ClientPlatform::Linux, &cn, "rt", None);
+        let version = crate::modules::edition::desktop_version();
+        let cli = crate::modules::edition::desktop_cli_version();
+        let mut keys: Vec<&str> = h.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "Accept",
+                "Authorization",
+                "User-Agent",
+                "X-Auth-Refresh-Source",
+                "X-Client-Platform",
+                "X-Client-Product",
+                "X-Client-Version",
+                "X-Domain",
+                "X-Product",
+                "X-Refresh-Token",
+                "X-Request-ID",
+                "X-Requested-With",
+                "X-User-Id",
+            ]
+        );
+        assert_eq!(h["Accept"], "application/json, text/plain, */*");
+        assert_eq!(h["Authorization"], "Bearer at");
+        assert_eq!(h["X-Auth-Refresh-Source"], "plugin");
+        assert_eq!(h["X-Client-Platform"], "linux");
+        assert_eq!(h["X-Client-Product"], "WorkBuddy");
+        assert_eq!(h["X-Client-Version"], version);
+        assert_eq!(h["X-Domain"], "www.workbuddy.cn");
+        assert_eq!(h["X-Product"], "SaaS");
+        assert_eq!(h["X-Refresh-Token"], "rt");
+        assert_eq!(h["X-Requested-With"], "XMLHttpRequest");
+        assert_eq!(h["X-User-Id"], "u1");
+        assert_eq!(h["X-Request-ID"].len(), 32);
+        assert_eq!(
+            h["User-Agent"],
+            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}")
+        );
+
+        assert_eq!(
+            refresh_url_for(ClientPlatform::Linux, Edition::Domestic),
+            "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
+        );
+        assert_eq!(
+            refresh_url_for(ClientPlatform::Windows, Edition::Domestic),
+            "https://www.codebuddy.cn/v2/plugin/auth/token/refresh"
+        );
+        // 国际版不受 Linux 形态影响。
+        assert_eq!(
+            refresh_url_for(ClientPlatform::Linux, Edition::International),
+            "https://www.workbuddy.ai/v2/plugin/auth/token/refresh"
+        );
+        let intl = json!({"uid": "u2", "edition": "international", "access_token": "at"});
+        let h2 = refresh_headers_for(ClientPlatform::Linux, &intl, "rt", None);
+        assert!(!h2.contains_key("X-Client-Platform"));
+        assert_eq!(h2["X-Domain"], "www.workbuddy.ai");
     }
 
     /// 加密信封凭据要能被识别 —— 否则导入的加密账号会被当成「缺少 refresh token」

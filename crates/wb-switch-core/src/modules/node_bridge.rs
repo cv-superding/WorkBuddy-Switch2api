@@ -1,6 +1,6 @@
 //! 本机 Node HTTPS 网络桥（Electron-as-Node）。
 //!
-//! Windows 上复用已安装 WorkBuddy 的 Node 运行时，提供可选的流式 HTTPS 传输。
+//! Windows / Linux 上复用已安装 WorkBuddy 的 Node 运行时，提供可选的流式 HTTPS 传输。
 //! 运行时不同不代表请求身份、TLS 指纹或风控结果与官方客户端一致，也不能恢复
 //! 已被上游吊销的凭据；issue #11 仍需真实客户端复测。
 //!
@@ -161,7 +161,16 @@ fn workbuddy_node_exe() -> Option<PathBuf> {
     Some(exe)
 }
 
-#[cfg(not(windows))]
+/// Linux：官方 deb / rpm 装在 `/opt/WorkBuddy`，主程序 `workbuddy` 本身就是
+/// Electron，`ELECTRON_RUN_AS_NODE=1` 时即 Node（官方 Linux CLI 发 chat 用的正是
+/// 这个运行时，Node v22.21.1）。经它转发，TLS / HTTP 指纹与官方 Linux 客户端一致。
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn workbuddy_node_exe() -> Option<PathBuf> {
+    let exe = crate::modules::edition::linux_install_dir().join("workbuddy");
+    exe.is_file().then_some(exe)
+}
+
+#[cfg(target_os = "macos")]
 fn workbuddy_node_exe() -> Option<PathBuf> {
     None
 }

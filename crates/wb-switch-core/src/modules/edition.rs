@@ -28,17 +28,78 @@ pub const DESKTOP_VERSION: &str = "5.13.2";
 /// 官方桌面端内置 CLI 的版本号（UA 第三段）。
 pub const DESKTOP_CLI_VERSION: &str = "2.185.0";
 
+/// 官方 Linux 桌面端的版本号兜底值。
+///
+/// 腾讯的 Linux 渠道（`copilot.tencent.com/v2/update?platform=workbuddy-linux-x64-deb`
+/// 等）截至 2026-12 最新仍是 5.11.8，**不存在 5.13.x 的 Linux 版**。Linux 上
+/// 报 5.13.2 等于自称一个不存在的客户端版本。
+pub const LINUX_DESKTOP_VERSION: &str = "5.11.8";
+/// 官方 Linux 5.11.8 内置 CLI 的版本号（`cli/package.json`）。
+pub const LINUX_DESKTOP_CLI_VERSION: &str = "2.176.0";
+/// 官方 Linux 包的默认安装目录（deb / rpm 相同）。
+pub const LINUX_INSTALL_DIR: &str = "/opt/WorkBuddy";
+
+/// 反代出站时自报的客户端平台（官方 `X-Client-Platform` 的取值）。
+///
+/// 官方桌面端在第一方请求上统一带 `X-Client-Version / X-Client-Platform /
+/// X-Client-Product`（`client-identity.js`），平台取值只有 `windows` /
+/// `macos` / `linux` 三种。Linux 版拿不到 Turing 设备令牌（官方 SDK 只编译了
+/// darwin / win32），上游显然靠平台区分「本来就没有设备令牌的客户端」和
+/// 「设备令牌缺失的可疑客户端」—— 所以 Linux 上必须如实自报 `linux`，并且
+/// 整套请求形状对齐官方 Linux 客户端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl ClientPlatform {
+    /// 本进程所在平台。其它 Unix 一律按 Linux 处理（同样没有 Turing SDK）。
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            ClientPlatform::Windows
+        } else if cfg!(target_os = "macos") {
+            ClientPlatform::MacOs
+        } else {
+            ClientPlatform::Linux
+        }
+    }
+
+    /// `X-Client-Platform` 的取值。
+    pub fn header_value(self) -> &'static str {
+        match self {
+            ClientPlatform::Windows => "windows",
+            ClientPlatform::MacOs => "macos",
+            ClientPlatform::Linux => "linux",
+        }
+    }
+}
+
+/// 本进程是否按官方 Linux 客户端的形态出站。
+pub fn is_linux_client() -> bool {
+    ClientPlatform::current() == ClientPlatform::Linux
+}
+
 /// 本机正在使用的官方桌面端版本号。
 ///
 /// 从 `versions/<ver>/WorkBuddy-app.exe` 的目录名探测；探测不到才退回
 /// [`DESKTOP_VERSION`]。动态探测的意义：用户升级到 5.13.3 后，反代不会还拿
 /// 5.13.2 的 UA 去打上游，形成「令牌版本与请求版本不一致」的指纹。
+///
+/// Linux 上读本机 `/opt/WorkBuddy` 安装的版本，读不到退回
+/// [`LINUX_DESKTOP_VERSION`]。
 pub fn desktop_version() -> String {
     use std::sync::OnceLock;
 
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
         .get_or_init(|| {
+            if is_linux_client() {
+                return linux_installed_versions()
+                    .0
+                    .unwrap_or_else(|| LINUX_DESKTOP_VERSION.to_string());
+            }
             #[cfg(windows)]
             {
                 if let Some(exe) =
@@ -72,7 +133,102 @@ pub fn desktop_version() -> String {
 /// 刷新链路拿浏览器 UA 去打，会被风控连同 refresh token 一起吊销。
 pub fn desktop_user_agent() -> String {
     let version = desktop_version();
-    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{DESKTOP_CLI_VERSION}")
+    let cli = desktop_cli_version();
+    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}")
+}
+
+/// 官方桌面端内置 CLI 的版本号（UA 第三段、请求体 `harnessVersion`）。
+///
+/// Linux 上读本机安装的 `cli/package.json`，读不到退回
+/// [`LINUX_DESKTOP_CLI_VERSION`]；其它平台固定为 [`DESKTOP_CLI_VERSION`]。
+pub fn desktop_cli_version() -> String {
+    use std::sync::OnceLock;
+
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            if is_linux_client() {
+                return linux_installed_versions()
+                    .1
+                    .unwrap_or_else(|| LINUX_DESKTOP_CLI_VERSION.to_string());
+            }
+            DESKTOP_CLI_VERSION.to_string()
+        })
+        .clone()
+}
+
+/// 官方 Linux 安装目录（`WB_SWITCH_WORKBUDDY_DIR` 可覆盖，便于非默认路径安装）。
+pub fn linux_install_dir() -> PathBuf {
+    std::env::var_os("WB_SWITCH_WORKBUDDY_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(LINUX_INSTALL_DIR))
+}
+
+/// 读本机官方 Linux 安装的 `(桌面端版本, CLI 版本)`。
+fn linux_installed_versions() -> (Option<String>, Option<String>) {
+    let resources = linux_install_dir().join("resources");
+    let app = read_asar_package_version(&resources.join("app.asar"));
+    let cli = std::fs::read_to_string(
+        resources
+            .join("app.asar.unpacked")
+            .join("cli")
+            .join("package.json"),
+    )
+    .ok()
+    .and_then(|raw| package_version(&raw));
+    (app, cli)
+}
+
+fn package_version(raw: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| is_plain_version(v))
+        .map(str::to_string)
+}
+
+fn is_plain_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+}
+
+/// 从 Electron `app.asar` 里读根 `package.json` 的 `version`。
+///
+/// asar 布局：`u32 4 | u32 header_size | u32 payload_size | u32 json_len | json`，
+/// 文件数据从 `8 + header_size` 开始，`files[*].offset` 相对于该位置。
+fn read_asar_package_version(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut prefix = [0u8; 16];
+    file.read_exact(&mut prefix).ok()?;
+    let word = |i: usize| u32::from_le_bytes([prefix[i], prefix[i + 1], prefix[i + 2], prefix[i + 3]]);
+    let header_size = word(4) as u64;
+    let json_len = word(12) as usize;
+    if json_len == 0 || json_len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut header = vec![0u8; json_len];
+    file.read_exact(&mut header).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    let entry = header.get("files")?.get("package.json")?;
+    let size = entry.get("size")?.as_u64()?;
+    if size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let offset: u64 = match entry.get("offset")? {
+        serde_json::Value::String(s) => s.parse().ok()?,
+        serde_json::Value::Number(n) => n.as_u64()?,
+        _ => return None,
+    };
+    file.seek(SeekFrom::Start(8 + header_size + offset)).ok()?;
+    let mut raw = vec![0u8; size as usize];
+    file.read_exact(&mut raw).ok()?;
+    package_version(std::str::from_utf8(&raw).ok()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

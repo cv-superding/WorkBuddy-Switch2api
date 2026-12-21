@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
-use crate::modules::edition::{desktop_user_agent, Edition};
+use crate::modules::edition::{desktop_user_agent, is_linux_client, ClientPlatform, Edition};
 use crate::modules::{device_token, official};
 
 /// 官方桌面端登录/换 token 链路的公共头。
@@ -44,10 +44,15 @@ async fn login_headers(edition: Edition, authorized: bool) -> HashMap<String, St
             None => {
                 h.insert(
                     "X-Device-Token-Error".to_string(),
-                    "TURING_UNAVAILABLE".to_string(),
+                    device_token::unavailable_error().to_string(),
                 );
             }
         }
+    }
+    // 官方 Linux 客户端的第一方请求（含登录 `device/auth/*`）统一带
+    // `X-Client-Version / X-Client-Platform: linux / X-Client-Product`（抓包确认）。
+    if edition == Edition::Domestic && is_linux_client() {
+        h.extend(official::client_identity_headers(ClientPlatform::Linux));
     }
     if !authorized {
         for key in [
