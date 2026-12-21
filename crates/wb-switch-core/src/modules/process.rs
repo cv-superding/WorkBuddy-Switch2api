@@ -86,7 +86,11 @@ pub(crate) fn run_cmd_timeout(program: &str, args: &[&str], timeout_secs: u64) -
 
 fn image_stem(name: &str) -> &str {
     let name = name.trim();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    // 用字节比较而不是 `name[name.len() - 4..]`：进程名/路径可能是 lossy 解码后的
+    // 非 ASCII 文本（含 U+FFFD 等多字节字符），按字节切片会落在字符内部直接 panic。
+    // 末 4 字节若等于 ASCII ".exe"，则 `len - 4` 必然是字符边界，可安全回切。
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         name[..name.len() - 4].trim()
     } else {
         name
@@ -443,9 +447,14 @@ fn persist_workbuddy_exe(path: &Path) {
 /// Windows：执行 PowerShell 并取 stdout。
 #[cfg(target_os = "windows")]
 pub(crate) fn ps_output(script: &str, timeout_secs: u64) -> Option<String> {
+    // Windows PowerShell 5.1 重定向 stdout 时默认用系统 OEM 代码页（简中为 GBK），
+    // 中文进程名/路径会被 from_utf8_lossy 解成 U+FFFD。先切换子进程输出编码为 UTF-8。
+    let wrapped = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
     let out = run_cmd_timeout(
         "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &["-NoProfile", "-NonInteractive", "-Command", &wrapped],
         timeout_secs,
     )?;
     Some(String::from_utf8_lossy(&out.stdout).to_string())
@@ -1534,6 +1543,22 @@ mod tests {
             "workbuddy-switch.exe"
         )));
         assert!(!is_workbuddy_exe_file_name(Path::new("Uninstall.exe")));
+    }
+
+    #[test]
+    fn non_ascii_lossy_names_do_not_panic_in_image_stem() {
+        // 回归：GBK 进程名 "CTM工具" 经 from_utf8_lossy 变成 "CTM����"（15 字节），
+        // 旧实现 &name[len - 4..] 恰好切在 U+FFFD 内部（字节 9..12）直接 panic。
+        let lossy = String::from_utf8_lossy(b"CTM\xb9\xa4\xbe\xdf");
+        assert_eq!(lossy.len(), 15);
+        assert_eq!(image_stem(&lossy), lossy.as_ref());
+        assert!(!is_self_image_name(&lossy));
+        assert!(!is_workbuddy_image_name(&lossy));
+
+        let with_ext = String::from_utf8_lossy(b"CTM\xb9\xa4\xbe\xdf.EXE");
+        assert_eq!(image_stem(&with_ext), lossy.as_ref());
+        assert_eq!(image_stem("  WorkBuddy-app.EXE  "), "WorkBuddy-app");
+        assert_eq!(image_stem("exe"), "exe");
     }
 
     #[test]

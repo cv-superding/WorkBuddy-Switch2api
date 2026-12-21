@@ -196,7 +196,9 @@ fn match_account_for_token(uid: Option<&str>, token: &str) -> Option<Value> {
 
 fn windows_image_stem(name: &str) -> &str {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
-    if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") {
+    // 与 process::image_stem 相同：按字节比较，避免非 ASCII 文本在 `len - 4` 处切进字符内部 panic。
+    let bytes = file.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         file[..file.len() - 4].trim()
     } else {
         file
