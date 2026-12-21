@@ -13,6 +13,7 @@ use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
 use crate::modules::edition::{desktop_user_agent, edition_of, Edition};
+use crate::modules::official;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -338,10 +339,35 @@ fn needs_refresh(account: &Value, cfg: &Value) -> bool {
         .is_none_or(|expiry| expiry <= now || expiry.saturating_sub(now) < lead_ms)
 }
 
+/// 这个号是否正被本机 WorkBuddy 客户端登录使用。
+///
+/// 桌面端与反代共享同一份 refresh token 时，**只能由一边轮换**。反代再刷一次，
+/// 客户端手里的 RT 就变成旧值，上游按重用检测吊销整个 family，表现就是
+/// 「切换/管理账号后客户端掉登录」。所以自动刷新必须绕开当前客户端账号。
+fn is_active_client_account_with(account: &Value, active_uid: Option<&str>) -> bool {
+    let Some(uid) = get_str(account, "uid") else {
+        return false;
+    };
+    active_uid.is_some_and(|active| active == uid.as_str())
+}
+
+fn is_active_client_account(account: &Value) -> bool {
+    let edition = edition_of(account);
+    let active = crate::modules::auth_file::active_client_uid_for(edition);
+    is_active_client_account_with(account, active.as_deref())
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
+    if is_active_client_account(&account) {
+        eprintln!(
+            "[refresh] 跳过 WorkBuddy 客户端当前登录的账号 uid={}（避免两边轮换同一个 refresh token）",
+            get_str(&account, "uid").unwrap_or_default()
+        );
+        return account;
+    }
     refresh_account_token_with_reconcile(
         account,
         load_accounts,
@@ -543,7 +569,16 @@ where
 /// 头族口径对齐同类项目的真机抓包：WorkBuddy UA、Origin/Referer、
 /// X-Requested-With、X-Auth-Refresh-Source（国内 workbuddy / 国际 plugin）、
 /// X-CodeBuddy-Request、Accept-Language。
-fn refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
+///
+/// 5.13.2 起刷新链路还有两族必带项（见 `agent-harness` 的 `refreshSession()`）：
+/// OTel trace 头族（`traceparent / b3 / X-B3-* / X-Trace-ID`）和桌面端注入的
+/// `X-Device-Token`。官方在 `/auth/token/refresh` 上给设备令牌 3 秒预算，
+/// 超时也会带 `X-Device-Token-Error` 继续刷新；反代此前一个都没有。
+fn refresh_headers(
+    account: &Value,
+    rt: &str,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
     let mut headers = build_auth_headers(account);
     if get_str(account, "access_token").is_none() {
         headers.remove("Authorization");
@@ -571,6 +606,23 @@ fn refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
     headers
         .entry("X-Domain".to_string())
         .or_insert_with(|| variant.api_domain().to_string());
+    if variant == Edition::Domestic {
+        match device_token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(token) => {
+                headers.insert("X-Device-Token".to_string(), token.to_string());
+            }
+            None => {
+                // 官方刷新链路的降级：令牌失败也带明确错误码继续刷新。
+                headers.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    for (k, v) in official::trace_headers() {
+        headers.insert(k, v);
+    }
     headers
 }
 
@@ -705,11 +757,17 @@ where
     if refresh_backoff_active(&account, &rt, now_ms()) {
         return account;
     }
-
-    let headers = refresh_headers(&account, &rt);
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
     let variant = edition_of(&account);
+    // 官方刷新前会先取 Turing 设备令牌并挂到 `X-Device-Token`；取不到时官方
+    // 也会降级继续刷新，所以这里失败不阻断。
+    let device_token = if variant == Edition::Domestic {
+        crate::modules::device_token::current().await
+    } else {
+        None
+    };
+    let headers = refresh_headers(&account, &rt, device_token.as_deref());
     let url = format!(
         "{}{}/auth/token/refresh",
         variant.api_endpoint(),
@@ -937,6 +995,14 @@ pub async fn run_keepalive_cycle() -> Value {
     let mut results: Vec<Value> = Vec::new();
     for acc in accounts {
         let mut acc = restore_stored_credentials(&acc);
+        if is_active_client_account(&acc) {
+            results.push(json!({
+                "email": crate::modules::account::account_display_name(&acc),
+                "status": "client_active",
+                "reason": "WorkBuddy 客户端正在使用该账号，保活跳过刷新以免客户端掉登录",
+            }));
+            continue;
+        }
         let now = now_ms();
         if !should_keepalive(&acc, now, keep_days) {
             continue;
@@ -993,6 +1059,17 @@ pub async fn run_keepalive_cycle() -> Value {
 mod tests {
     use super::*;
 
+    /// 客户端当前登录的号必须被自动刷新跳过：两边同时轮换同一个 refresh
+    /// token，后刷的那边会被上游判成重放并吊销整个 family，客户端随即掉登录。
+    #[test]
+    fn active_client_account_is_excluded_from_refresh() {
+        let acc = json!({"uid": "u1"});
+        assert!(is_active_client_account_with(&acc, Some("u1")));
+        assert!(!is_active_client_account_with(&acc, Some("u2")));
+        assert!(!is_active_client_account_with(&acc, None));
+        assert!(!is_active_client_account_with(&json!({}), Some("u1")));
+    }
+
     /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
     #[test]
     fn refresh_headers_carry_official_desktop_identity() {
@@ -1003,11 +1080,10 @@ mod tests {
             "refresh_token": "rt",
             "domain": "www.codebuddy.cn",
         });
-        let h = refresh_headers(&cn, "rt");
-        assert_eq!(
-            h.get("User-Agent").map(String::as_str),
-            Some("WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0")
-        );
+        let h = refresh_headers(&cn, "rt", Some("v3:refresh-token"));
+        let version = crate::modules::edition::desktop_version();
+        let expected_ua = format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0");
+        assert_eq!(h.get("User-Agent").map(String::as_str), Some(expected_ua.as_str()));
         assert_eq!(h.get("X-Auth-Refresh-Source").map(String::as_str), Some("workbuddy"));
         assert_eq!(h.get("X-CodeBuddy-Request").map(String::as_str), Some("1"));
         assert_eq!(h.get("X-Requested-With").map(String::as_str), Some("XMLHttpRequest"));
@@ -1015,6 +1091,16 @@ mod tests {
         assert_eq!(h.get("X-Domain").map(String::as_str), Some("www.codebuddy.cn"));
         assert_eq!(h.get("Origin").map(String::as_str), Some("https://www.codebuddy.cn"));
         assert_eq!(h.get("Accept-Language").map(String::as_str), Some("zh-CN"));
+        assert_eq!(
+            h.get("X-Device-Token").map(String::as_str),
+            Some("v3:refresh-token")
+        );
+        for key in ["traceparent", "b3", "X-B3-TraceId", "X-B3-SpanId", "X-Trace-ID"] {
+            assert!(
+                h.get(key).map(|v| !v.is_empty()).unwrap_or(false),
+                "刷新链路缺少 trace 头 {key}"
+            );
+        }
 
         let intl = json!({
             "uid": "u2",
@@ -1022,7 +1108,7 @@ mod tests {
             "access_token": "at",
             "refresh_token": "rt",
         });
-        let h2 = refresh_headers(&intl, "rt");
+        let h2 = refresh_headers(&intl, "rt", None);
         assert_eq!(h2.get("X-Auth-Refresh-Source").map(String::as_str), Some("plugin"));
         assert_eq!(h2.get("X-Domain").map(String::as_str), Some("www.workbuddy.ai"));
         assert_eq!(h2.get("Accept-Language").map(String::as_str), Some("en-US"));

@@ -20,19 +20,59 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 官方桌面端版本号（chat 反代与 token 刷新共用，避免两处各写一份漂移）。
-pub const DESKTOP_VERSION: &str = "5.13.1";
+/// 官方桌面端版本号兜底值（探测不到本机安装版本时使用）。
+///
+/// chat 反代、token 刷新、Turing SDK 的 `configure()` 共用同一个版本号；
+/// 这个值必须与请求里 `X-IDE-Version`、UA 两段保持一致，否则又是新的判据。
+pub const DESKTOP_VERSION: &str = "5.13.2";
 /// 官方桌面端内置 CLI 的版本号（UA 第三段）。
 pub const DESKTOP_CLI_VERSION: &str = "2.185.0";
+
+/// 本机正在使用的官方桌面端版本号。
+///
+/// 从 `versions/<ver>/WorkBuddy-app.exe` 的目录名探测；探测不到才退回
+/// [`DESKTOP_VERSION`]。动态探测的意义：用户升级到 5.13.3 后，反代不会还拿
+/// 5.13.2 的 UA 去打上游，形成「令牌版本与请求版本不一致」的指纹。
+pub fn desktop_version() -> String {
+    use std::sync::OnceLock;
+
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                if let Some(exe) =
+                    crate::modules::process::windows_workbuddy_exe_path_for(Edition::Domestic)
+                {
+                    if let Some(ver) = exe
+                        .parent()
+                        .and_then(|dir| dir.file_name())
+                        .and_then(|name| name.to_str())
+                        .map(str::trim)
+                        .filter(|ver| {
+                            !ver.is_empty()
+                                && ver.len() <= 32
+                                && ver
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+                        })
+                    {
+                        return ver.to_string();
+                    }
+                }
+            }
+            DESKTOP_VERSION.to_string()
+        })
+        .clone()
+}
 
 /// 官方桌面端三段式 UA。
 ///
 /// 国内 chat 与 token 刷新都必须带它：上游按「UA 是否像官方桌面端」判渠道，
 /// 刷新链路拿浏览器 UA 去打，会被风控连同 refresh token 一起吊销。
 pub fn desktop_user_agent() -> String {
-    format!(
-        "WorkBuddy/{DESKTOP_VERSION} WorkBuddy/{DESKTOP_VERSION} CLI/{DESKTOP_CLI_VERSION}"
-    )
+    let version = desktop_version();
+    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{DESKTOP_CLI_VERSION}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
