@@ -21,6 +21,156 @@ static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 强制保活（keepalive_days=0）可能在每次启动都刷新全部账号；客户端 / IDE 也会独立
 /// 轮换 refresh token，重复提交容易被上游判成 token 重用并吊销整个会话。
 const MIN_AUTO_REFRESH_INTERVAL_MS: i64 = 20 * 3600 * 1000;
+const DEFAULT_REFRESH_LEAD_MS: i64 = 24 * 3600 * 1000;
+const TRANSIENT_BACKOFF_BASE_MS: i64 = 60 * 1000;
+const TRANSIENT_BACKOFF_MAX_MS: i64 = 30 * 60 * 1000;
+const RECENT_REFRESH_TTL_MS: i64 = 60 * 1000;
+const MAX_RECENT_REFRESHES: usize = 128;
+const MAX_REFRESH_BACKOFFS: usize = 128;
+
+#[derive(Clone, Debug)]
+struct RefreshBackoff {
+    refresh_token: String,
+    failures: u32,
+    retry_after_ms: i64,
+}
+
+#[derive(Clone)]
+struct RecentRefresh {
+    refresh_token: String,
+    refreshed_at_ms: i64,
+    account: Value,
+}
+
+static REFRESH_BACKOFFS: OnceLock<StdMutex<HashMap<String, RefreshBackoff>>> = OnceLock::new();
+static RECENT_REFRESHES: OnceLock<StdMutex<HashMap<String, RecentRefresh>>> = OnceLock::new();
+
+fn refresh_lead_ms(cfg: &Value) -> i64 {
+    cfg.get("lazy_refresh_hours")
+        .and_then(Value::as_i64)
+        .map(|hours| hours.max(0).saturating_mul(3600 * 1000))
+        .unwrap_or(DEFAULT_REFRESH_LEAD_MS)
+}
+
+fn transient_backoff_ms(failures: u32) -> i64 {
+    let exponent = failures.saturating_sub(1).min(5);
+    TRANSIENT_BACKOFF_BASE_MS
+        .saturating_mul(1_i64 << exponent)
+        .min(TRANSIENT_BACKOFF_MAX_MS)
+}
+
+fn refresh_identity(account: &Value) -> Option<String> {
+    let uid = get_str(account, "uid")?;
+    if uid.is_empty() {
+        return None;
+    }
+    Some(format!("{}:{uid}", edition_of(account).key()))
+}
+
+fn refresh_backoff_active(account: &Value, refresh_token: &str, now: i64) -> bool {
+    let Some(identity) = refresh_identity(account) else {
+        return false;
+    };
+    let Some(states) = REFRESH_BACKOFFS.get() else {
+        return false;
+    };
+    let mut states = states.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(state) = states.get(&identity) else {
+        return false;
+    };
+    if state.refresh_token != refresh_token {
+        states.remove(&identity);
+        return false;
+    }
+    state.retry_after_ms > now
+}
+
+fn note_transient_failure(account: &Value, refresh_token: &str, now: i64) {
+    let Some(identity) = refresh_identity(account) else {
+        return;
+    };
+    let states = REFRESH_BACKOFFS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut states = states.lock().unwrap_or_else(|error| error.into_inner());
+    let failures = states
+        .get(&identity)
+        .filter(|state| state.refresh_token == refresh_token)
+        .map(|state| state.failures.saturating_add(1))
+        .unwrap_or(1);
+    if states.len() >= MAX_REFRESH_BACKOFFS && !states.contains_key(&identity) {
+        if let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, state)| state.retry_after_ms)
+            .map(|(identity, _)| identity.clone())
+        {
+            states.remove(&oldest);
+        }
+    }
+    states.insert(
+        identity,
+        RefreshBackoff {
+            refresh_token: refresh_token.to_string(),
+            failures,
+            retry_after_ms: now.saturating_add(transient_backoff_ms(failures)),
+        },
+    );
+}
+
+fn clear_refresh_backoff(account: &Value) {
+    let Some(identity) = refresh_identity(account) else {
+        return;
+    };
+    let Some(states) = REFRESH_BACKOFFS.get() else {
+        return;
+    };
+    states
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&identity);
+}
+
+fn recent_refresh(account: &Value, refresh_token: &str, now: i64) -> Option<Value> {
+    let identity = refresh_identity(account)?;
+    let states = RECENT_REFRESHES.get()?;
+    let mut states = states.lock().unwrap_or_else(|error| error.into_inner());
+    let recent = states.get(&identity)?;
+    let input_refreshed_at = account
+        .get("refreshedAt")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if recent.refresh_token == refresh_token
+        && recent.refreshed_at_ms >= input_refreshed_at
+        && now.saturating_sub(recent.refreshed_at_ms) <= RECENT_REFRESH_TTL_MS
+    {
+        return Some(recent.account.clone());
+    }
+    states.remove(&identity);
+    None
+}
+
+fn remember_recent_refresh(account: &Value, refresh_token: &str, refreshed_at_ms: i64) {
+    let Some(identity) = refresh_identity(account) else {
+        return;
+    };
+    let states = RECENT_REFRESHES.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut states = states.lock().unwrap_or_else(|error| error.into_inner());
+    if states.len() >= MAX_RECENT_REFRESHES && !states.contains_key(&identity) {
+        if let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, refresh)| refresh.refreshed_at_ms)
+            .map(|(identity, _)| identity.clone())
+        {
+            states.remove(&oldest);
+        }
+    }
+    states.insert(
+        identity,
+        RecentRefresh {
+            refresh_token: refresh_token.to_string(),
+            refreshed_at_ms,
+            account: account.clone(),
+        },
+    );
+}
 
 /// 最近一次刷新是否仍在最小自动刷新间隔内，且 access token 还未临近过期。
 fn recently_refreshed(account: &Value, now: i64) -> bool {
@@ -59,23 +209,44 @@ fn is_edge_gateway_html_401(resp: &Value) -> bool {
             || text.contains("authorization required"))
 }
 
-/// 刷新响应是否**明确**说明 refresh token 已被上游吊销。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshAuthFailure {
+    Revoked,
+    InvalidGrant,
+}
+
+fn classify_refresh_auth_failure(resp: &Value) -> Option<RefreshAuthFailure> {
+    let text = serde_json::to_string(resp)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if text.contains("refresh token revoked") || text.contains("externalrevocation") {
+        Some(RefreshAuthFailure::Revoked)
+    } else if text.contains("invalid_grant") {
+        Some(RefreshAuthFailure::InvalidGrant)
+    } else {
+        None
+    }
+}
+
+/// 刷新响应是否**明确**说明 refresh token 已被上游吊销或拒绝。
 ///
 /// 只认这些短语，不认裸 `12153`：同一个码还可能是
 /// `Session doesn't have required client` 之类的别的原因，判错会把可恢复的
 /// 账号标成「已吊销」。
 fn explicit_revocation(resp: &Value) -> Option<&'static str> {
-    let text = serde_json::to_string(resp)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if text.contains("refresh token revoked") {
-        Some("12153 invalid_grant: refresh token revoked")
-    } else if text.contains("externalrevocation") {
-        Some("externalRevocation（会话被上游作废）")
-    } else if text.contains("invalid_grant") {
-        Some("invalid_grant（refresh token 已失效）")
-    } else {
-        None
+    match classify_refresh_auth_failure(resp) {
+        Some(RefreshAuthFailure::Revoked) => {
+            let text = serde_json::to_string(resp)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if text.contains("refresh token revoked") {
+                Some("12153 invalid_grant: refresh token revoked")
+            } else {
+                Some("externalRevocation（会话被上游作废）")
+            }
+        }
+        Some(RefreshAuthFailure::InvalidGrant) => Some("invalid_grant（refresh token 已失效）"),
+        None => None,
     }
 }
 
@@ -159,10 +330,12 @@ fn needs_refresh(account: &Value, cfg: &Value) -> bool {
     if get_str(account, "access_token").is_none() {
         return true;
     }
-    let lazy_h = cfg.get("lazy_refresh_hours").and_then(Value::as_i64).unwrap_or(24);
+    let lead_ms = refresh_lead_ms(cfg);
     let now = now_ms();
-    account.get("expiresAt").and_then(Value::as_i64)
-        .is_none_or(|expiry| expiry <= now || expiry.saturating_sub(now) < lazy_h.saturating_mul(3_600_000))
+    account
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .is_none_or(|expiry| expiry <= now || expiry.saturating_sub(now) < lead_ms)
 }
 
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
@@ -521,6 +694,18 @@ where
         return account;
     }
 
+    // A successful rotation is kept briefly in memory as well as on disk. This
+    // covers a lagging/failed save callback without spending the same rotating
+    // refresh token a second time after the per-account lock is released.
+    if let Some(recent) = recent_refresh(&account, &rt, now_ms()) {
+        return recent;
+    }
+    // Transient failures are bounded per token generation. The old access token
+    // remains usable while the caller waits for the next retry window.
+    if refresh_backoff_active(&account, &rt, now_ms()) {
+        return account;
+    }
+
     let headers = refresh_headers(&account, &rt);
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
@@ -530,7 +715,7 @@ where
         variant.api_endpoint(),
         variant.api_prefix()
     );
-    let mut resp = request(url.clone(), headers.clone()).await;
+    let resp = request(url, headers).await;
 
     // 🔴🔴 `code == -1` 是 **HTTP 层的网络失败**（DNS 解析不了 / 超时 / 连接被拒），
     // 不是「refresh token 失效」。`http_request` 对网络错误一律返回 `{"code": -1, ...}`
@@ -540,19 +725,15 @@ where
     // （`eligible_accounts` 会跳过这种号），于是「网络一抖 → 整池罢工」。
     // 2026-10-11 一晚踩了两次：国内版 19:18 / 20:09、国际版 21:53 / 22:05，都是这个原因。
     //
-    // 这里先重试一次（网络抖动多为瞬时），仍失败就**原样返回、不落盘**：
-    // 旧的 access token 可能还有效，后续请求会再试；瞬时失败交给反代的失败冷却去兜，
-    // 而不是给账号判死刑。
+    // A network error has an unknown outcome: the upstream may have accepted the
+    // rotation even though the response never reached us. Do not replay the same
+    // rotating refresh token here. Keep the old access token and use bounded
+    // backoff for the next caller instead.
     if resp.get("http_status").is_none()
         && resp.get("code").and_then(Value::as_i64) == Some(-1)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        resp = request(url, headers).await;
-        if resp.get("http_status").is_none()
-            && resp.get("code").and_then(Value::as_i64) == Some(-1)
-        {
-            return account;
-        }
+        note_transient_failure(&account, &rt, now_ms());
+        return account;
     }
 
     // HTTP errors are not automatically credential failures. `http_request` keeps the
@@ -565,6 +746,7 @@ where
         .and_then(Value::as_u64)
         .is_some_and(|status| status == 429 || (500..=599).contains(&status))
     {
+        note_transient_failure(&account, &rt, now_ms());
         return account;
     }
 
@@ -578,6 +760,7 @@ where
             "[refresh] 上游边缘网关返回 HTML 401（APISIX/openresty），\
              暂不标记 needs_relogin，保留账号等待重试 account={uid}"
         );
+        note_transient_failure(&account, &rt, now_ms());
         return account;
     }
 
@@ -593,6 +776,7 @@ where
                 (400..=499).contains(&status) && status != 401 && code == status as i64
             })
         {
+            note_transient_failure(&account, &rt, now_ms());
             return account;
         }
 
@@ -613,28 +797,35 @@ where
                 }
             }
         }
-        // 走到这里说明**上游真的拒绝了**（401 / refresh token 失效 / 参数不对），
-        // 这种才是需要重新登录的，照旧标记。
-        //
-        // 其中「明确吊销」单独记 `session_revoked` 并给出可执行文案：它与本地自然
-        // 过期不是一回事，重登可以立即恢复；而如果是出口/风控，重登后仍会复发。
-        if let Some(kind) = explicit_revocation(&resp) {
-            account["needs_relogin"] = json!(true);
-            account["session_revoked"] = json!(true);
-            account["needs_relogin_reason"] = json!(format!(
-                "上游已吊销该会话（{kind}）。这不是本地自然过期，通常是上游风控判定\
-                 「请求形态不像官方桌面端」后把整个会话连同 refresh token 一起作废。\
-                 请重新扫码登录；本版本已按官方桌面端形态出站，重登后不应再复发。"
-            ));
-        } else {
-            account["needs_relogin"] = json!(true);
-            account["needs_relogin_reason"] = json!(format!(
-                "刷新失败(code={code}): {}",
-                resp.get("message")
-                    .or_else(|| resp.get("msg"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("未知错误")
-            ));
+        // Only an explicit credential refusal is terminal. Other business codes
+        // are unknown outcomes and must not discard a still-usable access token or
+        // turn a gateway/application error into a relogin verdict.
+        let Some(failure) = classify_refresh_auth_failure(&resp) else {
+            eprintln!(
+                "[refresh] unknown non-success response; keeping current credentials account={uid} code={code}"
+            );
+            note_transient_failure(&account, &rt, now_ms());
+            return account;
+        };
+        clear_refresh_backoff(&account);
+        let kind = explicit_revocation(&resp).unwrap_or("explicit credential refusal");
+        account["needs_relogin"] = json!(true);
+        match failure {
+            RefreshAuthFailure::Revoked => {
+                account["session_revoked"] = json!(true);
+                account["refresh_failure"] = json!("revoked");
+                account["needs_relogin_reason"] = json!(format!(
+                    "上游明确报告 refresh token 已吊销（{kind}，code={code}）。请重新扫码登录。"
+                ));
+            }
+            RefreshAuthFailure::InvalidGrant => {
+                account["session_revoked"] = json!(false);
+                account["refresh_failure"] = json!("invalid_grant");
+                account["needs_relogin_reason"] = json!(format!(
+                    "上游明确返回 invalid_grant（{kind}，code={code}）。当前 refresh token 无法使用，\
+                     但未据此断言整个会话已被吊销；请重新扫码登录。"
+                ));
+            }
         }
         save(&account);
         return account;
@@ -647,9 +838,10 @@ where
         .or_else(|| data.get("access_token").and_then(|v| v.as_str()))
         .map(|s| s.to_string());
     let Some(new_at) = new_at else {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
-        save(&account);
+        eprintln!(
+            "[refresh] successful response omitted accessToken; keeping current credentials account={uid}"
+        );
+        note_transient_failure(&account, &rt, now_ms());
         return account;
     };
 
@@ -683,12 +875,15 @@ where
     if let Some(v) = new_rt_exp {
         account["refreshExpiresAt"] = json!(v);
     }
-    account["refreshedAt"] = json!(now_ms());
+    let refreshed_at = now_ms();
+    account["refreshedAt"] = json!(refreshed_at);
+    clear_refresh_backoff(&account);
     let map = account.as_object_mut().unwrap();
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
     map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut account);
+    remember_recent_refresh(&account, &rt, refreshed_at);
     save(&account);
     // 同步失败不阻断保活；生产入口负责 Windows CLI 配置同步。
     sync(&account, previous_access_token.as_deref());
@@ -899,7 +1094,14 @@ mod tests {
         let save = |account: &Value| { store.lock().unwrap()[0] = account.clone(); };
         let request = |_: String, _: HashMap<String, String>| {
             calls.fetch_add(1, Ordering::SeqCst);
-            async { tokio::task::yield_now().await; json!({"code":12153,"message":"test refresh rejected"}) }
+            async {
+                tokio::task::yield_now().await;
+                json!({
+                    "code": 12153,
+                    "http_status": 401,
+                    "message": "invalid_grant: refresh token revoked"
+                })
+            }
         };
         let sync = |_: &Value, _: Option<&str>| { panic!("失败刷新不可触发成功同步") };
         let (first, second) = tokio::join!(
@@ -1116,32 +1318,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_failures_still_retry_once_without_marking_relogin() {
+    async fn network_failure_is_not_replayed_or_marked_relogin() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let account = json!({
-            "id": "network-retry",
-            "uid": "network-retry-user",
+            "id": "network-no-replay",
+            "uid": "network-no-replay-user",
             "access_token": "old-access",
             "refresh_token": "network-refresh",
         });
         let calls = AtomicUsize::new(0);
         let request = |_: String, _: HashMap<String, String>| {
-            let attempt = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if attempt == 0 {
-                    json!({"code": -1, "message": "connection reset"})
-                } else {
-                    json!({
-                        "code": 0,
-                        "data": {
-                            "accessToken": "new-access",
-                            "refreshToken": "new-refresh",
-                            "expiresIn": 3600
-                        }
-                    })
-                }
-            }
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { json!({"code": -1, "message": "connection reset"}) }
         };
         let result = refresh_account_token_with(
             account,
@@ -1152,9 +1341,170 @@ mod tests {
         )
         .await;
 
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(result["access_token"], "new-access");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result["access_token"], "old-access");
         assert_ne!(result["needs_relogin"], true);
+    }
+
+    #[test]
+    fn refresh_lead_and_backoff_have_bounded_defaults() {
+        assert_eq!(refresh_lead_ms(&json!({})), 24 * 3_600_000);
+        assert_eq!(refresh_lead_ms(&json!({"lazy_refresh_hours": 2})), 2 * 3_600_000);
+        assert_eq!(refresh_lead_ms(&json!({"lazy_refresh_hours": -1})), 0);
+        assert_eq!(transient_backoff_ms(1), 60_000);
+        assert_eq!(transient_backoff_ms(2), 120_000);
+        assert_eq!(transient_backoff_ms(6), 30 * 60_000);
+        assert_eq!(transient_backoff_ms(9), 30 * 60_000);
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_keeps_old_access_and_enters_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (case, status) in [("rate-limit", 429u16), ("server", 503u16)] {
+            let account = json!({
+                "id": format!("transient-backoff-{case}"),
+                "uid": format!("transient-backoff-user-{case}"),
+                "edition": "international",
+                "access_token": "old-access",
+                "refresh_token": format!("transient-refresh-{case}"),
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_request = Arc::clone(&calls);
+            let request = move |_: String, _: HashMap<String, String>| {
+                calls_for_request.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    json!({"code": status, "http_status": status, "message": "upstream busy"})
+                }
+            };
+
+            let first = refresh_account_token_with(
+                account.clone(),
+                Vec::new,
+                |_: &Value| {},
+                &request,
+                |_: &Value, _: Option<&str>| {},
+            )
+            .await;
+            let second = refresh_account_token_with(
+                account,
+                Vec::new,
+                |_: &Value| {},
+                &request,
+                |_: &Value, _: Option<&str>| {},
+            )
+            .await;
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "case={case}");
+            assert_eq!(first["access_token"], "old-access", "case={case}");
+            assert_eq!(second["access_token"], "old-access", "case={case}");
+            assert_ne!(first["needs_relogin"], true, "case={case}");
+            assert_ne!(second["needs_relogin"], true, "case={case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_refresh_is_single_flight_when_disk_save_lags() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let account = json!({
+            "id": "single-flight-no-save",
+            "uid": "single-flight-no-save-user",
+            "edition": "international",
+            "access_token": "old-access",
+            "refresh_token": "single-flight-refresh",
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_request = Arc::clone(&calls);
+        let request = move |_: String, _: HashMap<String, String>| {
+            calls_for_request.fetch_add(1, Ordering::SeqCst);
+            async {
+                json!({
+                    "code": 0,
+                    "data": {
+                        "accessToken": "new-access",
+                        "refreshToken": "new-refresh",
+                        "expiresIn": 3600,
+                    }
+                })
+            }
+        };
+        let (first, second) = tokio::join!(
+            refresh_account_token_with(
+                account.clone(),
+                Vec::new,
+                |_: &Value| {},
+                &request,
+                |_: &Value, _: Option<&str>| {},
+            ),
+            refresh_account_token_with(
+                account,
+                Vec::new,
+                |_: &Value| {},
+                &request,
+                |_: &Value, _: Option<&str>| {},
+            ),
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one refresh request per token generation");
+        assert_eq!(first["access_token"], "new-access");
+        assert_eq!(second["access_token"], "new-access");
+        assert_eq!(first["refresh_token"], "new-refresh");
+        assert_eq!(second["refresh_token"], "new-refresh");
+    }
+
+    #[test]
+    fn explicit_auth_failures_distinguish_revocation_from_invalid_grant() {
+        assert_eq!(
+            classify_refresh_auth_failure(&json!({"msg": "refresh token revoked"})),
+            Some(RefreshAuthFailure::Revoked)
+        );
+        assert_eq!(
+            classify_refresh_auth_failure(&json!({"msg": "invalid_grant: token rejected"})),
+            Some(RefreshAuthFailure::InvalidGrant)
+        );
+        assert_eq!(
+            classify_refresh_auth_failure(&json!({"code": 12153, "msg": "Session doesn't have required client"})),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_business_failure_keeps_access_and_backs_off_without_relogin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let responses = [
+            json!({"code": 12001, "http_status": 400, "message": "application-specific failure"}),
+            json!({"code": 12153, "http_status": 401, "message": "Session doesn't have required client"}),
+            json!({"code": 0, "data": {}}),
+        ];
+        for (case, response) in responses.into_iter().enumerate() {
+            let account = json!({
+                "uid": format!("unknown-business-user-{case}"),
+                "access_token": "old-access",
+                "refresh_token": "unknown-business-refresh"
+            });
+            let saved = StdMutex::new(None::<Value>);
+            let calls = AtomicUsize::new(0);
+            let request = |_: String, _: HashMap<String, String>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(response.clone())
+            };
+            for _ in 0..2 {
+                let result = refresh_account_token_with(
+                    account.clone(),
+                    Vec::new,
+                    |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
+                    &request,
+                    |_: &Value, _: Option<&str>| panic!("unknown failure cannot trigger success sync"),
+                )
+                .await;
+                assert_eq!(result["access_token"], "old-access", "case={case}");
+                assert_ne!(result["needs_relogin"], true, "case={case}");
+            }
+            assert!(saved.lock().unwrap().is_none(), "case={case}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "case={case}");
+        }
     }
 
     #[tokio::test]
@@ -1164,10 +1514,18 @@ mod tests {
         let result = refresh_account_token_with(
             account, Vec::new,
             |account: &Value| { *saved.lock().unwrap() = Some(account.clone()); },
-            |_: String, _: HashMap<String, String>| async { json!({"code":12153,"message":"test refresh expired"}) },
+            |_: String, _: HashMap<String, String>| async {
+                json!({
+                    "code": 12153,
+                    "http_status": 401,
+                    "message": "invalid_grant: test refresh expired"
+                })
+            },
             |_: &Value, _: Option<&str>| { panic!("失败刷新不可触发成功同步") },
         ).await;
         assert_eq!(result["needs_relogin"], true);
+        assert_eq!(result["session_revoked"], false);
+        assert_eq!(result["refresh_failure"], "invalid_grant");
         assert!(is_envelope(&result, "access_token"));
         assert_eq!(result["refresh_token"], "rejected-refresh");
         assert!(result["needs_relogin_reason"].as_str().unwrap().contains("12153"));
