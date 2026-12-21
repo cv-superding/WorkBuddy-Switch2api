@@ -1,39 +1,33 @@
-//! 官方运行时网络桥（Electron-as-Node）。
+//! 本机 Node HTTPS 网络桥（Electron-as-Node）。
 //!
-//! ## 为什么需要它
+//! Windows 上复用已安装 WorkBuddy 的 Node 运行时，提供可选的流式 HTTPS 传输。
+//! 运行时不同不代表请求身份、TLS 指纹或风控结果与官方客户端一致，也不能恢复
+//! 已被上游吊销的凭据；issue #11 仍需真实客户端复测。
 //!
-//! 把请求头、请求体、设备令牌全部对齐之后，issue #11 的「首条 200、第二条
-//! 401 / Session has been revoked」仍然可以复现。剩下的差异在**传输层**：
+//! 桥只监听 127.0.0.1，父进程通过 stdin 传入临时密钥后才开始接收请求。
+//! 仅允许 `POST /v2/chat/completions` 转发到固定的 WorkBuddy 国内版 HTTPS
+//! chat 端点；内部目标头和调用密钥不会发给上游。
 //!
-//! - 官方 CLI daemon 是 `Electron + Node`，TLS 走 BoringSSL，ALPN / 握手扩展
-//!   与 Chromium 同源；
-//! - 反代是 Rust `reqwest + rustls`，TLS ClientHello 是另一套指纹；
-//! - 官方走 HTTP/1.1 长连接（Node `https`），反代默认可能连 HTTP/2 都不协商。
-//!
-//! 上游风控完全可以在 TLS 层区分「这是不是官方客户端」，这与请求头是否齐全
-//! 无关。最彻底、也最符合第一性原理的做法：**借官方自己的运行时发请求**。
-//!
-//! ## 形态
-//!
-//! 在 127.0.0.1 上起一个极小的 HTTP 转发器（Node），反代把
-//! `POST http://127.0.0.1:<port>/v2/chat/completions` 交给它，真正的目标地址
-//! 放在 `X-WB-Target`。转发器用 Node `https.request` 出网，响应原样流回。
-//!
-//! 这样 TLS 指纹、HTTP 版本、头顺序都与官方 CLI 一致；反代侧仍是普通的
-//! reqwest 流式响应，不用改 SSE 解析。
-//!
-//! 未安装 WorkBuddy、设置了 `WB_UPSTREAM_PROXY` 或
-//! `WB_SWITCH_DISABLE_NODE_BRIDGE=1` 时自动退回直连。
+//! 未安装 WorkBuddy、设置了出网代理或 `WB_SWITCH_DISABLE_NODE_BRIDGE` 时，
+//! 调用方使用 reqwest 直连。
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(windows)]
 use crate::modules::edition::Edition;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// Local capability returned only to the in-process proxy caller.
+pub struct BridgeInfo {
+    pub port: u16,
+    pub token: String,
+}
+
 struct Bridge {
     port: u16,
+    token: String,
     child: tokio::process::Child,
     /// 父进程退出时管道关闭，脚本据此自行退出，避免留下孤儿进程。
     _stdin: tokio::process::ChildStdin,
@@ -41,23 +35,31 @@ struct Bridge {
 
 static BRIDGE: tokio::sync::Mutex<Option<Bridge>> = tokio::sync::Mutex::const_new(None);
 
-/// 取得桥的本地端口；不可用时返回 `None`（调用方退回直连）。
-pub async fn ensure() -> Option<u16> {
+/// 取得桥的本地端口和临时调用密钥；不可用时返回 `None`（调用方退回直连）。
+pub async fn ensure() -> Option<BridgeInfo> {
     if std::env::var_os("WB_SWITCH_DISABLE_NODE_BRIDGE").is_some() {
         return None;
     }
     let mut guard = BRIDGE.lock().await;
     if let Some(bridge) = guard.as_mut() {
         match bridge.child.try_wait() {
-            Ok(None) => return Some(bridge.port),
+            Ok(None) => {
+                return Some(BridgeInfo {
+                    port: bridge.port,
+                    token: bridge.token.clone(),
+                });
+            }
             _ => *guard = None,
         }
     }
     match spawn().await {
         Ok(bridge) => {
-            let port = bridge.port;
+            let info = BridgeInfo {
+                port: bridge.port,
+                token: bridge.token.clone(),
+            };
             *guard = Some(bridge);
-            Some(port)
+            Some(info)
         }
         Err(error) => {
             eprintln!("[网络桥] 启动官方运行时失败，退回 reqwest 直连: {error}");
@@ -67,8 +69,11 @@ pub async fn ensure() -> Option<u16> {
 }
 
 async fn spawn() -> Result<Bridge, String> {
+    use tokio::io::AsyncWriteExt;
+
     let exe = workbuddy_node_exe().ok_or_else(|| "未找到已安装的 WorkBuddy".to_string())?;
     let script = ensure_script()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let mut cmd = tokio::process::Command::new(&exe);
     cmd.arg(&script)
         .env("ELECTRON_RUN_AS_NODE", "1")
@@ -84,10 +89,22 @@ async fn spawn() -> Result<Bridge, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("拉起网络桥进程失败: {e}"))?;
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| "网络桥没有 stdin".to_string())?;
+    stdin
+        .write_all(token.as_bytes())
+        .await
+        .map_err(|e| format!("初始化网络桥密钥失败: {e}"))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|e| format!("初始化网络桥密钥失败: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("初始化网络桥密钥失败: {e}"))?;
     let stdout = child
         .stdout
         .take()
@@ -107,7 +124,12 @@ async fn spawn() -> Result<Bridge, String> {
         .and_then(serde_json::Value::as_u64)
         .filter(|p| *p > 0 && *p <= u16::MAX as u64)
         .ok_or_else(|| "网络桥端口非法".to_string())? as u16;
-    Ok(Bridge { port, child, _stdin: stdin })
+    Ok(Bridge {
+        port,
+        token,
+        child,
+        _stdin: stdin,
+    })
 }
 
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -162,12 +184,12 @@ fn ensure_script() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 转发器脚本：只做一件事 —— 把 `X-WB-Target` 指向的 HTTPS 请求用 Node
-/// 原生 `https` 栈发出去，并把响应流式写回。不读磁盘、不执行外部命令。
+/// 转发器脚本：校验本地调用密钥和固定 chat 目标后，使用 Node 原生 `https`
+/// 栈流式转发。不读磁盘、不执行外部命令。
 const BRIDGE_SCRIPT: &str = r#"'use strict';
+const crypto = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
-const { URL } = require('node:url');
 
 const agent = new https.Agent({
   keepAlive: true,
@@ -178,6 +200,7 @@ const agent = new https.Agent({
 function stripHopByHop(headers) {
   for (const key of [
     'x-wb-target',
+    'x-wb-bridge-token',
     'host',
     'connection',
     'proxy-connection',
@@ -192,39 +215,48 @@ function stripHopByHop(headers) {
   return headers;
 }
 
+let bridgeToken;
 const server = http.createServer((req, res) => {
-  if (req.url === '/__health') {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    res.end('ok');
+  const supplied = req.headers['x-wb-bridge-token'];
+  if (typeof supplied !== 'string') {
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('forbidden');
     return;
   }
+  const suppliedBytes = Buffer.from(supplied);
+  const expectedBytes = Buffer.from(bridgeToken);
+  if (suppliedBytes.length !== expectedBytes.length ||
+      !crypto.timingSafeEqual(suppliedBytes, expectedBytes)) {
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('forbidden');
+    return;
+  }
+  if (req.method !== 'POST' || req.url !== '/v2/chat/completions') {
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+    return;
+  }
+
   const target = req.headers['x-wb-target'];
-  if (!target) {
+  if (typeof target !== 'string') {
     res.writeHead(400, { 'content-type': 'text/plain' });
     res.end('missing X-WB-Target');
     return;
   }
-  let url;
-  try {
-    url = new URL(String(target));
-  } catch {
-    res.writeHead(400, { 'content-type': 'text/plain' });
-    res.end('bad X-WB-Target');
+  if (target !== 'https://www.workbuddy.cn/v2/chat/completions') {
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('target is not an allowed WorkBuddy chat endpoint');
     return;
   }
-  if (url.protocol !== 'https:') {
-    res.writeHead(400, { 'content-type': 'text/plain' });
-    res.end('only https targets are allowed');
-    return;
-  }
+
   const headers = stripHopByHop({ ...req.headers });
   const upstream = https.request(
     {
       protocol: 'https:',
-      hostname: url.hostname,
-      port: url.port || 443,
-      path: url.pathname + url.search,
-      method: req.method,
+      hostname: 'www.workbuddy.cn',
+      port: 443,
+      path: '/v2/chat/completions',
+      method: 'POST',
       headers,
       agent,
     },
@@ -243,7 +275,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(502, { 'content-type': 'application/json' });
     }
     try {
-      res.end(JSON.stringify({ error: String((error && error.message) || error) }));
+      res.end(JSON.stringify({ error: String((error && (error.message || error)) || error) }));
     } catch {}
   });
   req.pipe(upstream);
@@ -254,12 +286,28 @@ server.on('error', (error) => {
   process.exit(1);
 });
 
-server.listen(0, '127.0.0.1', () => {
-  process.stdout.write(JSON.stringify({ port: server.address().port }) + '\n');
+let bootstrap = '';
+let started = false;
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  if (started) return;
+  bootstrap += chunk;
+  const newline = bootstrap.indexOf('\n');
+  if (newline === -1) {
+    if (bootstrap.length > 128) process.exit(1);
+    return;
+  }
+  const token = bootstrap.slice(0, newline).trim();
+  if (!/^[a-f0-9]{32}$/.test(token)) process.exit(1);
+  bootstrap = '';
+  started = true;
+  bridgeToken = token;
+  server.listen(0, '127.0.0.1', () => {
+    process.stdout.write(JSON.stringify({ port: server.address().port }) + '\n');
+  });
 });
 
 // 父进程（wb-switch）退出后 stdin 会关闭，桥随之退出，避免孤儿进程。
-process.stdin.resume();
 process.stdin.on('end', () => process.exit(0));
 process.stdin.on('error', () => process.exit(0));
 "#;
@@ -269,10 +317,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_script_forwards_https_only() {
+    fn bridge_script_authenticates_and_restricts_targets() {
         assert!(BRIDGE_SCRIPT.contains("X-WB-Target"));
+        assert!(BRIDGE_SCRIPT.contains("x-wb-bridge-token"));
+        assert!(BRIDGE_SCRIPT.contains("crypto.timingSafeEqual"));
+        assert!(BRIDGE_SCRIPT.contains("www.workbuddy.cn"));
+        assert!(BRIDGE_SCRIPT.contains("/v2/chat/completions"));
         assert!(BRIDGE_SCRIPT.contains("https.request"));
-        assert!(BRIDGE_SCRIPT.contains("only https targets are allowed"));
+        assert!(!BRIDGE_SCRIPT.contains("/__health"));
         assert!(!BRIDGE_SCRIPT.contains("child_process"));
     }
 
@@ -281,22 +333,36 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn bridge_forwards_https_request() {
-        let port = ensure().await.expect("网络桥应能启动");
+        let bridge = ensure().await.expect("网络桥应能启动");
         let client = reqwest::Client::builder()
             .no_proxy()
+            .timeout(Duration::from_secs(30))
             .build()
             .expect("client");
         let resp = client
-            .get(format!("http://127.0.0.1:{port}/"))
-            .header("X-WB-Target", "https://www.workbuddy.cn/")
+            .post(format!(
+                "http://127.0.0.1:{}/v2/chat/completions",
+                bridge.port
+            ))
+            .header(
+                "X-WB-Target",
+                "https://www.workbuddy.cn/v2/chat/completions",
+            )
+            .header("X-WB-Bridge-Token", &bridge.token)
+            .json(&serde_json::json!({"model":"","messages":[],"stream":false}))
             .send()
             .await
             .expect("bridge request");
-        eprintln!("[网络桥] smoke status={}", resp.status());
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        eprintln!("[网络桥] smoke status={status}");
+        assert_ne!(body, "forbidden", "请求未通过本地密钥校验");
+        assert_ne!(body, "not found", "请求未通过本地路径校验");
+        assert_ne!(body, "missing X-WB-Target", "请求缺少目标地址");
+        assert_ne!(body, "bad X-WB-Target", "请求目标地址格式非法");
         assert!(
-            resp.status().is_success() || resp.status().is_redirection(),
-            "网络桥应拿到真实上游响应，实际 {}",
-            resp.status()
+            !body.contains("target is not an allowed WorkBuddy chat endpoint"),
+            "请求未通过本地目标校验: {body}"
         );
     }
 }

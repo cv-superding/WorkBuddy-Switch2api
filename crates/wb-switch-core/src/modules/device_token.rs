@@ -26,19 +26,24 @@
 //! 令牌缓存 4 分钟（官方后台刷新间隔是 5 分钟）。失败时短期熔断，避免每条
 //! 请求都拉起一次子进程。
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use serde_json::Value;
 
+#[cfg(windows)]
 use crate::modules::edition::{desktop_version, Edition};
 
 /// 官方产品配置里的 `config.turingSdk.channelId`（WorkBuddy 国内版）。
+#[cfg(windows)]
 const DEFAULT_CHANNEL_ID: u64 = 109144;
 /// 令牌在本地缓存多久。官方每 5 分钟刷新一次，这里留 1 分钟余量。
 const CACHE_TTL: Duration = Duration::from_secs(240);
 /// 取令牌子进程的硬超时。
+#[cfg(windows)]
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 /// 失败后的熔断时间，避免每个 chat 请求都重新拉起子进程。
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
@@ -230,11 +235,13 @@ fn turing_sdk_dir(exe: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(windows)]
 fn helper_script_path() -> PathBuf {
     crate::modules::config::store_dir().join("turing_device_token.cjs")
 }
 
 /// 辅助脚本内容。参数：`<moduleDir> <channelId> <productName> <productVersion>`。
+#[cfg(any(windows, test))]
 const HELPER_SCRIPT: &str = r#"'use strict';
 // 由 wb-switch 写入的只读辅助脚本：加载 WorkBuddy 自带的 Turing N-API 模块，
 // 输出一枚 X-Device-Token。不要在这里做任何网络请求或磁盘写入。
@@ -271,6 +278,7 @@ function finish(payload) {
 })();
 "#;
 
+#[cfg(windows)]
 fn ensure_helper_script() -> Result<PathBuf, String> {
     let path = helper_script_path();
     if let Ok(existing) = std::fs::read_to_string(&path) {

@@ -1518,6 +1518,7 @@ impl Pool {
     /// 顺序对齐社区实现：粘性优先 → 健康过滤 → 轮转兜底。
     /// 粘住的号只要健康就一直用它（TTL 内滚动续期），避免同一段对话
     /// 在多个账号之间跳 —— 那是风控眼里最典型的「账号共享」形状。
+    #[cfg(test)]
     fn pick(
         self: &Arc<Self>,
         want: Option<Edition>,
@@ -5018,7 +5019,7 @@ async fn chat_completions(
             "uid": &uid,
             "model": model,
             "degraded": degraded,
-            "transport": node_bridge.map(|p| format!("node-bridge:127.0.0.1:{p}")).unwrap_or_else(|| "reqwest".to_string()),
+            "transport": node_bridge.as_ref().map(|bridge| format!("node-bridge:127.0.0.1:{}", bridge.port)).unwrap_or_else(|| "reqwest".to_string()),
             "headers": debug_headers,
             "body": upstream_body,
         }))
@@ -5041,14 +5042,16 @@ async fn chat_completions(
     let mut send_body = upstream_body.clone();
     let resp = loop {
         let target_url = chat_url(&acc);
-        let request_url = match node_bridge {
-            Some(port) => format!("http://127.0.0.1:{port}/v2/chat/completions"),
+        let request_url = match node_bridge.as_ref() {
+            Some(bridge) => format!("http://127.0.0.1:{}/v2/chat/completions", bridge.port),
             None => target_url.clone(),
         };
         let mut req = client.post(request_url);
-        if node_bridge.is_some() {
-            // 网络桥把真实目标放在这个头里；它自己会用 Node https 栈出网。
-            req = req.header("X-WB-Target", target_url);
+        if let Some(bridge) = node_bridge.as_ref() {
+            // 网络桥仅允许固定的 WorkBuddy chat 目标，并要求进程内临时密钥。
+            req = req
+                .header("X-WB-Target", target_url)
+                .header("X-WB-Bridge-Token", &bridge.token);
         }
         for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
