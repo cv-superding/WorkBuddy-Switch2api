@@ -42,7 +42,7 @@ export async function loadFrontend(t) {
       export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
       export { calls, mockApi } from "frontend:api";
-      export { createHookDriver, setLocation } from ${JSON.stringify(hooks)};
+      export { clearNavigations, createHookDriver, getNavigations, setLocation } from ${JSON.stringify(hooks)};
     `],
     ["frontend:api", `
       export const calls = [];

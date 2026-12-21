@@ -274,6 +274,20 @@ fn response_error(response: &Value) -> String {
         .map(str::trim)
         .filter(|message| !message.is_empty());
 
+    if is_transport_error(response) {
+        let reason = message.unwrap_or_default().to_ascii_lowercase();
+        if reason.contains("timed out") || reason.contains("timeout") {
+            return "连接 WorkBuddy 上游超时，请检查网络或代理设置后重试。".to_string();
+        }
+        if reason.contains("dns")
+            || reason.contains("name or service not known")
+            || reason.contains("no such host")
+        {
+            return "无法解析 WorkBuddy 上游域名，请检查 DNS/网络设置后重试。".to_string();
+        }
+        return "连接上游服务失败，请检查网络或代理设置后重试。".to_string();
+    }
+
     if let Some(message) = message {
         if !looks_like_gateway_html(message) {
             return message.chars().take(160).collect();
@@ -890,7 +904,7 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
             "ok": false,
             "accountId": account.get("id").cloned().unwrap_or(Value::Null),
             "accountName": account_display_name(account),
-            "error": "该账号凭据由客户端加密存储（AES-256-GCM），本工具无法解密，只能原样写回用于切换账号；查询积分需要明文 token，因此不可用。重新登录也无法解决——客户端会再次写入密文。",
+            "error": "该账号的凭据由 WorkBuddy 客户端加密存储；本工具不会也无法解密。它仍可原样写回用于切换，但查积分、签到、刷新和反代需要明文 token。若要恢复这些功能，请在本应用的账号管理页使用 OAuth 扫码添加重新授权；在官方客户端里重新登录仍可能只得到密文。",
         });
     }
 
@@ -1331,6 +1345,25 @@ mod tests {
             "code": 10085,
             "msg": "请求不合法，如有疑问请联系客服"
         })));
+    }
+
+    #[test]
+    fn transport_errors_are_replaced_with_readable_network_guidance() {
+        let message = response_error(&json!({
+            "code": -1,
+            "message": "error sending request for url (https://www.workbuddy.cn/billing/meter/get-user-resource-summary)"
+        }));
+        assert!(message.contains("网络或代理"), "应给出排查建议：{message}");
+        assert!(!message.contains("https://"), "不得把原始 URL 透出：{message}");
+
+        assert_eq!(
+            response_error(&json!({"code": -1, "message": "request timed out"})),
+            "连接 WorkBuddy 上游超时，请检查网络或代理设置后重试。"
+        );
+        assert_eq!(
+            response_error(&json!({"code": -1, "message": "DNS lookup failed"})),
+            "无法解析 WorkBuddy 上游域名，请检查 DNS/网络设置后重试。"
+        );
     }
 
     /// 🔴 网关（APISIX/openresty）在凭据无效时返回**整页 HTML**，

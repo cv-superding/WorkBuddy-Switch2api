@@ -431,7 +431,7 @@ export default function AccountsPage() {
     // 加密凭据只能切换：刷新 token / 签到 / 积分查询都要明文，导完就说清楚，别让用户等报错。
     const encryptedText =
       result.encrypted && result.encrypted > 0
-        ? t(" 其中 {p0} 个是加密凭据，只能用于切换账号（刷新/签到/积分需要重新登录）。", { p0: (result.encrypted) })
+        ? ` ${t("其中 {p0} 个是客户端加密凭据，只能用于切换账号；如需积分、刷新或反代，请在本应用里使用 OAuth 扫码添加获取明文 token（在官方客户端重登仍可能得到密文）。", { p0: (result.encrypted) })}`
         : "";
     const text = t("已导入 {p0} 个{p1}，跳过 {p2} 个。token 可能已过期，切换后可能需要重新登录。{p3}", { p0: (result.imported), p1: (overwriteText), p2: (result.skipped), p3: (encryptedText) });
     toast.success(t("导入成功"), { description: text });

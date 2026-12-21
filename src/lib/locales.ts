@@ -32,6 +32,9 @@ const zhCN: Dict = {
   "app.demoMode": "演示模式",
   "app.mainNav": "主导航",
   "app.update": "更新",
+  "app.collapseSidebar": "折叠侧边栏",
+  "app.expandSidebar": "展开侧边栏",
+  "app.openAccounts": "打开账号管理",
   "app.brand": "WorkBuddy-Switch2api",
 
   // 设置页
@@ -146,6 +149,9 @@ const en: Dict = {
   "app.demoMode": "Demo mode",
   "app.mainNav": "Main navigation",
   "app.update": "Update",
+  "app.collapseSidebar": "Collapse sidebar",
+  "app.expandSidebar": "Expand sidebar",
+  "app.openAccounts": "Open account management",
   "app.brand": "WorkBuddy-Switch2api",
 
   "settings.title": "Settings",

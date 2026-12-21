@@ -776,6 +776,26 @@ mod tests {
     }
 
     #[test]
+    fn fresh_oauth_plaintext_replaces_client_envelope_for_the_same_identity() {
+        let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
+        let mut accounts = vec![json!({
+            "id":"saved-id", "uid":"u", "access_token":envelope, "refresh_token":envelope,
+            "credentials_encrypted":true,
+        })];
+
+        let saved = upsert_collected_account(&mut accounts, json!({
+            "uid":"u", "access_token":"oauth-access", "refresh_token":"oauth-refresh",
+            "expiresAt":123, "refreshExpiresAt":456,
+        }));
+
+        assert_eq!(saved["id"], "saved-id");
+        assert_eq!(saved["access_token"], "oauth-access");
+        assert_eq!(saved["refresh_token"], "oauth-refresh");
+        assert_eq!(saved["credentials_encrypted"], false);
+        assert_eq!(account_meta(&saved)["credentialsEncrypted"], false);
+    }
+
+    #[test]
     fn encrypted_duplicate_cannot_hide_a_plaintext_copy_of_the_same_identity() {
         let envelope = json!({"$wbEncrypted":1,"envelope":"opaque-test-value"});
         let mut accounts = vec![

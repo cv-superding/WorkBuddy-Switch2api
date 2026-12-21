@@ -1,4 +1,5 @@
 import { t } from "@/lib/i18n";
+import { cleanCreditErrorMessage } from "@/lib/credit-error";
 import { ArrowRight, Check, CircleCheck, Clock3, Coins, Ellipsis, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { useState } from "react";
 
@@ -80,19 +81,6 @@ function formatSwitchedAt(ts: number | null | undefined): string {
   const day = `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   if (date.getFullYear() === now.getFullYear()) return `${day} ${time}`;
   return `${date.getFullYear()}-${day} ${time}`;
-}
-
-/**
- * 上游偶尔会把网关的 HTML 错误页当作文案回传（例如 APISIX 的
- * `<html><head><title>401 Authorization Required</title>…`）。
- * 后端已做友好化，这里再兜一层，避免任何路径下把标签渲染到界面上。
- */
-function cleanErrorMessage(message: string | null | undefined): string {
-  const text = (message ?? "").trim();
-  if (!text) return t("积分查询失败");
-  if (!/^<(!doctype|html|head)/i.test(text)) return text;
-  const title = /<title>([^<]*)<\/title>/i.exec(text)?.[1]?.trim();
-  return title ? t("服务端拒绝了请求：{p0}", { p0: (title) }) : t("服务端返回了无法解析的错误响应");
 }
 
 function expiryClass(expired: boolean, expiringSoon: boolean): string {
@@ -296,10 +284,10 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
       {account.credentialsEncrypted ? (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("密文凭据 · 仅可切换")}</Badge>
+            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("客户端密文 · 仅可切换")}</Badge>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-72">
-            {t("该账号凭据由客户端加密存储（信封），switch 只能用它切换客户端；查积分、签到、走反代需要重新登录。")}
+          <TooltipContent side="top" className="max-w-80 whitespace-normal">
+            {t("该账号的凭据由 WorkBuddy 客户端加密存储；本工具不会也无法解密。它仍可原样写回用于切换，但查积分、签到、刷新和反代需要明文 token。若要恢复这些功能，请在本应用的账号管理页使用 OAuth 扫码添加重新授权；在官方客户端里重新登录仍可能只得到密文。")}
           </TooltipContent>
         </Tooltip>
       ) : account.needsRelogin ? (
@@ -491,9 +479,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
         ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanErrorMessage(credit.error)}>
+          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanCreditErrorMessage(credit.error)}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{cleanErrorMessage(credit.error)}</span>
+            <span className="min-w-0 truncate">{cleanCreditErrorMessage(credit.error)}</span>
           </div>
         ) : (
           <>

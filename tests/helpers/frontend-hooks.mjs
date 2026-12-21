@@ -4,6 +4,15 @@ export { lazy, Suspense } from "react";
 
 let active;
 let location = { pathname: "/", search: "", hash: "", state: null };
+let navigations = [];
+
+export function getNavigations() {
+  return navigations;
+}
+
+export function clearNavigations() {
+  navigations = [];
+}
 
 function slot(initial) {
   if (!active) throw new Error("Render hooks through createHookDriver");
@@ -87,7 +96,7 @@ export function useLocation() {
 }
 
 export function useNavigate() {
-  return () => {};
+  return (...args) => navigations.push(args);
 }
 
 export function useSearchParams() {
