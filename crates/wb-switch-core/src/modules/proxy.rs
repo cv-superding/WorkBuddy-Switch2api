@@ -481,18 +481,35 @@ fn strip_billing_header_lines(text: &str) -> Option<String> {
     }
 }
 
-/// 非用户文本里的客户端品牌词（目前是 ZCode）。
+/// 非用户文本里的客户端品牌词（ZCode / DSH）。
 ///
 /// 只处理 system / developer 与工具描述；assistant 历史里的品牌词可能是事实内容，
 /// 只做身份句清洗，不做全量替换。
 fn replace_client_brand(text: &str) -> Option<String> {
-    if !text.contains("ZCode") {
-        return None;
+    let mut out = text.to_string();
+    let mut hit = false;
+    if out.contains("ZCode") {
+        out = out
+            .replace("ZCode's", "the assistant's")
+            .replace("ZCode", "the assistant");
+        hit = true;
     }
-    Some(
-        text.replace("ZCode's", "the assistant's")
-            .replace("ZCode", "the assistant"),
-    )
+    // DSH 是 DeepSeek Harness 的缩写。DSH 内置工具的 description 由客户端自己
+    // 注入，用户侧插件改不到；国内版网关会把含 DSH 特征的完整请求判成非官方
+    // 渠道（issue #9）。这里只在 system/developer 与工具描述里做中性化替换，
+    // 不碰 user/tool 消息与 assistant 历史。
+    if out.contains("DSH") || out.contains("engines.dsh") {
+        out = out
+            .replace("DSH's", "the client's")
+            .replace("engines.dsh", "engines.client")
+            .replace("DSH", "client");
+        hit = true;
+    }
+    if hit {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// 非用户文本的客户端身份清洗总入口。`brand = true` 时连品牌词一起替换。
@@ -6047,6 +6064,48 @@ mod tests {
         let desc = out["tools"][0]["function"]["description"].as_str().unwrap();
         assert!(!desc.contains("ZCode"), "工具描述品牌词必须清洗: {desc}");
         assert!(desc.contains("the assistant's"));
+    }
+
+    /// issue #9：DSH 内置工具的 description 带 `DSH` 缩写，插件侧改不到；
+    /// 国内版反代必须在 tools 描述与 system 里做中性化，且不碰 user/tool 内容。
+    #[test]
+    fn dsh_brand_is_scrubbed_from_tool_descriptions() {
+        let incoming = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "After a DSH stop, the next operation waits for cleanup."},
+                {"role": "user", "content": "DSH 是什么？"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "cua_run_code",
+                    "description": "After a DSH stop, the next CUA operation waits for cleanup.",
+                    "parameters": {"type": "object"}
+                }
+            }, {
+                "type": "function",
+                "function": {
+                    "name": "plugin_manager",
+                    "description": "Unmet DSH version requirements (engines.dsh, else DSH peer dependencies) block installation.",
+                    "parameters": {"type": "object"}
+                }
+            }]
+        });
+
+        let mut degraded = Vec::new();
+        let out = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        let sys = out["messages"][0]["content"].as_str().unwrap();
+        assert!(!sys.contains("DSH"), "system 里的 DSH 也要中性化: {sys}");
+        assert_eq!(
+            out["messages"][1]["content"], "DSH 是什么？",
+            "user 内容必须原样"
+        );
+        let d1 = out["tools"][0]["function"]["description"].as_str().unwrap();
+        assert!(!d1.contains("DSH"), "工具描述里的 DSH 要中性化: {d1}");
+        let d2 = out["tools"][1]["function"]["description"].as_str().unwrap();
+        assert!(!d2.contains("DSH"), "工具描述里的 DSH 要中性化: {d2}");
+        assert!(!d2.contains("engines.dsh"), "engines.dsh 也要中性化: {d2}");
     }
 
     /// 通用自述句式（`You are … powered by / built by …`）也要中性化；
