@@ -25,27 +25,37 @@ pub fn auth_file_path_for(edition: Edition) -> PathBuf {
     edition.auth_file_path()
 }
 
-/// WorkBuddy 应用路径。
+/// 保留旧调用点的国内版 WorkBuddy 应用路径。
 pub fn workbuddy_app_path() -> PathBuf {
+    workbuddy_app_path_for(Edition::Domestic)
+}
+
+/// 按国内版 / 国际版分别解析可执行文件路径。
+pub fn workbuddy_app_path_for(edition: Edition) -> PathBuf {
     #[cfg(target_os = "macos")]
-    return crate::modules::process::macos_workbuddy_app_path();
+    {
+        let _ = edition;
+        return crate::modules::process::macos_workbuddy_app_path();
+    }
 
     #[cfg(target_os = "windows")]
     {
-        // 探测顺序：运行进程 Path → 缓存 → 注册表 → 环境变量/盘符扫描。
-        // 都找不到时返回 LOCALAPPDATA 默认路径，供启动失败文案写出尝试路径。
-        if let Some(exe) = crate::modules::process::windows_workbuddy_exe_path() {
+        // 探测缓存可能属于另一版本，启动前仍按 edition 过滤。
+        if let Some(exe) = crate::modules::process::windows_workbuddy_exe_path_for(edition) {
             return exe;
         }
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         return std::path::Path::new(&local)
             .join("Programs")
-            .join("WorkBuddy")
-            .join("WorkBuddy.exe");
+            .join(edition.process_name())
+            .join(format!("{}.exe", edition.process_name()));
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return PathBuf::from("/usr/bin/workbuddy");
+    {
+        let _ = edition;
+        PathBuf::from("/usr/bin/workbuddy")
+    }
 }
 
 /// 读取认证文件 JSON；不存在或解析失败返回 None。
