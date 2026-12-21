@@ -6,6 +6,8 @@
 // Windows 映像名/路径辅助在非 Windows 上只供单测使用。
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
+#[cfg(any(target_os = "windows", test))]
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -314,6 +316,26 @@ pub(crate) fn parse_tasklist_csv(stdout: &str) -> Vec<WindowsProcessRow> {
         .collect()
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_running_pid_snapshot(
+    stdout: &str,
+    command_succeeded: bool,
+) -> Option<HashSet<u32>> {
+    if !command_succeeded {
+        return None;
+    }
+
+    let data_lines = stdout.lines().filter(|line| !line.trim().is_empty()).count();
+    let rows = parse_tasklist_csv(stdout);
+    // An unfiltered tasklist snapshot should always contain OS process rows, even
+    // after all captured PIDs exit. Empty, informational, or malformed output is
+    // not proof that those PIDs exited.
+    if rows.is_empty() || rows.len() != data_lines {
+        return None;
+    }
+    Some(rows.into_iter().map(|row| row.pid).collect())
+}
+
 pub(crate) fn parse_windows_process_rows(stdout: &str) -> Vec<WindowsProcessRow> {
     stdout
         .lines()
@@ -368,6 +390,39 @@ fn filter_windows_workbuddy_rows(rows: &[WindowsProcessRow]) -> Vec<WindowsProce
         out.push(row.clone());
     }
     out
+}
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_TASKKILL_PID_BATCH_SIZE: usize = 64;
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_taskkill_pid_batches(pids: &[u32]) -> Vec<Vec<u32>> {
+    pids.chunks(WINDOWS_TASKKILL_PID_BATCH_SIZE)
+        .map(|batch| batch.to_vec())
+        .collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_taskkill_pid_args(pids: &[u32], force: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(pids.len() * 2 + 2);
+    for pid in pids {
+        args.push("/PID".to_string());
+        args.push(pid.to_string());
+    }
+    args.push("/T".to_string());
+    if force {
+        args.push("/F".to_string());
+    }
+    args
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_remaining_timeout_secs(deadline: Instant, now: Instant, cap_secs: u64) -> u64 {
+    if now >= deadline {
+        0
+    } else {
+        deadline.duration_since(now).as_secs().min(cap_secs)
+    }
 }
 
 fn parse_windows_registry_path_lines(stdout: &str) -> Vec<PathBuf> {
@@ -471,29 +526,38 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 
 /// 精确映像名收集 WorkBuddy/CodeBuddy PID，排除本工具、自身 PID 与 crashpad。
 #[cfg(target_os = "windows")]
-fn windows_workbuddy_process_rows() -> Vec<WindowsProcessRow> {
+fn windows_workbuddy_process_rows(timeout_secs: u64) -> Option<Vec<WindowsProcessRow>> {
     let self_pid = std::process::id();
     // 全量枚举后在 Rust 里按「家族前缀」过滤 —— 以后客户端再改名也不用改代码。
     // tasklist 全量输出一次 (~0.3s) 比四次 /FI 过滤还快。
-    let Some(out) = run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], 5) else {
-        return Vec::new();
-    };
-    let rows = parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout));
-    filter_windows_workbuddy_rows(&rows)
-        .into_iter()
-        .filter(|r| r.pid != self_pid)
-        .collect()
+    if timeout_secs == 0 {
+        return None;
+    }
+    let out = run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], timeout_secs.min(5))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // A failed or malformed discovery snapshot must not be treated as "no process".
+    parse_windows_running_pid_snapshot(&stdout, out.status.success())?;
+    let rows = parse_tasklist_csv(&stdout);
+    Some(
+        filter_windows_workbuddy_rows(&rows)
+            .into_iter()
+            .filter(|r| r.pid != self_pid)
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "windows")]
-fn is_windows_pid_running(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    match run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) {
-        Some(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
-            .iter()
-            .any(|r| r.pid == pid),
-        None => true,
-    }
+fn windows_running_pid_snapshot(timeout_secs: u64) -> Option<HashSet<u32>> {
+    let out = run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], timeout_secs)?;
+    parse_windows_running_pid_snapshot(&String::from_utf8_lossy(&out.stdout), out.status.success())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn remaining_windows_pids(pids: &[u32], running: &HashSet<u32>) -> Vec<u32> {
+    pids.iter()
+        .copied()
+        .filter(|pid| running.contains(pid))
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -503,15 +567,49 @@ pub(crate) fn wait_windows_pids_gone(pids: &[u32], timeout: Duration) -> Vec<u32
     }
     let deadline = Instant::now() + timeout;
     loop {
-        let alive: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|pid| is_windows_pid_running(*pid))
-            .collect();
-        if alive.is_empty() || Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
+            return pids.to_vec();
+        }
+        // `tasklist /FI "PID eq …"` once per PID made a renderer-heavy WorkBuddy
+        // shutdown scale as N × tasklist startup latency and could exceed the caller's
+        // timeout by minutes. Take one process snapshot per poll and test all PIDs in
+        // memory; failed, non-success, empty, or malformed snapshots conservatively
+        // keep the captured PIDs alive.
+        let snapshot_secs = windows_remaining_timeout_secs(deadline, now, 5);
+        if snapshot_secs == 0 {
+            return pids.to_vec();
+        }
+        let alive = match windows_running_pid_snapshot(snapshot_secs) {
+            Some(running) => remaining_windows_pids(pids, &running),
+            None => pids.to_vec(),
+        };
+        let now = Instant::now();
+        if alive.is_empty() || now >= deadline {
             return alive;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let remaining = deadline.duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_taskkill_batches(pids: &[u32], force: bool, deadline: Instant) {
+    for batch in windows_taskkill_pid_batches(pids) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // `run_cmd_timeout` accepts whole seconds. Stop rather than starting a
+        // one-second command when less than one second remains, so batches cannot
+        // multiply the caller's shutdown deadline.
+        let timeout_secs = windows_remaining_timeout_secs(deadline, now, 10);
+        if timeout_secs == 0 {
+            break;
+        }
+        let owned = windows_taskkill_pid_args(&batch, force);
+        let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let _ = run_cmd_timeout("taskkill", &args, timeout_secs);
     }
 }
 
@@ -1260,7 +1358,9 @@ pub fn is_workbuddy_running() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        !windows_workbuddy_process_rows().is_empty()
+        windows_workbuddy_process_rows(5)
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(true)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1310,34 +1410,47 @@ pub fn close_workbuddy(timeout_secs: i64) -> Result<(), String> {
     }
 }
 
-/// 先对目标 PID `taskkill /PID /T`（无 /F），超时再 `/F`；按 PID 等待，不按名称子串。
+/// 按已捕获的 PID 关闭进程树；每次 taskkill 使用有界的多个 `/PID` 参数，
+/// 不按映像名扩大关闭范围。
 #[cfg(target_os = "windows")]
 fn close_workbuddy_windows(timeout_secs: i64) -> Result<(), String> {
-    let rows = windows_workbuddy_process_rows();
+    let started = Instant::now();
+    let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
+    let deadline = started + timeout;
+    let discovery_timeout = windows_remaining_timeout_secs(deadline, Instant::now(), 5);
+    let rows = if discovery_timeout == 0 {
+        None
+    } else {
+        windows_workbuddy_process_rows(discovery_timeout)
+    };
+    let Some(rows) = rows else {
+        return Err("无法确认 WorkBuddy 进程状态，请手动结束 WorkBuddy/CodeBuddy 进程".to_string());
+    };
     if rows.is_empty() {
         return Ok(());
     }
     let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
-    for pid in &pids {
-        let pid_s = pid.to_string();
-        let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T"], 10);
-    }
+    let graceful_deadline = started + Duration::from_secs(8).min(timeout);
 
-    let started = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
-    let graceful_budget = Duration::from_secs(8).min(timeout);
-    let remaining = wait_windows_pids_gone(&pids, graceful_budget);
+    run_windows_taskkill_batches(&pids, false, graceful_deadline);
+    let now = Instant::now();
+    let grace_remaining = if now >= graceful_deadline {
+        Duration::from_secs(0)
+    } else {
+        graceful_deadline.duration_since(now)
+    };
+    let remaining = wait_windows_pids_gone(&pids, grace_remaining);
     if remaining.is_empty() {
         return Ok(());
     }
 
-    for pid in &remaining {
-        let pid_s = pid.to_string();
-        let _ = run_cmd_timeout("taskkill", &["/PID", &pid_s, "/T", "/F"], 10);
-    }
-    let rest = timeout
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_secs(1));
+    run_windows_taskkill_batches(&remaining, true, deadline);
+    let now = Instant::now();
+    let rest = if now >= deadline {
+        Duration::from_secs(0)
+    } else {
+        deadline.duration_since(now)
+    };
     let leftover = wait_windows_pids_gone(&remaining, rest);
     if leftover.is_empty() {
         return Ok(());
@@ -1427,6 +1540,68 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn taskkill_batches_preserve_captured_pids_and_use_multiple_pid_args() {
+        let pids: Vec<u32> = (1000..=1129).collect();
+        let batches = windows_taskkill_pid_batches(&pids);
+        assert_eq!(batches.len(), 3);
+        assert!(batches
+            .iter()
+            .all(|batch| batch.len() <= WINDOWS_TASKKILL_PID_BATCH_SIZE));
+        assert_eq!(batches.iter().flatten().copied().collect::<Vec<_>>(), pids);
+        assert_eq!(
+            windows_taskkill_pid_args(&[1000, 1001], false),
+            vec!["/PID", "1000", "/PID", "1001", "/T"]
+        );
+        assert_eq!(
+            windows_taskkill_pid_args(&[1000, 1001], true),
+            vec!["/PID", "1000", "/PID", "1001", "/T", "/F"]
+        );
+    }
+
+    #[test]
+    fn shutdown_batch_timeout_is_capped_by_remaining_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(20);
+        assert_eq!(windows_remaining_timeout_secs(deadline, start, 10), 10);
+        assert_eq!(
+            windows_remaining_timeout_secs(deadline, start + Duration::from_secs(15), 10),
+            5
+        );
+        assert_eq!(
+            windows_remaining_timeout_secs(deadline, start + Duration::from_secs(20), 10),
+            0
+        );
+        assert_eq!(
+            windows_remaining_timeout_secs(deadline, start + Duration::from_secs(21), 10),
+            0
+        );
+    }
+
+    #[test]
+    fn tasklist_snapshot_requires_success_and_complete_output() {
+        let csv = "\"WorkBuddy.exe\",\"1234\",\"Console\",\"1\",\"50,123 K\"\n";
+        assert_eq!(
+            parse_windows_running_pid_snapshot(csv, true),
+            Some([1234].into_iter().collect())
+        );
+        assert!(parse_windows_running_pid_snapshot(csv, false).is_none());
+        assert!(parse_windows_running_pid_snapshot("", true).is_none());
+        assert!(parse_windows_running_pid_snapshot(
+            "INFO: No tasks are running which match the specified criteria.\n",
+            true
+        )
+        .is_none());
+        assert!(parse_windows_running_pid_snapshot("\"WorkBuddy.exe\",broken\n", true).is_none());
+    }
+
+    #[test]
+    fn wait_process_filter_checks_many_pids_from_one_snapshot() {
+        let pids: Vec<u32> = (1..=1200).collect();
+        let running: HashSet<u32> = [2, 11, 503, 1200].into_iter().collect();
+        assert_eq!(remaining_windows_pids(&pids, &running), vec![2, 11, 503, 1200]);
     }
 
     #[test]
