@@ -646,9 +646,12 @@ fn imported_account_from_root(
         "profile_raw": account_obj,
         "createdAt": now_ms(),
     });
-    // Keep a refresh timestamp only when the source file supplies one; importing is not a refresh.
+    // Keep a source refresh timestamp when available. Otherwise mark the import so
+    // automatic keepalive does not rotate a possibly shared token family immediately.
     if let Some(refreshed_at) = refreshed_at {
         imported["refreshedAt"] = json!(refreshed_at);
+    } else {
+        imported["importedAt"] = json!(now_ms());
     }
     imported["edition"] = json!(edition.key());
     crate::modules::account::sync_credentials_encrypted(&mut imported);
@@ -785,6 +788,10 @@ mod tests {
             assert!(
                 account.get("refreshedAt").is_none(),
                 "import is not a refresh"
+            );
+            assert!(
+                account["importedAt"].as_i64().is_some(),
+                "imports without source refresh times need an automatic refresh guard"
             );
         }
     }

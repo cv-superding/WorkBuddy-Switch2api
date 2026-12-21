@@ -966,6 +966,25 @@ fn should_keepalive(account: &Value, now: i64, keep_days: i64) -> bool {
     if recently_refreshed(account, now) {
         return false;
     }
+    let imported_at = account.get("importedAt").and_then(Value::as_i64);
+    let source_refresh_at = account.get("refreshedAt").and_then(Value::as_i64);
+    // Imported credentials without source refresh metadata may share a rotating token
+    // family with WorkBuddy; defer background refresh until the import guard expires.
+    if source_refresh_at.is_none()
+        && imported_at.is_some_and(|at| {
+            let elapsed = now.saturating_sub(at);
+            elapsed >= 0 && elapsed < MIN_AUTO_REFRESH_INTERVAL_MS
+        })
+    {
+        // Keepalive may proceed when normal request-time refresh would soon be needed.
+        let expiring_soon = account
+            .get("expiresAt")
+            .and_then(Value::as_i64)
+            .is_some_and(|expires_at| expires_at.saturating_sub(now) <= DEFAULT_REFRESH_LEAD_MS);
+        if !expiring_soon {
+            return false;
+        }
+    }
     let exp = account.get("expiresAt").and_then(Value::as_i64);
     get_str(account, "access_token").is_none()
         || keep_days <= 0
@@ -1740,6 +1759,39 @@ mod tests {
 
         let no_timestamp = json!({"expiresAt": now + 86_400_000});
         assert!(!recently_refreshed(&no_timestamp, now), "缺少 refreshedAt 时按旧逻辑尝试");
+    }
+
+    #[test]
+    fn imported_account_without_source_refresh_time_is_deferred_from_auto_refresh() {
+        let now = 1_800_000_000_000i64;
+        let imported = json!({
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "expiresAt": now + 30 * 86_400_000,
+            "importedAt": now - 60_000,
+        });
+        assert!(
+            !should_keepalive(&imported, now, 0),
+            "an import without source refresh time must not immediately rotate a shared token family"
+        );
+        assert!(
+            should_keepalive(
+                &imported,
+                now + MIN_AUTO_REFRESH_INTERVAL_MS + 1,
+                0,
+            ),
+            "the imported credential becomes eligible after the guard interval"
+        );
+        let expiring_soon = json!({
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "expiresAt": now + DEFAULT_REFRESH_LEAD_MS - 1,
+            "importedAt": now - 60_000,
+        });
+        assert!(
+            should_keepalive(&expiring_soon, now, 0),
+            "a credential close to access-token expiry must remain eligible"
+        );
     }
 
     #[test]
