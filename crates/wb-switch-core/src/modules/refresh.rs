@@ -166,10 +166,35 @@ fn needs_refresh(account: &Value, cfg: &Value) -> bool {
         .is_none_or(|expiry| expiry <= now || expiry.saturating_sub(now) < lazy_h.saturating_mul(3_600_000))
 }
 
+/// 这个号是否正被本机 WorkBuddy 客户端登录使用。
+///
+/// 桌面端与反代共享同一份 refresh token 时，**只能由一边轮换**。反代再刷一次，
+/// 客户端手里的 RT 就变成旧值，上游按重用检测吊销整个 family，表现就是
+/// 「切换/管理账号后客户端掉登录」。所以自动刷新必须绕开当前客户端账号。
+fn is_active_client_account_with(account: &Value, active_uid: Option<&str>) -> bool {
+    let Some(uid) = get_str(account, "uid") else {
+        return false;
+    };
+    active_uid.is_some_and(|active| active == uid.as_str())
+}
+
+fn is_active_client_account(account: &Value) -> bool {
+    let edition = edition_of(account);
+    let active = crate::modules::auth_file::active_client_uid_for(edition);
+    is_active_client_account_with(account, active.as_deref())
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
+    if is_active_client_account(&account) {
+        eprintln!(
+            "[refresh] 跳过 WorkBuddy 客户端当前登录的账号 uid={}（避免两边轮换同一个 refresh token）",
+            get_str(&account, "uid").unwrap_or_default()
+        );
+        return account;
+    }
     refresh_account_token_with_reconcile(
         account,
         load_accounts,
@@ -776,6 +801,14 @@ pub async fn run_keepalive_cycle() -> Value {
     let mut results: Vec<Value> = Vec::new();
     for acc in accounts {
         let mut acc = restore_stored_credentials(&acc);
+        if is_active_client_account(&acc) {
+            results.push(json!({
+                "email": crate::modules::account::account_display_name(&acc),
+                "status": "client_active",
+                "reason": "WorkBuddy 客户端正在使用该账号，保活跳过刷新以免客户端掉登录",
+            }));
+            continue;
+        }
         let now = now_ms();
         if !should_keepalive(&acc, now, keep_days) {
             continue;
@@ -831,6 +864,17 @@ pub async fn run_keepalive_cycle() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 客户端当前登录的号必须被自动刷新跳过：两边同时轮换同一个 refresh
+    /// token，后刷的那边会被上游判成重放并吊销整个 family，客户端随即掉登录。
+    #[test]
+    fn active_client_account_is_excluded_from_refresh() {
+        let acc = json!({"uid": "u1"});
+        assert!(is_active_client_account_with(&acc, Some("u1")));
+        assert!(!is_active_client_account_with(&acc, Some("u2")));
+        assert!(!is_active_client_account_with(&acc, None));
+        assert!(!is_active_client_account_with(&json!({}), Some("u1")));
+    }
 
     /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
     #[test]

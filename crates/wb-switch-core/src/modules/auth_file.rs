@@ -94,6 +94,21 @@ fn current_summary_from_auth(auth: &Value) -> Value {
 /// 显示「已设为当前」，只能一直显示「设为当前」（2026-10-02 用户报的 bug）。
 ///
 /// 桌面端（commands.rs）与 webui 端（api.rs）都走这里，口径只定义一份。
+/// 当前 WorkBuddy 客户端正在登录的账号 uid。
+///
+/// 账号区（`account.uid`）始终是明文字段，凭据加密（`$wbEncrypted`）不影响读取。
+/// 反代用它把「桌面端正在使用的号」从账号池里让开：同一个号的 token family
+/// 被两套客户端同时轮换/请求，是切换账号后客户端掉登录的直接原因。
+pub fn active_client_uid_for(edition: Edition) -> Option<String> {
+    let auth = read_auth_file_for(edition)?;
+    auth.get("account")
+        .and_then(|a| a.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
+}
+
 pub fn current_account_summary_for(edition: Edition) -> Option<Value> {
     let auth = read_auth_file_for(edition)?;
     Some(current_summary_from_auth(&auth))

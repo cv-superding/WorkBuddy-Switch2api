@@ -1524,6 +1524,22 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
     ) -> Option<LeaseGuard> {
+        self.pick_excluding(want, model, session, floor, None)
+    }
+
+    /// 同 [`Pool::pick`]，但可排除一个 uid。
+    ///
+    /// 反代用它避开 WorkBuddy 客户端当前登录的号：同一个 token family 同时被
+    /// 客户端和反代使用，任何一边刷新都会让另一边的 refresh token 变成旧值，
+    /// 上游按重用检测吊销后客户端就被踢下线。
+    fn pick_excluding(
+        self: &Arc<Self>,
+        want: Option<Edition>,
+        model: Option<&str>,
+        session: Option<&str>,
+        floor: f64,
+        exclude_uid: Option<&str>,
+    ) -> Option<LeaseGuard> {
         // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
         let balances = if floor > 0.0 {
             Some(crate::modules::credit_usage::remaining_by_account())
@@ -1565,6 +1581,7 @@ impl Pool {
                 });
                 if let Some(edition) = bound_edition {
                     if until > Instant::now()
+                        && Some(uid.as_str()) != exclude_uid
                         && !below_floor(balances.as_ref(), &uid, floor)
                         && self.try_acquire(&uid, edition, want, model)
                     {
@@ -1607,6 +1624,9 @@ impl Pool {
                     continue;
                 }
             };
+            if Some(uid.as_str()) == exclude_uid {
+                continue;
+            }
             if below_floor(balances.as_ref(), &uid, floor) {
                 continue;
             }
@@ -1881,7 +1901,32 @@ async fn take_account(
     session: Option<&str>,
 ) -> Option<(Value, LeaseGuard)> {
     let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
-    let guard = pool.pick(want, model, session, floor)?;
+    // 让开 WorkBuddy 客户端当前登录的号：同一个 token family 被两边同时使用，
+    // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
+    // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
+    let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
+    let mut guard = pool.pick_excluding(want, model, session, floor, active_uid.as_deref());
+    if guard.is_none() {
+        if let Some(active) = active_uid.as_deref() {
+            // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
+            // 会导致客户端掉登录的是「两边同时轮换 refresh token」，这一点已由
+            // refresh_account_token / 保活循环跳过 active 账号来杜绝；这里只共用
+            // access token（官方 AT 在有效期内不会因别处刷新而失效）。
+            // 需要严格隔离时设置 WB_SWITCH_RESERVE_ACTIVE_ACCOUNT=1。
+            if std::env::var_os("WB_SWITCH_RESERVE_ACTIVE_ACCOUNT").is_some() {
+                eprintln!(
+                    "[反代] 唯一可用账号 {active} 正被 WorkBuddy 客户端登录，已按严格隔离策略保留给客户端"
+                );
+            } else {
+                eprintln!(
+                    "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
+                     不会主动刷新它的 refresh token）"
+                );
+                guard = pool.pick_excluding(want, model, session, floor, None);
+            }
+        }
+    }
+    let guard = guard?;
     let uid = guard.uid().to_string();
     let edition = guard.edition();
     let mut acc = load_accounts().into_iter().find(|a| {
@@ -4642,11 +4687,20 @@ async fn chat_completions(
     )
     .await
     else {
+        let active_uid = crate::modules::auth_file::active_client_uid_for(st.edition);
         let message = if st.pool.has_edition(st.edition) {
-            format!(
-                "{}的账号当前都不可用（冷却中，或需要重新登录）",
-                st.edition.label()
-            )
+            match active_uid {
+                Some(uid) => format!(
+                    "{}的账号当前都不可用（冷却中/需重新登录），或唯一可用账号 {uid} 正被 WorkBuddy 客户端登录\
+                     且已开启严格隔离（WB_SWITCH_RESERVE_ACTIVE_ACCOUNT=1）。\
+                     请添加第二个账号，或取消该环境变量以允许共用 access token",
+                    st.edition.label()
+                ),
+                None => format!(
+                    "{}的账号当前都不可用（冷却中，或需要重新登录）",
+                    st.edition.label()
+                ),
+            }
         } else {
             format!("参与轮转的账号里没有{}的号", st.edition.label())
         };
@@ -7092,6 +7146,26 @@ mod tests {
         assert!(!only_intl.has_edition(Edition::Domestic));
         // 不限版本时照常能拿到
         assert_eq!(only_intl.next_uid_of(None, None).as_deref(), Some("u-intl"));
+    }
+
+    #[test]
+    fn pool_pick_excluding_never_returns_the_excluded_uid() {
+        let pool = Arc::new(Pool::new(vec![
+            ("active".to_string(), Edition::Domestic),
+            ("spare".to_string(), Edition::Domestic),
+        ]));
+        for _ in 0..2 {
+            let guard = pool
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+                .expect("应有备用号");
+            assert_eq!(guard.uid(), "spare");
+            drop(guard);
+        }
+        // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
+        let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
+        assert!(only_active
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+            .is_none());
     }
 
     /// 🔴 60004 只冻**模型**：同账号的其他模型仍能被选中，冷却到期后该模型自动回归。
