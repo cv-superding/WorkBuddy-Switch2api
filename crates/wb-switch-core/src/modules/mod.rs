@@ -9,11 +9,14 @@ pub mod codebuddy_cn_ide;
 pub mod config;
 pub mod credit_usage;
 pub mod credits;
+pub mod device_token;
 pub mod edition;
 pub mod export_import;
 #[cfg(target_os = "linux")]
 pub mod linux_keyring;
 pub mod oauth;
+pub mod node_bridge;
+pub mod official;
 pub mod official_usage;
 pub mod process;
 pub mod refresh;

@@ -13,6 +13,7 @@ use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
 use crate::modules::edition::{desktop_user_agent, edition_of, Edition};
+use crate::modules::official;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -370,7 +371,16 @@ where
 /// 头族口径对齐同类项目的真机抓包：WorkBuddy UA、Origin/Referer、
 /// X-Requested-With、X-Auth-Refresh-Source（国内 workbuddy / 国际 plugin）、
 /// X-CodeBuddy-Request、Accept-Language。
-fn refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
+///
+/// 5.13.2 起刷新链路还有两族必带项（见 `agent-harness` 的 `refreshSession()`）：
+/// OTel trace 头族（`traceparent / b3 / X-B3-* / X-Trace-ID`）和桌面端注入的
+/// `X-Device-Token`。官方在 `/auth/token/refresh` 上给设备令牌 3 秒预算，
+/// 超时也会带 `X-Device-Token-Error` 继续刷新；反代此前一个都没有。
+fn refresh_headers(
+    account: &Value,
+    rt: &str,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
     let mut headers = build_auth_headers(account);
     if get_str(account, "access_token").is_none() {
         headers.remove("Authorization");
@@ -398,6 +408,23 @@ fn refresh_headers(account: &Value, rt: &str) -> HashMap<String, String> {
     headers
         .entry("X-Domain".to_string())
         .or_insert_with(|| variant.api_domain().to_string());
+    if variant == Edition::Domestic {
+        match device_token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(token) => {
+                headers.insert("X-Device-Token".to_string(), token.to_string());
+            }
+            None => {
+                // 官方刷新链路的降级：令牌失败也带明确错误码继续刷新。
+                headers.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    for (k, v) in official::trace_headers() {
+        headers.insert(k, v);
+    }
     headers
 }
 
@@ -521,10 +548,17 @@ where
         return account;
     }
 
-    let headers = refresh_headers(&account, &rt);
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
     let variant = edition_of(&account);
+    // 官方刷新前会先取 Turing 设备令牌并挂到 `X-Device-Token`；取不到时官方
+    // 也会降级继续刷新，所以这里失败不阻断。
+    let device_token = if variant == Edition::Domestic {
+        crate::modules::device_token::current().await
+    } else {
+        None
+    };
+    let headers = refresh_headers(&account, &rt, device_token.as_deref());
     let url = format!(
         "{}{}/auth/token/refresh",
         variant.api_endpoint(),
@@ -808,11 +842,10 @@ mod tests {
             "refresh_token": "rt",
             "domain": "www.codebuddy.cn",
         });
-        let h = refresh_headers(&cn, "rt");
-        assert_eq!(
-            h.get("User-Agent").map(String::as_str),
-            Some("WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0")
-        );
+        let h = refresh_headers(&cn, "rt", Some("v3:refresh-token"));
+        let version = crate::modules::edition::desktop_version();
+        let expected_ua = format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0");
+        assert_eq!(h.get("User-Agent").map(String::as_str), Some(expected_ua.as_str()));
         assert_eq!(h.get("X-Auth-Refresh-Source").map(String::as_str), Some("workbuddy"));
         assert_eq!(h.get("X-CodeBuddy-Request").map(String::as_str), Some("1"));
         assert_eq!(h.get("X-Requested-With").map(String::as_str), Some("XMLHttpRequest"));
@@ -820,6 +853,16 @@ mod tests {
         assert_eq!(h.get("X-Domain").map(String::as_str), Some("www.codebuddy.cn"));
         assert_eq!(h.get("Origin").map(String::as_str), Some("https://www.codebuddy.cn"));
         assert_eq!(h.get("Accept-Language").map(String::as_str), Some("zh-CN"));
+        assert_eq!(
+            h.get("X-Device-Token").map(String::as_str),
+            Some("v3:refresh-token")
+        );
+        for key in ["traceparent", "b3", "X-B3-TraceId", "X-B3-SpanId", "X-Trace-ID"] {
+            assert!(
+                h.get(key).map(|v| !v.is_empty()).unwrap_or(false),
+                "刷新链路缺少 trace 头 {key}"
+            );
+        }
 
         let intl = json!({
             "uid": "u2",
@@ -827,7 +870,7 @@ mod tests {
             "access_token": "at",
             "refresh_token": "rt",
         });
-        let h2 = refresh_headers(&intl, "rt");
+        let h2 = refresh_headers(&intl, "rt", None);
         assert_eq!(h2.get("X-Auth-Refresh-Source").map(String::as_str), Some("plugin"));
         assert_eq!(h2.get("X-Domain").map(String::as_str), Some("www.workbuddy.ai"));
         assert_eq!(h2.get("Accept-Language").map(String::as_str), Some("en-US"));

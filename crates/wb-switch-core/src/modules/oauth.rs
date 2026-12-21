@@ -20,7 +20,51 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
-use crate::modules::edition::Edition;
+use crate::modules::edition::{desktop_user_agent, Edition};
+use crate::modules::{device_token, official};
+
+/// 官方桌面端登录/换 token 链路的公共头。
+///
+/// `agent-harness` 的 `fetchAuthState()` / `loopGetToken()` 在未授权阶段固定带
+/// `X-No-Authorization` 等 5 个 `X-No-*` 头 + trace 头族；桌面端主进程还会在
+/// `/auth/token` 轮询上挂 Turing `X-Device-Token`（`device-token.js` 把
+/// `token-issue` 列为设备令牌场景）。反代此前的扫码登录是「裸请求」，签发的
+/// 会话在第一次对话后就会被上游按非官方客户端吊销。
+async fn login_headers(edition: Edition, authorized: bool) -> HashMap<String, String> {
+    let mut h = HashMap::new();
+    h.insert("Accept".to_string(), "application/json".to_string());
+    h.insert("User-Agent".to_string(), desktop_user_agent());
+    h.insert("X-Product".to_string(), "SaaS".to_string());
+    h.insert("X-Domain".to_string(), edition.api_domain().to_string());
+    if edition == Edition::Domestic {
+        match device_token::current().await {
+            Some(token) => {
+                h.insert("X-Device-Token".to_string(), token);
+            }
+            None => {
+                h.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    if !authorized {
+        for key in [
+            "X-No-Authorization",
+            "X-No-User-Id",
+            "X-No-Enterprise-Id",
+            "X-No-Department-Info",
+            "X-No-Tenant-Id",
+        ] {
+            h.insert(key.to_string(), "true".to_string());
+        }
+    }
+    for (k, v) in official::trace_headers() {
+        h.insert(k, v);
+    }
+    h
+}
 
 #[derive(Default)]
 struct OAuthInfo {
@@ -56,7 +100,8 @@ pub async fn oauth_start_for(edition: Edition) -> Result<Value, String> {
         edition.api_prefix(),
         edition.oauth_platform()
     );
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    let headers = login_headers(edition, false).await;
+    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -122,7 +167,8 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         endpoint.api_endpoint(),
         endpoint.api_prefix()
     );
-    let resp = http_request(&url, "GET", None, None).await;
+    let poll_headers = login_headers(endpoint, false).await;
+    let resp = http_request(&url, "GET", None, Some(&poll_headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -144,7 +190,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         endpoint.api_endpoint(),
         endpoint.api_prefix()
     );
-    let mut headers = HashMap::new();
+    let mut headers = login_headers(endpoint, true).await;
     headers.insert(
         "Authorization".to_string(),
         format!("Bearer {access_token}"),

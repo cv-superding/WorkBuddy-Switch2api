@@ -31,7 +31,8 @@ use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 
 use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
-use super::edition::{desktop_user_agent, edition_of, Edition};
+use super::edition::{desktop_user_agent, desktop_version, edition_of, Edition};
+use super::official;
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
 
@@ -2051,30 +2052,58 @@ fn hex_id() -> String {
 /// 组装 chat 出站头族。
 ///
 /// 两档的形态**不能共用**：
-/// - **国内版**：官方桌面端只发 `authorization / user-agent / x-domain / x-product /
-///   x-request-id / x-user-id`（外加 content-type / accept）。多带的 `X-IDE-*` /
-///   `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端
-///   —— 首条请求 200，随后整个会话连同 refresh token 被吊销（issue #11）。
+/// - **国内版**：完整复刻 5.13.2 桌面端内置 `agent-harness` 的
+///   `buildConversationHeaders()` + `runIdentityHeaders()` + OTel trace 头族；
 /// - **国际版**：`X-Conversation-*` 三头是渠道校验的必需项，保持原样。
-fn chat_headers(acc: &Value) -> HashMap<String, String> {
+fn chat_headers(
+    acc: &Value,
+    device_token: Option<&str>,
+    conversation: Option<&str>,
+) -> HashMap<String, String> {
     match edition_of(acc) {
-        Edition::Domestic => domestic_chat_headers(acc),
+        Edition::Domestic => domestic_chat_headers(acc, device_token, conversation),
         Edition::International => international_chat_headers(acc),
     }
 }
 
-/// 国内版：严格对齐官方 WorkBuddy 桌面端真机抓包。
+/// 国内版：与官方桌面端（5.13.2 / agent-cli 2.185.0）逐头对齐。
 ///
-/// 头集合来自 5.8.3 桌面端日志的逐头对照（TraeWorkAssistant#278 / PR #279，
-/// 修复后连续 214 次请求全 200、不再吊销），**不要**再把 `X-IDE-*`、`Origin`、
-/// `Referer`、`X-B3-*` 加回来 —— 每多一个官方不发的头，都是风控的一条判据。
-fn domestic_chat_headers(acc: &Value) -> HashMap<String, String> {
+/// ## 为什么不再用「8 个最小头」
+///
+/// PR #12 曾按 5.8.3 的日志结论只发 `authorization / user-agent / x-domain /
+/// x-product / x-request-id / x-user-id`，理由是「多带 X-IDE-* 会被风控」。
+/// 但 issue #11 的复测证明这条路走不通：**用同一套 8 头直连上游，仍然是第一条
+/// 200、第二条 401**（`www-authenticate: invalid_token / Session has been revoked`）。
+/// 说明问题不是「头太多」，而是「头不像官方客户端」。
+///
+/// 5.13.2 的真实链路是：renderer → CLI daemon（agent-harness）→ 上游。
+/// `buildConversationHeaders()` 每次模型调用都会带：
+///
+/// - `X-Conversation-ID / X-Conversation-Request-ID / X-Conversation-Message-ID`
+/// - `X-Request-ID / X-Root-Request-ID / X-Agent-Intent(craft) /
+///   X-Agent-Type(main) / X-Agent-Runtime(local-agent) / X-Agent-Core(agent-cli) /
+///   X-Agent-Purpose(conversation)`
+/// - `X-IDE-Type / X-IDE-Name / X-IDE-Version`（来自桌面端注入的
+///   `CLIENT_INFO_IDE_TYPE=WorkBuddy`，不是产品配置里的 `platform: CLI`）
+/// - `traceparent / b3 / X-B3-* / X-Trace-ID`
+///
+/// 再叠加 `runIdentityHeaders()` 的 `X-User-Id / X-Userinfo` 和
+/// `privateDataHeader()` 的 `X-Private-Data`，以及桌面端 ACP 在 prompt 前注入的
+/// `X-Device-Token`。这些不是可选装饰 —— 缺任何一族，请求形状都与官方不同。
+fn domestic_chat_headers(
+    acc: &Value,
+    device_token: Option<&str>,
+    conversation: Option<&str>,
+) -> HashMap<String, String> {
     let mut h = HashMap::new();
     let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
     let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
 
     h.insert("Content-Type".into(), "application/json".into());
     h.insert("Accept".into(), "text/event-stream".into());
+    // 官方桌面端显式要求上游不要压缩（SSE 逐块解析）；reqwest 默认会加
+    // gzip，经过网络桥时也会原样转给 Node，这里统一收敛成 identity。
+    h.insert("Accept-Encoding".into(), "identity".into());
     h.insert("User-Agent".into(), desktop_user_agent());
     if !at.is_empty() {
         h.insert("Authorization".into(), format!("Bearer {at}"));
@@ -2087,7 +2116,62 @@ fn domestic_chat_headers(acc: &Value) -> HashMap<String, String> {
     // CLI 域名」的身份错配，是本次批量吊销的判定依据之一。
     h.insert("X-Domain".into(), CN_CHAT_DOMAIN.into());
     h.insert("X-Product".into(), "SaaS".into());
-    h.insert("X-Request-ID".into(), hex_id());
+    h.insert("X-Private-Data".into(), "true".into());
+
+    // 会话头族：官方 `buildConversationHeaders()` 一次模型调用生成一组。
+    // X-Conversation-ID 用的是会话 UUID（raw 抓包里的 session_id），
+    // message / request id 是 32 位十六进制。
+    // 同一段对话（session_key）复用同一个 X-Conversation-ID，只有消息 ID
+    // 逐请求变化。此前每次请求都换 conversation id，等于每一轮都新开一个会话，
+    // 与官方客户端「一个会话一串请求」的形状不同。
+    let conversation_id = conversation
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            use sha1::{Digest, Sha1};
+            let mut digest = Sha1::new();
+            digest.update(key.as_bytes());
+            digest.update(uid.as_bytes());
+            let hash = digest.finalize();
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&hash[..16]);
+            uuid::Uuid::from_bytes(bytes).to_string()
+        })
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let message_id = hex_id();
+    h.insert("X-Conversation-ID".into(), conversation_id.clone());
+    h.insert("X-Conversation-Request-ID".into(), conversation_id.clone());
+    h.insert("X-Root-Request-ID".into(), conversation_id);
+    h.insert("X-Conversation-Message-ID".into(), message_id.clone());
+    h.insert("X-Request-ID".into(), message_id);
+    h.insert("X-Agent-Intent".into(), "craft".into());
+    h.insert("X-Agent-Type".into(), "main".into());
+    h.insert("X-Agent-Runtime".into(), "local-agent".into());
+    h.insert("X-Agent-Core".into(), "agent-cli".into());
+    h.insert("X-Agent-Purpose".into(), "conversation".into());
+
+    // 桌面端通过 CLIENT_INFO_* 注入的身份；产品配置里的 platform 是 CLI，
+    // 那是给纯 CLI 用的，桌面端会话必须报 WorkBuddy。
+    h.insert("X-IDE-Type".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Name".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Version".into(), desktop_version());
+
+    for (k, v) in official::trace_headers() {
+        h.insert(k, v);
+    }
+    if let Some(userinfo) = official::userinfo_header(uid) {
+        h.insert("X-Userinfo".into(), userinfo);
+    }
+    // 官方 `device-token.js` 在取不到令牌时会发 `X-Device-Token-Error`
+    // （chat 场景是 TURING_UNAVAILABLE / TURING_LOOKUP_FAILED），而不是把头
+    // 整个省掉。要么有令牌、要么有明确的失败码，二者必居其一。
+    match device_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(token) => {
+            h.insert("X-Device-Token".into(), token.to_string());
+        }
+        None => {
+            h.insert("X-Device-Token-Error".into(), "TURING_UNAVAILABLE".into());
+        }
+    }
     h
 }
 
@@ -2711,6 +2795,96 @@ fn normalize_output_budget(
     }
 }
 
+/// 国内版：补齐官方 5.13.2 模型请求体里**固定存在**的字段。
+///
+/// 对照 2026-12-21 桌面端真实抓包（`OTEL_LOG_RAW_API_BODIES`），官方每条
+/// conversation 请求都带：
+///
+/// ```json
+/// {"model":"hy4std","temperature":0.9,"max_tokens":64000,
+///  "stream":true,"stream_options":{"include_usage":true},
+///  "reasoning_effort":"high","verbosity":"high",
+///  "extra_vars":{"harnessMetadata":"{...}","initiator":"user","interactionType":"prompt"},
+///  "cache_retention":"long","reasoning_summary":"auto"}
+/// ```
+///
+/// 反代此前只透传客户端发来的字段，于是同一条请求在「字段集合」上就和官方
+/// 不同：缺 `verbosity` / `cache_retention` / `reasoning_summary` / `extra_vars`。
+/// 这些不是上游必需参数，但它们是**请求形状**的一部分，缺了就是非官方客户端。
+fn align_domestic_request_fields(body: &mut Value, model: &str, degraded: &mut Vec<String>) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    // 官方按模型目录的 `temperature` 发；hy4 系是 0.9，DeepSeek 系是 1。
+    // 只对能确认的模型族补，未知模型不乱加参数。
+    if !obj.contains_key("temperature") {
+        if model.starts_with("hy4") {
+            obj.insert("temperature".into(), json!(0.9));
+            degraded.push("temperature-default 0.9".into());
+        } else if model.contains("deepseek") {
+            obj.insert("temperature".into(), json!(1.0));
+            degraded.push("temperature-default 1".into());
+        }
+    }
+    // 第三方客户端的思考字段不在官方请求体里，先翻译再删除：
+    // - ZCode 发 `thinking:{type:"enabled"}` + `reasoning_effort:"max"`
+    // - Qwen 系客户端发 `enable_thinking` / `chat_template_kwargs`
+    // 官方只认 `reasoning_effort`，且模型目录里 deepseek/hy4 只有 `high`。
+    if let Some(thinking) = obj.remove("thinking") {
+        let disabled = thinking
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|t| t == "disabled")
+            .unwrap_or(false);
+        if disabled {
+            obj.insert("reasoning_effort".into(), json!("none"));
+        }
+        degraded.push("thinking-normalized".into());
+    }
+    if let Some(enabled) = obj.remove("enable_thinking") {
+        if enabled.as_bool() == Some(false) {
+            obj.insert("reasoning_effort".into(), json!("none"));
+        }
+        degraded.push("enable-thinking-normalized".into());
+    }
+    obj.remove("chat_template_kwargs");
+    obj.remove("reasoning");
+    if obj.get("reasoning_effort").and_then(Value::as_str) == Some("max") {
+        obj.insert("reasoning_effort".into(), json!("high"));
+        degraded.push("reasoning-effort max->high".into());
+    }
+
+    obj.entry("verbosity".to_string()).or_insert(json!("high"));
+    obj.entry("cache_retention".to_string())
+        .or_insert(json!("long"));
+    let reasoning = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !reasoning.is_empty() && reasoning != "none" {
+        obj.entry("reasoning_summary".to_string())
+            .or_insert(json!("auto"));
+    }
+    if !obj.contains_key("extra_vars") {
+        let context_window_id = uuid::Uuid::new_v4().to_string();
+        let meta = json!({
+            "schemaVersion": 1,
+            "harnessVersion": super::edition::DESKTOP_CLI_VERSION,
+            "stepIndex": 0,
+            "contextWindowId": context_window_id,
+            "agent": { "depth": 0 },
+        });
+        obj.insert(
+            "extra_vars".into(),
+            json!({
+                "harnessMetadata": serde_json::to_string(&meta).unwrap_or_default(),
+                "initiator": "user",
+                "interactionType": "prompt",
+            }),
+        );
+    }
+}
+
 /// 把 OpenAI 入站体改写成上游形态（强制流式、去掉上游不认识的字段）。
 fn build_upstream_body(incoming: &Value, edition: Edition, degraded: &mut Vec<String>) -> Value {
     build_upstream_body_ex(incoming, edition, degraded, false)
@@ -2743,6 +2917,9 @@ fn build_upstream_body_ex(
         sanitize_messages_aggressive(&mut sanitized, degraded);
     }
     ensure_leading_system(edition, &mut sanitized, degraded);
+    if edition == Edition::Domestic {
+        align_domestic_system_prefix(&mut sanitized, &model, degraded);
+    }
     let mut body = json!({
         "model": model,
         "messages": sanitized,
@@ -2799,7 +2976,83 @@ fn build_upstream_body_ex(
     if body.get("stream_options").is_none() {
         body["stream_options"] = json!({"include_usage": true});
     }
+    if edition == Edition::Domestic {
+        align_domestic_request_fields(&mut body, &model, degraded);
+    }
     body
+}
+
+/// 国内版：给系统提示词补上官方固定首行。
+///
+/// 官方 5.13.2 的每条 conversation 请求第一条都是：
+/// `This conversation is powered by <模型展示名>`，随后才是完整的 WorkBuddy
+/// agent 提示词。第三方客户端（ZCode / DSH）的 system 完全不同，首行更是
+/// 直接暴露身份。这里**只补首行、不改客户端正文** —— 既让请求形状与官方
+/// 一致，又保留客户端自己的工具/行为约束。
+fn align_domestic_system_prefix(
+    messages: &mut Value,
+    model: &str,
+    degraded: &mut Vec<String>,
+) {
+    let Some(arr) = messages.as_array_mut() else {
+        return;
+    };
+    let display = if model.starts_with("hy4") {
+        "Hy4".to_string()
+    } else if model.to_ascii_lowercase().contains("deepseek") {
+        "DeepSeek".to_string()
+    } else if model.to_ascii_lowercase().starts_with("glm") {
+        "GLM".to_string()
+    } else if model.to_ascii_lowercase().starts_with("minimax") {
+        "MiniMax".to_string()
+    } else {
+        model.to_string()
+    };
+    let prefix = format!("This conversation is powered by {display}");
+    let already = arr
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .map(|r| r == "system")
+        .and_then(|is_system| {
+            is_system.then(|| {
+                arr.first()
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .map(|c| c.trim_start().starts_with("This conversation is powered by"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if already {
+        return;
+    }
+    if arr
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("system")
+    {
+        if let Some(content) = arr[0].get("content").and_then(Value::as_str) {
+            arr[0]["content"] = json!(format!("{prefix}\n\n{content}"));
+            degraded.push("system-official-prefix".into());
+            return;
+        }
+        if let Some(parts) = arr[0].get_mut("content").and_then(Value::as_array_mut) {
+            if let Some(Value::String(text)) = parts
+                .iter_mut()
+                .map(|part| part.get_mut("text"))
+                .find(|t| t.is_some())
+                .flatten()
+            {
+                *text = format!("{prefix}\n\n{text}");
+                degraded.push("system-official-prefix".into());
+                return;
+            }
+        }
+    }
+    arr.insert(0, json!({ "role": "system", "content": prefix }));
+    degraded.push("system-official-prefix-inserted".into());
 }
 
 /// 国际版上游要求**第一条消息必须是 `system`**，否则整条请求被拦。
@@ -4436,7 +4689,41 @@ async fn chat_completions(
             degraded_summary(&degraded)
         );
     }
+    // 设备令牌：官方桌面端在每次 prompt 前经 ACP 注入 `X-Device-Token`
+    // （见 `main/server.js` 的 `createWorkbuddyAppServerBeforePromptExpertActivation`）。
+    // 取不到时按官方超时降级处理：继续请求，但带 `X-Device-Token-Error`。
+    let device_token = if st.edition == Edition::Domestic {
+        super::device_token::current().await
+    } else {
+        None
+    };
+
+    // 传输层：国内版默认把请求交给 WorkBuddy 自带的 Node 运行时发出，复刻官方
+    // 的 TLS / HTTP 指纹。配置了显式出网代理时退回 reqwest（代理语义保持不变）。
+    let node_bridge = if st.edition == Edition::Domestic
+        && st.cfg.effective_upstream_proxy().is_none()
+    {
+        super::node_bridge::ensure().await
+    } else {
+        None
+    };
+
     // 调试落盘（开关文件控制）：真实客户端报文与我们的复现差在哪，看这个。
+    // 头族一起落盘（Authorization / 设备令牌脱敏），否则「设备令牌到底带没带」
+    // 这种问题只能靠猜。
+    let debug_headers = chat_headers(&acc, device_token.as_deref(), session.as_deref())
+        .into_iter()
+        .map(|(k, v)| {
+            let shown = if k.eq_ignore_ascii_case("authorization") {
+                "Bearer ***".to_string()
+            } else if k.eq_ignore_ascii_case("x-device-token") {
+                format!("{}…(len={})", v.chars().take(8).collect::<String>(), v.len())
+            } else {
+                v
+            };
+            (k, shown)
+        })
+        .collect::<HashMap<_, _>>();
     debug_dump(
         "last-request.json",
         &serde_json::to_string_pretty(&json!({
@@ -4444,6 +4731,8 @@ async fn chat_completions(
             "uid": &uid,
             "model": model,
             "degraded": degraded,
+            "transport": node_bridge.map(|p| format!("node-bridge:127.0.0.1:{p}")).unwrap_or_else(|| "reqwest".to_string()),
+            "headers": debug_headers,
             "body": upstream_body,
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -4464,8 +4753,17 @@ async fn chat_completions(
     let mut self_healed = false;
     let mut send_body = upstream_body.clone();
     let resp = loop {
-        let mut req = client.post(chat_url(&acc));
-        for (k, v) in chat_headers(&acc) {
+        let target_url = chat_url(&acc);
+        let request_url = match node_bridge {
+            Some(port) => format!("http://127.0.0.1:{port}/v2/chat/completions"),
+            None => target_url.clone(),
+        };
+        let mut req = client.post(request_url);
+        if node_bridge.is_some() {
+            // 网络桥把真实目标放在这个头里；它自己会用 Node https 栈出网。
+            req = req.header("X-WB-Target", target_url);
+        }
+        for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
         }
         let r = match req.json(&send_body).send().await {
@@ -5786,7 +6084,7 @@ mod tests {
             "domain": "www.workbuddy.ai",
             "edition": "international"
         });
-        let h = chat_headers(&acc);
+        let h = chat_headers(&acc, None, None);
         for key in [
             "X-Conversation-ID",
             "X-Conversation-Request-ID",
@@ -5802,12 +6100,12 @@ mod tests {
         );
     }
 
-    /// 🔴 国内版 chat 必须严格对齐官方桌面端形态（issue #11）。
+    /// 🔴 国内版 chat 必须对齐 5.13.2 桌面端 agent-harness 的完整头族。
     ///
-    /// 官方 5.8.3 真机抓包只有 `authorization / user-agent / x-domain / x-product /
-    /// x-request-id / x-user-id`（外加 content-type / accept）。多带 `X-IDE-*` /
-    /// `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端：
-    /// 首条请求 200，随后整个会话连同 refresh token 被吊销。
+    /// 这组断言直接对应 `buildConversationHeaders()` + `runIdentityHeaders()`
+    /// + `injectOtelSpanHeaders()`：会话 ID 三件套、Agent 五件套、IDE 三件套、
+    /// trace 五件套、`X-Userinfo`、`X-Private-Data` 一个都不能少。
+    /// issue #11 的复测证明「只发 8 个最小头」并不能避免吊销。
     #[test]
     fn domestic_chat_headers_match_official_desktop_shape() {
         let acc = json!({
@@ -5816,39 +6114,94 @@ mod tests {
             "domain": "www.codebuddy.cn",
             "enterpriseId": "e",
         });
-        let h = chat_headers(&acc);
+        let h = chat_headers(&acc, None, None);
         assert_eq!(h["X-Product"], "SaaS");
         assert_eq!(h["X-Domain"], CN_CHAT_DOMAIN);
         assert_eq!(h["Accept"], "text/event-stream");
+        let version = super::desktop_version();
         assert_eq!(
             h["User-Agent"],
-            "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0")
         );
+        assert_eq!(h["X-IDE-Type"], "WorkBuddy");
+        assert_eq!(h["X-IDE-Name"], "WorkBuddy");
+        assert_eq!(h["X-IDE-Version"], version);
         assert_eq!(h["X-User-Id"], "u");
         assert_eq!(h["Authorization"], "Bearer t");
-        assert!(h.contains_key("X-Request-ID"));
+        assert_eq!(h["X-Private-Data"], "true");
+        assert_eq!(h["X-Agent-Intent"], "craft");
+        assert_eq!(h["X-Agent-Type"], "main");
+        assert_eq!(h["X-Agent-Runtime"], "local-agent");
+        assert_eq!(h["X-Agent-Core"], "agent-cli");
+        assert_eq!(h["X-Agent-Purpose"], "conversation");
+        for key in [
+            "X-Conversation-ID",
+            "X-Conversation-Request-ID",
+            "X-Conversation-Message-ID",
+            "X-Request-ID",
+            "X-Root-Request-ID",
+            "traceparent",
+            "b3",
+            "X-B3-TraceId",
+            "X-B3-SpanId",
+            "X-B3-Sampled",
+            "X-Trace-ID",
+            "X-Userinfo",
+        ] {
+            assert!(
+                h.get(key).map(|v| !v.is_empty()).unwrap_or(false),
+                "{key} 必须存在且非空"
+            );
+        }
+        assert_eq!(h["X-B3-Sampled"], "1");
+        assert!(h["traceparent"].starts_with("00-"));
+        assert!(h["traceparent"].ends_with("-01"));
+        assert!(
+            !h.contains_key("X-Device-Token"),
+            "没有令牌时不应伪造 X-Device-Token"
+        );
+        assert_eq!(
+            h["X-Device-Token-Error"], "TURING_UNAVAILABLE",
+            "取不到令牌时应按官方降级发错误码"
+        );
         for forbidden in [
-            "X-IDE-Type",
-            "X-IDE-Name",
-            "X-IDE-Version",
-            "X-Agent-Purpose",
             "Origin",
             "Referer",
             "X-Requested-With",
             "X-CodeBuddy-Request",
-            "X-Conversation-ID",
-            "X-Conversation-Request-ID",
-            "X-Conversation-Message-ID",
-            "X-B3-TraceId",
             "X-Enterprise-Id",
             "X-No-Enterprise-Id",
+            "X-Machine-ID",
         ] {
             assert!(
                 !h.contains_key(forbidden),
-                "国内版不应发送官方桌面端不发的头：{forbidden}"
+                "国内版 chat 不应发送该头：{forbidden}"
             );
         }
-        assert_eq!(h.len(), 8, "国内版应保持官方精简头集合: {h:?}");
+    }
+
+    /// 同一会话（session_key）必须复用同一个 X-Conversation-ID，只有消息 ID
+    /// 逐请求变化 —— 官方是「一个会话一串请求」，不是每轮新开会话。
+    #[test]
+    fn domestic_chat_headers_keep_conversation_id_stable_per_session() {
+        let acc = json!({"access_token": "t", "uid": "u"});
+        let a = chat_headers(&acc, None, Some("session-a"));
+        let b = chat_headers(&acc, None, Some("session-a"));
+        let c = chat_headers(&acc, None, Some("session-b"));
+        assert_eq!(a["X-Conversation-ID"], b["X-Conversation-ID"]);
+        assert_ne!(a["X-Conversation-ID"], c["X-Conversation-ID"]);
+        assert_ne!(a["X-Request-ID"], b["X-Request-ID"]);
+    }
+
+    #[test]
+    fn domestic_chat_headers_attach_device_token_when_available() {
+        let acc = json!({"access_token": "t", "uid": "u"});
+        let h = chat_headers(&acc, Some("v3:test-token"), None);
+        assert_eq!(h["X-Device-Token"], "v3:test-token");
+        // 空白令牌视为没有令牌，不能把空头发给上游。
+        let h = chat_headers(&acc, Some("   "), None);
+        assert!(!h.contains_key("X-Device-Token"));
+        assert_eq!(h["X-Device-Token-Error"], "TURING_UNAVAILABLE");
     }
 
     /// 国内版 chat host 必须是官方桌面端的 `www.workbuddy.cn`；
@@ -6998,7 +7351,14 @@ mod tests {
         let sys = out["messages"][0]["content"].as_str().unwrap();
         // persona 里「You are … powered by …」本身是 11128 指纹，必须中性化；
         // 其余行为段落该摘的摘、该留的留。
-        assert!(sys.starts_with("You are a helpful AI assistant."), "身份句应中性化: {sys}");
+        assert!(
+            sys.starts_with("This conversation is powered by"),
+            "应先补官方首行: {sys}"
+        );
+        assert!(
+            sys.contains("You are a helpful AI assistant."),
+            "身份句应中性化: {sys}"
+        );
         assert!(!sys.contains("Use the read tool"), "read 工具指导要摘掉: {sys}");
         assert!(!sys.contains("apply_patch"), "apply_patch 指导要摘掉: {sys}");
         assert!(!sys.contains("glob tool"), "glob 指导要摘掉: {sys}");
@@ -7040,17 +7400,20 @@ mod tests {
         assert_eq!(body["model"], "glm-5.3-flash");
         assert_eq!(body["stream"], true);
         assert_eq!(body["temperature"], 0.3);
-        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
-        assert!(body["messages"][0]["content"][0]["text"]
+        // 国内版现在会先补一条官方 system 首行，用户消息顺延到 [1]。
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "text");
+        assert!(body["messages"][1]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("f_123"));
     }
 
-    /// 思考强度类字段必须原样透传 —— 以前被整段丢掉，表现为「客户端调了推理等级、
-    /// 上游毫无反应」。同时确认：客户端没发时反代**不臆造**任何思考字段。
+    /// 思考字段：客户端没发时反代**不臆造** reasoning_effort；发了第三方拼写
+    /// （`thinking` / `enable_thinking` / `chat_template_kwargs`）时，国内版要把
+    /// 它翻译成官方唯一认识的 `reasoning_effort` 后删除原字段。
     #[test]
-    fn upstream_body_passes_through_reasoning_fields() {
+    fn upstream_body_normalizes_reasoning_fields_for_domestic() {
         let base = json!({
             "model": "deepseek-v4-pro",
             "messages": [{ "role": "user", "content": "hi" }]
@@ -7065,17 +7428,53 @@ mod tests {
 
         let incoming = json!({
             "model": "deepseek-v4-pro",
-            "reasoning_effort": "high",
+            "reasoning_effort": "max",
             "thinking": { "type": "enabled" },
             "enable_thinking": true,
             "chat_template_kwargs": { "enable_thinking": true },
             "messages": [{ "role": "user", "content": "hi" }]
         });
-        let body = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
+        let mut degraded = Vec::new();
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        // 官方目录里 deepseek 只有 high，`max` 不是官方取值。
         assert_eq!(body["reasoning_effort"], "high");
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["enable_thinking"], true);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body.get("thinking").is_none(), "国内版不应发 thinking");
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "国内版不应发 enable_thinking"
+        );
+        assert!(
+            body.get("chat_template_kwargs").is_none(),
+            "国内版不应发 chat_template_kwargs"
+        );
+        assert_eq!(body["reasoning_summary"], "auto");
+        assert_eq!(body["verbosity"], "high");
+        assert_eq!(body["cache_retention"], "long");
+        assert!(body["extra_vars"]["harnessMetadata"].is_string());
+        assert_eq!(body["extra_vars"]["initiator"], "user");
+        assert_eq!(body["extra_vars"]["interactionType"], "prompt");
+        assert!(degraded.iter().any(|d| d.contains("max->high")));
+
+        // 国际版保持原样透传（那边没有这套形状约束）。
+        let intl = build_upstream_body(&incoming, Edition::International, &mut Vec::new());
+        assert_eq!(intl["thinking"]["type"], "enabled");
+        assert_eq!(intl["enable_thinking"], true);
+        assert_eq!(intl["chat_template_kwargs"]["enable_thinking"], true);
+    }
+
+    /// `thinking:{type:"disabled"}` 要翻译成 `reasoning_effort:"none"`，
+    /// 而不是删掉字段后让上游按默认（high）思考。
+    #[test]
+    fn upstream_body_maps_disabled_thinking_to_none() {
+        let incoming = json!({
+            "model": "deepseek-v4-pro",
+            "thinking": { "type": "disabled" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("reasoning_summary").is_none());
     }
 
     /// 国际版必须给「首条不是 system」的请求补一条 —— 不补会被上游整个拦掉
@@ -7106,10 +7505,15 @@ mod tests {
         assert_eq!(body2["messages"].as_array().unwrap().len(), 2, "不该重复插");
         assert_eq!(body2["messages"][0]["content"], "s", "原有的 system 要保留");
 
-        // 国内版：一行都不许改
+        // 国内版：补官方 system 首行，用户消息内容不动。
         let dom = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
-        assert_eq!(dom["messages"][0]["role"], "user");
-        assert_eq!(dom["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(dom["messages"][0]["role"], "system");
+        assert!(dom["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("This conversation is powered by"));
+        assert_eq!(dom["messages"][1]["role"], "user");
+        assert_eq!(dom["messages"].as_array().unwrap().len(), 2);
     }
 
     /// 上游 `data.agents[].models[]` 形态。
