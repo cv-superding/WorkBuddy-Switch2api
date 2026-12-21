@@ -840,6 +840,56 @@ export default function ApiProxyPage({
         </CardContent>
       </Card>
 
+      <section className="mt-4" aria-labelledby={`proxy-client-settings-${edition}`}>
+        <Card className="min-w-0 rounded-xl shadow-none">
+          <CardContent className="p-4 sm:p-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0">
+                <h2 id={`proxy-client-settings-${edition}`} className="text-sm font-semibold">
+                  {t("客户端连接参数")}
+                </h2>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  {t("复制本页当前编辑值；API Key 会以明文写入剪贴板。未保存的监听地址需要先保存反代后才能连接。")}
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                disabled={busy || !ep?.listen.trim()}
+                onClick={() => {
+                  if (!ep) return;
+                  void copyText(JSON.stringify({
+                    base_url: `http://${ep.listen.trim()}/v1`,
+                    api_key: ep.api_key,
+                  }, null, 2), `connection-${edition}`);
+                }}
+              >
+                {copied === `connection-${edition}` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                {copied === `connection-${edition}` ? t("已复制") : t("复制连接参数")}
+              </Button>
+            </div>
+
+            {ep ? (
+              <div className="mt-3 grid gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs sm:grid-cols-2">
+                <div className="min-w-0">
+                  <span className="mr-2 text-muted-foreground">base_url</span>
+                  <code className="break-all">http://{ep.listen.trim()}/v1</code>
+                </div>
+                <div>
+                  <span className="mr-2 text-muted-foreground">api_key</span>
+                  <span>{ep.api_key ? t("已设置（复制时包含）") : t("未设置")}</span>
+                </div>
+              </div>
+            ) : null}
+
+            <p className="mt-3 text-xs leading-5 text-muted-foreground">
+              {t("此操作仅复制连接参数，不会修改客户端文件。当前仓库未验证 WorkBuddy、WorkBuddy AI 或 CodeBuddy 的反代配置路径与字段，因此不会猜测或自动导入；请只在目标客户端官方文档明确支持自定义 API 基址和密钥时手动粘贴。此设置不伪装客户端身份，也不保证账号不会被风控或封禁。")}
+            </p>
+          </CardContent>
+        </Card>
+      </section>
+
       <section className="mt-8" aria-labelledby="proxy-usage-title">
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>

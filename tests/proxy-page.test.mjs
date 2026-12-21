@@ -112,3 +112,25 @@ test("saved-but-not-applied outcome is visible and never produces an unqualified
   await save(f); f.render(); assert.match(text(f.tree), /bind failed/);
   assert.equal(f.messages.some((m) => m.kind === "success"), false);
 });
+
+for (const { edition, listen, apiKey } of [
+  { edition: "domestic", listen: "127.0.0.1:7863", apiKey: "own-domestic-key" },
+  { edition: "international", listen: "127.0.0.1:7864", apiKey: "own-international-key" },
+]) {
+  test(`${edition}: copying connection details maps only this edition and never writes client config`, async (t) => {
+    const cfg = config();
+    cfg[edition] = endpoint({ enabled: true, listen, api_key: apiKey });
+    const f = await loadProxyPage(t, { getProxyConfig: async () => cfg }, edition);
+    button(f.tree, "复制连接参数").props.onClick();
+    await settle();
+
+    assert.deepEqual(JSON.parse(f.clipboardWrites[0]), {
+      base_url: `http://${listen}/v1`,
+      api_key: apiKey,
+    });
+    assert.equal(calls(f, "saveProxyConfig").length, 0);
+    assert.equal(calls(f, "saveProxyEditionConfig").length, 0);
+    assert.match(text(f.tree), /不会修改客户端文件/);
+    assert.match(text(f.tree), /不会猜测或自动导入/);
+  });
+}

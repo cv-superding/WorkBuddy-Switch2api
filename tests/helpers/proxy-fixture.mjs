@@ -33,10 +33,12 @@ function globals(t, values) {
   }
 }
 
-export async function loadProxyPage(t, overrides = {}) {
+export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
+  const clipboardWrites = [];
   globals(t, {
     fetch: () => { throw new Error("No network in proxy page tests"); },
     window: { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1 },
+    navigator: { clipboard: { writeText: async (value) => clipboardWrites.push(value) } },
   });
   const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels"];
   const modules = new Map([
@@ -80,7 +82,7 @@ export async function loadProxyPage(t, overrides = {}) {
       },
     }],
   });
-  const fixture = { ...loaded.module };
+  const fixture = { ...loaded.module, clipboardWrites };
   Object.assign(fixture.api.handlers, {
     getProxyConfig: async () => config(), getProxyStatus: async () => structuredClone(status),
     getProxyUsage: async () => structuredClone(usage),
@@ -91,7 +93,7 @@ export async function loadProxyPage(t, overrides = {}) {
     ...overrides,
   });
   fixture.hooks.setLocation({ search: "?tab=domestic" });
-  fixture.driver = fixture.hooks.createHookDriver(() => fixture.Page({ edition: "domestic" }));
+  fixture.driver = fixture.hooks.createHookDriver(() => fixture.Page({ edition }));
   const children = new Map();
   const expand = (node, path = "root") => {
     if (!node || typeof node !== "object") return node;
