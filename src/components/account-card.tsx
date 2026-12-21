@@ -250,6 +250,7 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
 export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const name = account.nickname || account.uid || t("未命名账号");
+  const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
   const avatarClass = avatarTone(name);
   const resources = creditResources(credit);
@@ -262,11 +263,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
 
   const statusChips = (
     <>
-      {isInternational(account) && (
-        <Badge variant="warning" className={chipClass}>
-          {t("国际版")}
-        </Badge>
-      )}
+      <Badge variant={isInternational(account) ? "warning" : "secondary"} className={chipClass}>
+        {isInternational(account) ? t("国际版") : t("国内版")}
+      </Badge>
       {(account.group === "desktop" || account.group === "proxy") && (
         <Badge
           variant="secondary"
@@ -387,23 +386,23 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
                       </span>
                     </span>
                   </TooltipTrigger>
-                  <TooltipContent side="top">{t("WorkBuddy 当前账号")}</TooltipContent>
+                  <TooltipContent side="top">{t("{p0} 当前账号", { p0: workbuddyProduct })}</TooltipContent>
                 </Tooltip>
               ) : demoModeEnabled ? (
                 <DemoAction>
-                  <Button variant="outline" size="icon" className="size-7 rounded-lg" aria-label={t("设为 WorkBuddy 当前账号")}>
+                  <Button variant="outline" size="icon" className="size-7 rounded-lg" aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                     <WorkBuddyMark size={15} />
                   </Button>
                 </DemoAction>
               ) : (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Button variant="outline" size="icon" className="size-7 rounded-lg" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 WorkBuddy 当前账号")}>
+                    <Button variant="outline" size="icon" className="size-7 rounded-lg" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                       <WorkBuddyMark size={15} />
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="space-y-0.5">
-                    <div>{t("设为 WorkBuddy 当前账号（会重启 WorkBuddy）")}</div>
+                    <div>{t("切换后将重启 {p0}", { p0: workbuddyProduct })}</div>
                     <div className="text-muted-foreground">
                       上次设为当前：{formatSwitchedAt(account.lastSwitchedAt)}
                     </div>
@@ -531,14 +530,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         <footer className="flex flex-wrap items-center gap-2.5 border-t px-5 py-2.5">
           {workbuddyActive ? <ProductCurrentState product="workbuddy" compact /> : demoModeEnabled ? (
             <DemoAction>
-              <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" aria-label={t("设为 WorkBuddy 当前账号")}>
+              <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                 <WorkBuddyMark size={18} /><span>{t("设为当前")}</span>
               </Button>
             </DemoAction>
           ) : (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 WorkBuddy 当前账号")}>
+                <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                   <WorkBuddyMark size={18} /><span>{t("设为当前")}</span>
                 </Button>
               </TooltipTrigger>

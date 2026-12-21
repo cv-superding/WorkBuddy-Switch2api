@@ -34,8 +34,14 @@ async function setup(t, accounts, appStatus) {
       const workbuddy = Children.toArray(summary.props.children)[0];
       const label = elements(workbuddy, (node) => typeof node.props.title === "string")[0];
       assert.ok(label, "render the WorkBuddy current-account label");
+      const productLabel = elements(summary, (node) => node.type === "dt")[0];
+      assert.ok(productLabel, "render the selected WorkBuddy edition");
+      const productName = Children.toArray(productLabel.props.children)
+        .flatMap((child) => isValidElement(child) ? Children.toArray(child.props.children) : [child])
+        .find((child) => typeof child === "string");
       return {
         name: label.props.children,
+        productName,
         cards: elements(tree, (node) => node.props.account && typeof node.props.workbuddyActive === "boolean")
           .map(({ props }) => ({ id: props.account.id, active: props.workbuddyActive })),
       };
@@ -73,6 +79,12 @@ test("both labels recover saved display fields when encrypted client fields were
     [account("saved", "u1", { nickname: "Saved plaintext" })],
     status(current("u1")),
     "Saved plaintext");
+});
+
+test("the product summary distinguishes the selected domestic and international client", async (t) => {
+  const view = await setup(t, [], status(current("cn-uid"), current("ai-uid")));
+  assert.equal(view.page("domestic").productName, "WorkBuddy · 国内版");
+  assert.equal(view.page("international").productName, "WorkBuddy AI · 国际版");
 });
 
 test("the page isolates same-UID display names and current badges by edition", async (t) => {

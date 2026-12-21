@@ -155,6 +155,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         copySessionIds: copySessions ? [...selected] : undefined,
       });
       const nickname = account.nickname || account.email || account.uid || t("该账号");
+      const targetEdition = isIntlAccount ? t("国际版") : t("国内版");
+      const targetProduct = isIntlAccount ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
       const parts: string[] = [];
       const shared = res.sessionShare?.shared;
       if (typeof shared === "number" && shared > 0) {
@@ -180,8 +182,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         if (missing > 0) parts.push(t("{p0} 个附件在本地找不到", { p0: (missing) }));
       }
       if (res.backup) parts.push(t("备份: {p0}", { p0: (res.backup) }));
-      toast.success(t("已切换至「{p0}」", { p0: (nickname) }), {
-        description: parts.length ? parts.join("；") : t("WorkBuddy 已重启为目标账号。"),
+      toast.success(t("已切换至{p0}账号「{p1}」", { p0: targetEdition, p1: nickname }), {
+        description: parts.length ? parts.join("；") : t("{p0} 已重启为目标账号。", { p0: targetProduct }),
       });
       if (mounted.current && version === sessionEpoch.current) onOpenChange(false);
       onDone?.();
@@ -268,10 +270,16 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         className="flex max-h-[min(90vh,calc(100vh-2rem))] min-w-0 flex-col overflow-hidden"
       >
         <DialogHeader className="shrink-0">
-          <DialogTitle>切换到「{account?.nickname || account?.email || account?.uid || t("该账号")}」</DialogTitle>
+          <DialogTitle>
+            {t("切换到{p0}账号「{p1}」", {
+              p0: isIntlAccount ? t("国际版") : t("国内版"),
+              p1: account?.nickname || account?.email || account?.uid || t("该账号"),
+            })}
+          </DialogTitle>
           <DialogDescription>
-            切换会关闭并重启 {isIntlAccount ? "WorkBuddy AI" : "WorkBuddy"}，认证文件将写入目标账号。
-            会话共享 / 复制作用于{isIntlAccount ? t("国际版") : t("国内版")}自己的会话库。
+            {t("切换会关闭并重启 {p0}，认证文件将写入目标账号。会话共享 / 复制只作用于该版本自己的会话库。", {
+              p0: isIntlAccount ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）"),
+            })}
           </DialogDescription>
         </DialogHeader>
 

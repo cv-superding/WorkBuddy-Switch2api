@@ -182,6 +182,23 @@ test("an older switch session list cannot replace the newly selected edition's s
   assert.deepEqual(elements(f.view.render(), (node) => node.type.name === "SessionPickRow").map((node) => node.props.session.id), ["intl-session"]);
 });
 
+test("switching an international account requests the international client edition", async (t) => {
+  const f = await switchSetup(t);
+  f.view.render({ account: account("ai-account", "international") });
+  f.sessions[1].resolve({ sessions: [], current: "ai-account" });
+  await settle();
+
+  let submitted;
+  f.mockApi("switchAccount", async (args) => {
+    submitted = args;
+    return { ok: true };
+  });
+  await button(f.view.render(), "确认切换").props.onClick();
+
+  assert.equal(submitted?.accountId, "ai-account");
+  assert.equal(submitted?.edition, "international");
+});
+
 test("busy switch rejects escape/outside close and duplicate submits even through stale handlers", async (t) => {
   const f = await switchSetup(t);
   f.sessions[0].resolve({ sessions: [], current: "source" }); await settle();

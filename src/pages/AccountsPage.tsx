@@ -676,10 +676,18 @@ export default function AccountsPage() {
     ? codebuddyCnIde.activeAccountName || t("未检测到")
     : t("未安装");
   const codebuddyUsesSettingsEnv = codebuddyCli?.authMode === "settings-env";
+  const edition = editionLabel(editionTab);
   const products = [
     {
-      name: "WorkBuddy", Mark: WorkBuddyMark, account: workbuddyCurrentName,
-      active: status?.running, state: status?.running ? t("运行中") : t("未运行"),
+      name: editionTab === "international"
+        ? `WorkBuddy AI · ${edition}`
+        : `WorkBuddy · ${edition}`,
+      Mark: WorkBuddyMark,
+      account: workbuddyCurrentName,
+      active: editionTab === "international" ? Boolean(status?.currentInternational) : status?.running,
+      state: editionTab === "international"
+        ? status?.currentInternational ? t("已登录") : t("未登录")
+        : status?.running ? t("运行中") : t("未运行"),
     },
     {
       name: "CodeBuddy IDE", Mark: CodeBuddyCnIdeMark, account: cnIdeCurrentName,
@@ -692,7 +700,6 @@ export default function AccountsPage() {
       state: codebuddyCli?.migrationRequired ? t("需升级") : codebuddyCli?.configured ? t("已接入") : t("未接入"),
     },
   ];
-  const edition = editionLabel(editionTab);
   return (
     <div className="mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3 md:mb-5">
