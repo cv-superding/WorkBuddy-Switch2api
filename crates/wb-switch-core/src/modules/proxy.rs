@@ -3054,33 +3054,14 @@ fn align_domestic_system_prefix(
         model.to_string()
     };
     let prefix = format!("This conversation is powered by {display}");
-    let already = arr
-        .first()
-        .and_then(|m| m.get("role"))
-        .and_then(Value::as_str)
-        .map(|r| r == "system")
-        .and_then(|is_system| {
-            is_system.then(|| {
-                arr.first()
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .map(|c| c.trim_start().starts_with("This conversation is powered by"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
-    if already {
-        return;
-    }
     if arr
         .first()
         .and_then(|m| m.get("role"))
         .and_then(Value::as_str)
         == Some("system")
     {
-        if let Some(content) = arr[0].get("content").and_then(Value::as_str) {
-            arr[0]["content"] = json!(format!("{prefix}\n\n{content}"));
-            degraded.push("system-official-prefix".into());
+        if let Some(Value::String(content)) = arr[0].get_mut("content") {
+            apply_official_prefix(content, &prefix, degraded);
             return;
         }
         if let Some(parts) = arr[0].get_mut("content").and_then(Value::as_array_mut) {
@@ -3090,14 +3071,38 @@ fn align_domestic_system_prefix(
                 .find(|t| t.is_some())
                 .flatten()
             {
-                *text = format!("{prefix}\n\n{text}");
-                degraded.push("system-official-prefix".into());
+                apply_official_prefix(text, &prefix, degraded);
                 return;
             }
         }
     }
     arr.insert(0, json!({ "role": "system", "content": prefix }));
     degraded.push("system-official-prefix-inserted".into());
+}
+
+/// 把首条的固定首行对齐成官方展示名。
+///
+/// 为什么不能只看「是否以 This conversation is powered by 开头」：WorkBuddy
+/// 用自定义模型时会把**模型显示名**写进这一行（例如 `WB Switch 网关`），
+/// 而官方同一个模型发的是 `Hy4`。首行是上游最容易识别的渠道指纹之一，
+/// 必须按目标模型改写，而不是原样放行。
+fn apply_official_prefix(content: &mut String, prefix: &str, degraded: &mut Vec<String>) {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("This conversation is powered by") {
+        *content = format!("{prefix}\n\n{content}");
+        degraded.push("system-official-prefix".into());
+        return;
+    }
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    if first.trim_end() == prefix {
+        return;
+    }
+    *content = if rest.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}\n{rest}")
+    };
+    degraded.push("system-official-prefix-rewritten".into());
 }
 
 /// 国际版上游要求**第一条消息必须是 `system`**，否则整条请求被拦。
@@ -7588,6 +7593,66 @@ mod tests {
             .starts_with("This conversation is powered by"));
         assert_eq!(dom["messages"][1]["role"], "user");
         assert_eq!(dom["messages"].as_array().unwrap().len(), 2);
+    }
+
+    /// WorkBuddy 用自定义模型时会把显示名（`WB Switch 网关`）写进官方固定
+    /// 首行；上游只认 `Hy4`，必须改写首行、保留正文。
+    #[test]
+    fn domestic_rewrites_custom_model_display_prefix() {
+        let incoming = json!({
+            "model": "hy4std",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "This conversation is powered by WB Switch 网关\n\nYour main goal is to follow the USER's instructions."
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let mut degraded = Vec::new();
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "This conversation is powered by Hy4\n\nYour main goal is to follow the USER's instructions."
+        );
+        assert!(degraded.contains(&"system-official-prefix-rewritten".to_string()));
+
+        // 数组形态的 system content 也要改首块。
+        let parts = json!({
+            "model": "hy4std",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [
+                        { "type": "text", "text": "This conversation is powered by WB Switch 网关\n\nbody" }
+                    ]
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let body = build_upstream_body(&parts, Edition::Domestic, &mut Vec::new());
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "This conversation is powered by Hy4\n\nbody"
+        );
+
+        // 已经是官方首行时不动、也不留降级痕迹。
+        let exact = json!({
+            "model": "hy4std",
+            "messages": [
+                { "role": "system", "content": "This conversation is powered by Hy4\n\nbody" },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let mut exact_degraded = Vec::new();
+        let body = build_upstream_body(&exact, Edition::Domestic, &mut exact_degraded);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "This conversation is powered by Hy4\n\nbody"
+        );
+        assert!(!exact_degraded
+            .iter()
+            .any(|d| d.starts_with("system-official-prefix")));
     }
 
     /// 上游 `data.agents[].models[]` 形态。
