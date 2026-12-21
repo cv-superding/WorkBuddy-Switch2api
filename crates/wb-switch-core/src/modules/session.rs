@@ -22,14 +22,16 @@
 //!
 //! 所以路径全部按 `Edition` 取，映射库走目录探测（见 `edge_sync_db_path_for`）。
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::modules::auth_file;
-use crate::modules::config::{backup_dir, now_ms, now_secs, utc_iso};
+use crate::modules::config::{atomic_write, backup_dir, now_ms, now_secs, store_dir, utc_iso};
 use crate::modules::edition::Edition;
+
+static SESSION_COPY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 打开数据库并设置 busy_timeout（对照 Python `sqlite3.connect(timeout=5)`）。
 fn open_db(path: &Path, read_only: bool) -> Option<Connection> {
@@ -373,11 +375,6 @@ fn data_dir_of(db: &Path) -> &Path {
     db.parent().unwrap_or_else(|| Path::new("."))
 }
 
-/// 在指定档位的 `projects/{workspace}/{cid}.jsonl` 定位会话正文。
-fn find_project_jsonl_for(edition: Edition, cid: &str) -> Option<PathBuf> {
-    find_project_jsonl_in(&edition.projects_dir(), cid)
-}
-
 /// 在 `projects/{workspace}/{cid}.jsonl` 里定位会话正文（可传入目录，便于单测）。
 fn find_project_jsonl_in(projects: &Path, cid: &str) -> Option<PathBuf> {
     if !projects.is_dir() {
@@ -399,9 +396,7 @@ fn find_project_jsonl_in(projects: &Path, cid: &str) -> Option<PathBuf> {
     None
 }
 
-/// 备份指定档位的 workbuddy.db（含 -wal/-shm），返回主库备份路径。
-fn backup_workbuddy_db_for(edition: Edition, backup_root: &Path) -> Option<PathBuf> {
-    let db = workbuddy_db_path_for(edition);
+fn backup_workbuddy_db_in(db: &Path, backup_root: &Path) -> Option<PathBuf> {
     if !db.is_file() {
         return None;
     }
@@ -424,37 +419,59 @@ pub fn copy_session_to_user(
     copy_session_to_user_for(Edition::Domestic, cid, source_uid, target_uid)
 }
 
-/// 把 source_uid 的一个会话复制为 target_uid 的新会话（路径 B：生成新 id）。
+/// 把 source_uid 的一个会话复制为 target_uid 的新会话（路径 B：生成稳定的新 id）。
 ///
-/// 全部按「新 id」复制一份给目标账号，源账号数据完全不动。
-/// 新 id 必须用带连字符的 UUID 格式（`Uuid::new_v4().to_string()`），与官方一致；
-/// 32 位无连字符形式会导致 WorkBuddy 无法识别新会话。
+/// 复制身份绑定到源档位、源会话和账号对。同一复制重试会复用相同的 UUID，
+/// 不会因为每次随机生成新 id 而不断追加会话。源账号数据完全不动。
 pub fn copy_session_to_user_for(
     edition: Edition,
     cid: &str,
     source_uid: &str,
     target_uid: &str,
 ) -> Result<Value, String> {
-    let new_cid = uuid::Uuid::new_v4().to_string();
-    let db = workbuddy_db_path_for(edition);
-    if let Some(conn) = open_db(&db, true) {
-        // 源会话可能是「已共享」的（user_id 为空），所以不能只按 user_id 精确匹配
-        let cwd: Option<String> = conn
-            .query_row(
-                &format!("SELECT cwd FROM sessions WHERE {SQL_SOURCE_MATCH}"),
-                rusqlite::params![cid, source_uid],
-                |r| r.get(0),
-            )
-            .ok();
-        if cwd.as_deref().is_some_and(is_claw_workspace) {
-            return Err("Claw 工作区绑定当前账号渠道，不支持复制".into());
-        }
-    }
+    copy_session_to_user_in(
+        edition,
+        cid,
+        source_uid,
+        target_uid,
+        &edition.data_dir(),
+        &edge_sync_db_path_for(edition),
+        &backup_dir(),
+        &store_dir().join("session-copy-links.json"),
+    )
+}
 
+/// Copy implementation with explicit roots so regression tests use only synthetic databases.
+fn copy_session_to_user_in(
+    edition: Edition,
+    cid: &str,
+    source_uid: &str,
+    target_uid: &str,
+    data_dir: &Path,
+    edge_db: &Path,
+    backup_root_dir: &Path,
+    copy_links_path: &Path,
+) -> Result<Value, String> {
+    let _guard = SESSION_COPY_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let db = data_dir.join("workbuddy.db");
+    let source_cwd = session_copy_source_cwd(&db, cid, source_uid)?;
+    if source_cwd.as_deref().is_some_and(is_claw_workspace) {
+        return Err("Claw 工作区绑定当前账号渠道，不支持复制".into());
+    }
+    let (root_cid, new_cid, link_created) = resolve_session_copy_identity(
+        edition,
+        cid,
+        source_uid,
+        target_uid,
+        copy_links_path,
+    )?;
+    if new_cid == root_cid || session_id_exists(&db, &new_cid) {
+        return Ok(json!({ "id": cid, "newId": new_cid, "alreadyCopied": true }));
+    }
     // 1) 复制正文 jsonl：{projects}/{ws}/{cid}.jsonl → {projects}/{ws}/{new_cid}.jsonl
     let mut jsonl_copied = false;
     let mut project_dir: Option<PathBuf> = None;
-    if let Some(src_jsonl) = find_project_jsonl_for(edition, cid) {
+    if let Some(src_jsonl) = find_project_jsonl_in(&data_dir.join("projects"), cid) {
         project_dir = src_jsonl.parent().map(|p| p.to_path_buf());
         let dst_jsonl = src_jsonl.with_file_name(format!("{new_cid}.jsonl"));
         if let Ok(text) = std::fs::read_to_string(&src_jsonl) {
@@ -467,29 +484,57 @@ pub fn copy_session_to_user_for(
 
     // 2) 附属数据：工具输出外溢目录 / 产物索引 / 历史任务 / 文件改动历史。
     //
-    // 🔴 这些数据全都**按会话 id 命名**。只搬正文的话，新会话指向的是一片空白 ——
-    // 目标账号能看到对话，但工具输出、产物索引、任务历史全丢。
-    //
-    // 附件**不用搬**：`blobs/` 是内容寻址的全局仓库（`blobs/{sha256 前两位}/{sha256}`），
-    // 不分账号，新会话引用同样的哈希、文件本来就在原地（详见 transfer 里的注释）。
-    let side = crate::modules::transfer::copy_session_side_data(
-        edition,
+    // 这些数据全都按会话 id 命名。附件是内容寻址的全局仓库，不分账号，留在原处。
+    let side = crate::modules::transfer::copy_session_side_data_at(
+        data_dir,
         cid,
         &new_cid,
         project_dir.as_deref(),
     );
 
     // 3) 备份 db（复制前），再 INSERT 新 sessions 行
-    let backup_root = backup_dir().join("sessions").join(utc_iso());
-    backup_workbuddy_db_for(edition, &backup_root);
-    insert_session_copy(&db, &new_cid, cid, source_uid, target_uid)?;
+    let backup_root = backup_root_dir.join("sessions").join(utc_iso());
+    backup_workbuddy_db_in(&db, &backup_root);
+    let insert = match insert_session_copy(&db, &new_cid, cid, source_uid, target_uid) {
+        Ok(insert) => insert,
+        Err(error) => {
+            if link_created {
+                remove_session_copy_link(
+                    copy_links_path,
+                    edition,
+                    &root_cid,
+                    target_uid,
+                    &new_cid,
+                );
+            }
+            return Err(error);
+        }
+    };
+    if insert == SessionCopyInsert::SourceMissing {
+        if link_created {
+            remove_session_copy_link(copy_links_path, edition, &root_cid, target_uid, &new_cid);
+        }
+        return Err("找不到源会话，未执行复制".into());
+    }
+    if insert == SessionCopyInsert::AlreadyExists {
+        return Ok(json!({
+            "id": cid,
+            "newId": new_cid,
+            "alreadyCopied": true,
+            "jsonlCopied": jsonl_copied,
+            "side": side,
+            "mappingWritten": false,
+            "backup": backup_root.to_string_lossy().to_string(),
+        }));
+    }
 
-    // 3) 注册云端映射：新会话归属目标账号（msg_channel=convmsg:{target_uid}）
-    let mapping_written = register_edge_sync_mapping_for(edition, &new_cid, target_uid);
+    // 4) 注册云端映射：新会话归属目标账号（msg_channel=convmsg:{target_uid}）
+    let mapping_written = insert_edge_sync_mapping(edge_db, &new_cid, target_uid);
 
     Ok(json!({
         "id": cid,
         "newId": new_cid,
+        "alreadyCopied": false,
         "jsonlCopied": jsonl_copied,
         // 附属数据的搬运情况（sideFiles / blobsReferenced / blobsMissing / …）
         "side": side,
@@ -498,37 +543,216 @@ pub fn copy_session_to_user_for(
     }))
 }
 
-/// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/时间戳）。
+/// Resolve copy lineage and persist a stable target id before any conversation files are written.
+/// The sidecar lives under this app's own store, not in WorkBuddy's database schema.
+fn resolve_session_copy_identity(
+    edition: Edition,
+    source_cid: &str,
+    source_uid: &str,
+    target_uid: &str,
+    links_path: &Path,
+) -> Result<(String, String, bool), String> {
+    let mut links = if links_path.is_file() {
+        let text = std::fs::read_to_string(links_path)
+            .map_err(|error| format!("读取会话复制索引失败：{error}"))?;
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("会话复制索引格式无效：{error}"))?;
+        if parsed.get("version").and_then(Value::as_u64) != Some(1)
+            || !parsed.get("copies").is_some_and(Value::is_array)
+        {
+            return Err("会话复制索引版本或结构不支持；为保护现有数据已跳过复制".into());
+        }
+        parsed
+    } else {
+        json!({ "version": 1, "copies": [] })
+    };
+
+    let copies = links["copies"]
+        .as_array_mut()
+        .ok_or("会话复制索引缺少 copies 列表")?;
+    let source_copy = copies.iter().find(|copy| {
+        copy["edition"].as_str() == Some(edition.key())
+            && copy["copyId"].as_str() == Some(source_cid)
+    });
+    let (root_cid, root_uid) = match source_copy {
+        Some(copy) => (
+            copy["rootId"]
+                .as_str()
+                .ok_or("会话复制索引缺少 rootId")?
+                .to_string(),
+            copy["rootUid"]
+                .as_str()
+                .ok_or("会话复制索引缺少 rootUid")?
+                .to_string(),
+        ),
+        None => (source_cid.to_string(), source_uid.to_string()),
+    };
+
+    if target_uid == root_uid {
+        return Ok((root_cid.clone(), root_cid, false));
+    }
+
+    let existing_target = copies.iter().find(|copy| {
+        copy["edition"].as_str() == Some(edition.key())
+            && copy["rootId"].as_str() == Some(root_cid.as_str())
+            && copy["targetUid"].as_str() == Some(target_uid)
+    });
+    let new_cid = if let Some(copy) = existing_target {
+        copy["copyId"]
+            .as_str()
+            .ok_or("会话复制索引缺少 copyId")?
+            .to_string()
+    } else {
+        stable_session_copy_id(edition, &root_cid, target_uid)
+    };
+
+    let link_created = existing_target.is_none();
+    if link_created {
+        copies.push(json!({
+            "edition": edition.key(),
+            "rootId": root_cid,
+            "rootUid": root_uid,
+            "targetUid": target_uid,
+            "copyId": new_cid,
+        }));
+        let parent = links_path
+            .parent()
+            .ok_or("会话复制索引路径没有父目录")?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let serialized = serde_json::to_string_pretty(&links).map_err(|error| error.to_string())?;
+        atomic_write(links_path, &serialized).map_err(|error| error.to_string())?;
+    }
+    Ok((root_cid, new_cid, link_created))
+}
+
+fn remove_session_copy_link(
+    links_path: &Path,
+    edition: Edition,
+    root_cid: &str,
+    target_uid: &str,
+    copy_cid: &str,
+) {
+    let Ok(text) = std::fs::read_to_string(links_path) else {
+        return;
+    };
+    let Ok(mut links) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let Some(copies) = links["copies"].as_array_mut() else {
+        return;
+    };
+    copies.retain(|copy| {
+        !(copy["edition"].as_str() == Some(edition.key())
+            && copy["rootId"].as_str() == Some(root_cid)
+            && copy["targetUid"].as_str() == Some(target_uid)
+            && copy["copyId"].as_str() == Some(copy_cid))
+    });
+    if let Ok(serialized) = serde_json::to_string_pretty(&links) {
+        let _ = atomic_write(links_path, &serialized);
+    }
+}
+
+/// Versioned deterministic identity for one logical session copied to one account in one edition.
+fn stable_session_copy_id(edition: Edition, root_cid: &str, target_uid: &str) -> String {
+    let identity = format!(
+        "workbuddy-switch/session-copy/v1\0{}\0{}\0{}",
+        edition.key(),
+        root_cid,
+        target_uid
+    );
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, identity.as_bytes()).to_string()
+}
+
+fn session_copy_source_cwd(
+    db_path: &Path,
+    cid: &str,
+    source_uid: &str,
+) -> Result<Option<String>, String> {
+    let conn = open_db(db_path, true).ok_or("会话数据库不可读，已跳过复制")?;
+    if !table_exists(&conn, "sessions") {
+        return Err("会话数据库缺少 sessions 表，已跳过复制".into());
+    }
+    conn.query_row(
+        &format!("SELECT cwd FROM sessions WHERE {SQL_SOURCE_MATCH}"),
+        rusqlite::params![cid, source_uid],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| format!("读取源会话失败：{error}"))?
+    .ok_or_else(|| "找不到源会话，未执行复制".to_string())
+}
+
+fn session_id_exists(db_path: &Path, session_id: &str) -> bool {
+    let Some(conn) = open_db(db_path, true) else {
+        return false;
+    };
+    if !table_exists(&conn, "sessions") {
+        return false;
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+        [session_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCopyInsert {
+    Inserted,
+    AlreadyExists,
+    SourceMissing,
+}
+
+/// Insert one source row under its stable destination id.
 ///
-/// db 不存在或 sessions 表不存在时静默成功（对应 Python 版跳过）。源行不存在则无操作。
+/// The existence check is explicit and transactional: WorkBuddy database variants may not expose
+/// the same unique constraint, so `INSERT OR REPLACE` alone is not a reliable idempotency key.
 fn insert_session_copy(
     db_path: &Path,
     new_cid: &str,
     cid: &str,
     source_uid: &str,
     target_uid: &str,
-) -> Result<(), String> {
+) -> Result<SessionCopyInsert, String> {
     if !db_path.is_file() {
-        return Ok(());
+        return Ok(SessionCopyInsert::SourceMissing);
     }
-    let Some(conn) = open_db(db_path, false) else {
-        return Ok(());
+    let Some(mut conn) = open_db(db_path, false) else {
+        return Ok(SessionCopyInsert::SourceMissing);
     };
     if !table_exists(&conn, "sessions") {
-        return Ok(());
+        return Ok(SessionCopyInsert::SourceMissing);
     }
-    let mut src_stmt = conn
-        .prepare(&format!("SELECT * FROM sessions WHERE {SQL_SOURCE_MATCH}"))
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let cols: Vec<String> = src_stmt
-        .column_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let mut rows = src_stmt
-        .query(rusqlite::params![cid, source_uid])
+    let already_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            [new_cid],
+            |row| row.get(0),
+        )
         .map_err(|e| e.to_string())?;
-    if let Ok(Some(row)) = rows.next() {
+    if already_exists {
+        return Ok(SessionCopyInsert::AlreadyExists);
+    }
+
+    let (cols, vals) = {
+        let mut src_stmt = tx
+            .prepare(&format!("SELECT * FROM sessions WHERE {SQL_SOURCE_MATCH}"))
+            .map_err(|e| e.to_string())?;
+        let cols: Vec<String> = src_stmt
+            .column_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut rows = src_stmt
+            .query(rusqlite::params![cid, source_uid])
+            .map_err(|e| e.to_string())?;
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+            return Ok(SessionCopyInsert::SourceMissing);
+        };
         let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(cols.len());
         for (i, col) in cols.iter().enumerate() {
             let v = row
@@ -549,22 +773,17 @@ fn insert_session_copy(
                 _ => vals.push(v),
             }
         }
-        drop(rows);
-        drop(src_stmt);
+        (cols, vals)
+    };
 
-        let placeholders = cols.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let colnames = cols.join(", ");
-        let sql = format!("INSERT OR REPLACE INTO sessions ({colnames}) VALUES ({placeholders})");
-        let params: Vec<&rusqlite::types::Value> = vals.iter().collect();
-        conn.execute(&sql, rusqlite::params_from_iter(params))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// 把新会话注册进 edge_sync_mapping（云端归属关键）。失败不致命，返回 False。
-fn register_edge_sync_mapping_for(edition: Edition, new_cid: &str, target_uid: &str) -> bool {
-    insert_edge_sync_mapping(&edge_sync_db_path_for(edition), new_cid, target_uid)
+    let placeholders = cols.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let colnames = cols.join(", ");
+    let sql = format!("INSERT INTO sessions ({colnames}) VALUES ({placeholders})");
+    let params: Vec<&rusqlite::types::Value> = vals.iter().collect();
+    tx.execute(&sql, rusqlite::params_from_iter(params))
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(SessionCopyInsert::Inserted)
 }
 
 fn insert_edge_sync_mapping(db_path: &Path, new_cid: &str, target_uid: &str) -> bool {
@@ -838,6 +1057,263 @@ mod tests {
         let ai = workbuddy_db_path_for(Edition::International);
         assert!(ai.starts_with(Edition::International.data_dir()));
         assert_ne!(cn, ai, "两个档位的会话库不能是同一个文件");
+    }
+
+    #[test]
+    fn repeated_session_copy_keeps_one_destination_per_edition() {
+        // All files live under a fresh synthetic home; never use either user's WorkBuddy data.
+        let root = std::env::temp_dir().join(format!(
+            "wb_switch_copy_idempotency_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let source_id = "11111111-1111-4111-8111-111111111111";
+        let backup_root = root.join("backups");
+        let mut copied_ids = Vec::new();
+
+        for edition in Edition::ALL {
+            let data_dir = root.join(edition.data_dir_name());
+            let project_dir = data_dir.join("projects/demo");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let db = data_dir.join("workbuddy.db");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, user_id TEXT, cwd TEXT, title TEXT,
+                    created_at INTEGER, updated_at INTEGER, deleted_at INTEGER);
+                 INSERT INTO sessions VALUES (
+                    '11111111-1111-4111-8111-111111111111', 'source-user', 'C:/demo',
+                    '打招呼开启新对话', 1, 1, NULL);",
+            )
+            .unwrap();
+            drop(conn);
+            std::fs::write(
+                project_dir.join(format!("{source_id}.jsonl")),
+                format!("{{\"sessionId\":\"{source_id}\"}}\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(data_dir.join("tasks").join(source_id)).unwrap();
+            std::fs::write(
+                data_dir.join("tasks").join(source_id).join("output.txt"),
+                "synthetic output",
+            )
+            .unwrap();
+            let edge_db = data_dir.join(edition.edge_sync_db_name());
+            let conn = Connection::open(&edge_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE edge_sync_mapping (
+                    session_id TEXT PRIMARY KEY, conversation_id TEXT,
+                    msg_channel TEXT, created_at INTEGER);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let copy_links = root.join(".wb-switch/session-copy-links.json");
+            let edition_backup_root = backup_root.join(edition.key());
+            let first = copy_session_to_user_in(
+                edition,
+                source_id,
+                "source-user",
+                "destination-user",
+                &data_dir,
+                &edge_db,
+                &edition_backup_root,
+                &copy_links,
+            )
+            .unwrap();
+            let second = copy_session_to_user_in(
+                edition,
+                source_id,
+                "source-user",
+                "destination-user",
+                &data_dir,
+                &edge_db,
+                &edition_backup_root,
+                &copy_links,
+            )
+            .unwrap();
+            assert_eq!(first["newId"], second["newId"]);
+            assert_eq!(second["alreadyCopied"], true);
+            assert!(second.get("backup").is_none(), "an idempotent retry should not back up the DB");
+            assert_eq!(first["side"]["sideFiles"], 1);
+            assert!(second.get("side").is_none(), "a repeated copy should not recopy side data");
+            let copied_tasks = data_dir
+                .join("tasks")
+                .join(first["newId"].as_str().unwrap());
+            assert_eq!(std::fs::read_dir(copied_tasks).unwrap().count(), 1);
+            let backup_sessions = edition_backup_root.join("sessions");
+            let backup_count = std::fs::read_dir(backup_sessions)
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            assert_eq!(backup_count, 1, "an idempotent retry must not create another backup");
+            copied_ids.push(first["newId"].as_str().unwrap().to_string());
+
+            let copied_back = copy_session_to_user_in(
+                edition,
+                first["newId"].as_str().unwrap(),
+                "destination-user",
+                "source-user",
+                &data_dir,
+                &edge_db,
+                &backup_root,
+                &copy_links,
+            )
+            .unwrap();
+            assert_eq!(copied_back["newId"], source_id);
+            assert_eq!(copied_back["alreadyCopied"], true);
+            let copied_back_again = copy_session_to_user_in(
+                edition,
+                first["newId"].as_str().unwrap(),
+                "destination-user",
+                "source-user",
+                &data_dir,
+                &edge_db,
+                &backup_root,
+                &copy_links,
+            )
+            .unwrap();
+            assert_eq!(copied_back_again["newId"], source_id);
+            assert_eq!(copied_back_again["alreadyCopied"], true);
+
+            let conn = Connection::open(db).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2, "{} accumulated repeated destination rows", edition.key());
+            let destination_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE user_id='destination-user'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(destination_count, 1, "{} copied the session more than once", edition.key());
+            let edge_conn = Connection::open(edge_db).unwrap();
+            let mapping_count: i64 = edge_conn
+                .query_row("SELECT COUNT(*) FROM edge_sync_mapping", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mapping_count, 1, "{} duplicated cloud sync mapping", edition.key());
+        }
+        assert_ne!(copied_ids[0], copied_ids[1], "editions must keep separate copy identities");
+
+        let missing_root = root.join("missing-source");
+        std::fs::create_dir_all(missing_root.join("projects/demo")).unwrap();
+        let missing_db = missing_root.join("workbuddy.db");
+        let conn = Connection::open(&missing_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT, cwd TEXT, title TEXT,
+                created_at INTEGER, updated_at INTEGER, deleted_at INTEGER);",
+        )
+        .unwrap();
+        drop(conn);
+        let missing_links = missing_root.join(".wb-switch/session-copy-links.json");
+        assert!(copy_session_to_user_in(
+            Edition::Domestic,
+            "missing-session",
+            "source-user",
+            "destination-user",
+            &missing_root,
+            &missing_root.join("edge-sync-mapping.db"),
+            &missing_root.join("backups"),
+            &missing_links,
+        )
+        .is_err());
+        assert!(!missing_links.exists(), "a missing source must not leave a copy link");
+
+        let conn = Connection::open(&missing_db).unwrap();
+        conn.execute(
+            "INSERT INTO sessions VALUES (?1, 'source-user', 'C:/demo', 'source', 1, 1, NULL)",
+            ["22222222-2222-4222-8222-222222222222"],
+        )
+        .unwrap();
+        drop(conn);
+        let broken_source_id = "22222222-2222-4222-8222-222222222222";
+        let broken_source_jsonl = missing_root
+            .join("projects/demo")
+            .join(format!("{broken_source_id}.jsonl"));
+        std::fs::write(&broken_source_jsonl, "original source body").unwrap();
+        let retry_after_missing = copy_session_to_user_in(
+            Edition::Domestic,
+            broken_source_id,
+            "source-user",
+            "destination-user",
+            &missing_root,
+            &missing_root.join("edge-sync-mapping.db"),
+            &missing_root.join("backups"),
+            &missing_links,
+        )
+        .unwrap();
+        assert_eq!(retry_after_missing["alreadyCopied"], false);
+        assert!(missing_links.is_file(), "a missing source must not poison later copies");
+        let broken_links = missing_root.join("broken-links.json");
+        std::fs::write(&broken_links, "not valid JSON").unwrap();
+        assert!(copy_session_to_user_in(
+            Edition::Domestic,
+            broken_source_id,
+            "source-user",
+            "destination-user",
+            &missing_root,
+            &missing_root.join("edge-sync-mapping.db"),
+            &missing_root.join("backups"),
+            &broken_links,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&broken_links).unwrap(), "not valid JSON");
+        assert_eq!(std::fs::read_to_string(broken_source_jsonl).unwrap(), "original source body");
+        assert_eq!(std::fs::read_dir(missing_root.join("projects/demo")).unwrap().count(), 2);
+        let unchanged_count: i64 = Connection::open(&missing_db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(unchanged_count, 2, "a corrupt index must not change the session database");
+
+        let fail_root = root.join("failed-insert");
+        let fail_data_dir = fail_root.join(".workbuddy");
+        std::fs::create_dir_all(fail_data_dir.join("projects/demo")).unwrap();
+        let fail_db = fail_data_dir.join("workbuddy.db");
+        let conn = Connection::open(&fail_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT CHECK (user_id <> 'destination-user'),
+                cwd TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER);
+             INSERT INTO sessions VALUES (
+                '33333333-3333-4333-8333-333333333333', 'source-user', 'C:/demo',
+                'source', 1, 1, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+        let fail_source = "33333333-3333-4333-8333-333333333333";
+        std::fs::write(
+            fail_data_dir.join("projects/demo").join(format!("{fail_source}.jsonl")),
+            "synthetic body",
+        )
+        .unwrap();
+        let fail_links = fail_root.join(".wb-switch/session-copy-links.json");
+        assert!(copy_session_to_user_in(
+            Edition::Domestic,
+            fail_source,
+            "source-user",
+            "destination-user",
+            &fail_data_dir,
+            &fail_data_dir.join("edge-sync-mapping.db"),
+            &fail_root.join("backups"),
+            &fail_links,
+        )
+        .is_err());
+        let failed_copy_count: i64 = Connection::open(fail_db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE user_id='destination-user'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_copy_count, 0);
+        let link_copies = std::fs::read_to_string(fail_links).unwrap();
+        let link_copies: Value = serde_json::from_str(&link_copies).unwrap();
+        assert_eq!(link_copies["copies"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

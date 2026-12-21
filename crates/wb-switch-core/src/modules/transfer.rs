@@ -2211,19 +2211,20 @@ pub(crate) struct SideDirs {
 ///
 /// `workspace/sessions/{sid}`（文件快照）：单会话可达数百 MB，账号间复制收益低、
 /// 代价高 ⇒ 明确不搬，但在报告里指出源里到底有没有。
-pub(crate) fn copy_session_side_data(
-    edition: Edition,
+/// Copy side data below an explicit data root (used by isolated session-copy tests).
+pub(crate) fn copy_session_side_data_at(
+    data_dir: &Path,
     src_sid: &str,
     dst_sid: &str,
     src_project_dir: Option<&Path>,
 ) -> Value {
     let dirs = SideDirs {
         project_dir: src_project_dir.map(|p| p.to_path_buf()),
-        tasks: tasks_dir(edition),
-        artifact_index: artifact_index_dir(edition),
-        file_history: file_history_dir(edition),
-        workspace: workspace_sessions_dir(edition),
-        blobs: blobs_dir(edition),
+        tasks: data_dir.join("tasks"),
+        artifact_index: data_dir.join("artifact-index"),
+        file_history: data_dir.join("file-history"),
+        workspace: data_dir.join("workspace").join("sessions"),
+        blobs: data_dir.join("blobs"),
     };
     copy_side_data_in(&dirs, src_sid, dst_sid).to_json()
 }
