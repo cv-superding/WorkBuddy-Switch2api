@@ -308,10 +308,23 @@ async fn api_codebuddy_cn_ide_detect() -> Response {
     }
 }
 
+/// 账号库发生可用性变化后重建反代池。
+///
+/// 反代入口只在启动时快照账号；空池时入口会拒绝监听，之后登录/导入/删除账号
+/// 若不重建，重登成功也不会自动恢复监听。重建失败只记日志，不影响账号操作。
+fn rebuild_proxy_pool_after_account_change() {
+    if let Err(error) = proxy::restart_proxy_server() {
+        eprintln!("[反代] 账号变更后重建失败: {error}");
+    }
+}
+
 async fn api_delete(Json(body): Json<Value>) -> Response {
     let id = body.get("accountId").and_then(|v| v.as_str()).unwrap_or("");
     match account::delete_account(id) {
-        Ok(()) => json_ok(json!({ "ok": true })),
+        Ok(()) => {
+            rebuild_proxy_pool_after_account_change();
+            json_ok(json!({ "ok": true }))
+        }
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
 }
@@ -449,7 +462,10 @@ fn proxy_save_response(
 
 async fn api_import_local(Json(body): Json<Value>) -> Response {
     match import_local_request(&body, account::import_local_for) {
-        Ok(acc) => json_ok(json!({ "ok": true, "account": acc })),
+        Ok(acc) => {
+            rebuild_proxy_pool_after_account_change();
+            json_ok(json!({ "ok": true, "account": acc }))
+        }
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
 }
@@ -523,13 +539,16 @@ async fn api_import(Json(body): Json<Value>) -> Response {
         })
         .unwrap_or_default();
     match export_import::import_accounts(&text, &indexes) {
-        Ok(result) => json_ok(json!({
-            "ok": true,
-            "imported": result.imported,
-            "skipped": result.skipped,
-            "overwritten": result.overwritten,
-        "encrypted": result.encrypted,
-        })),
+        Ok(result) => {
+            rebuild_proxy_pool_after_account_change();
+            json_ok(json!({
+                "ok": true,
+                "imported": result.imported,
+                "skipped": result.skipped,
+                "overwritten": result.overwritten,
+                "encrypted": result.encrypted,
+            }))
+        }
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
 }
@@ -557,7 +576,14 @@ async fn api_oauth_status(Json(body): Json<Value>) -> Response {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    json_ok(oauth::oauth_poll(&login_id).await)
+    let result = oauth::oauth_poll(&login_id).await;
+    // 只有「登录成功并已入库」才重建；超时 / 失败不碰现有监听。
+    if result.get("done").and_then(Value::as_bool) == Some(true)
+        && result.get("result").is_some()
+    {
+        let _ = tokio::task::spawn_blocking(rebuild_proxy_pool_after_account_change).await;
+    }
+    json_ok(result)
 }
 
 // ---------------------------------------------------------------------------
