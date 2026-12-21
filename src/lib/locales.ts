@@ -60,7 +60,7 @@ const zhCN: Dict = {
 
   "settings.checkin.title": "自动签到",
   "settings.checkin.enable": "启用自动签到",
-  "settings.checkin.enableDesc": "启动时立即核验服务端状态，未签到账号会自动补签",
+  "settings.checkin.enableDesc": "启动时核验国内版和国际版签到状态，并为未签到账号自动补签；国际版路径依据社区报告，非官方接口文档",
   "settings.checkin.keepAlive": "保活阈值",
   "settings.checkin.keepAliveDesc": "天；0 表示每天无条件刷新",
   "settings.checkin.lazy": "惰性刷新",
@@ -69,8 +69,8 @@ const zhCN: Dict = {
   "settings.checkin.already": "已签到",
   "settings.checkin.failed": "失败",
   "settings.checkin.excluded": "不自动签到的账号",
-  "settings.checkin.excludedDesc": "勾选的账号不参与自动签到与批量签到；手动签到不受影响，保存后生效。",
-  "settings.checkin.excludedEmpty": "暂无国内版账号",
+  "settings.checkin.excludedDesc": "勾选的国内版与国际版账号均不参与自动签到与批量签到；手动签到不受影响，保存后生效。",
+  "settings.checkin.excludedEmpty": "暂无账号",
   "settings.checkin.running": "签到任务正在进行，请稍后再试",
 
   "settings.rotate.title": "CodeBuddy CLI 自动轮换",
@@ -176,7 +176,7 @@ const en: Dict = {
 
   "settings.checkin.title": "Auto check-in",
   "settings.checkin.enable": "Enable auto check-in",
-  "settings.checkin.enableDesc": "Verifies server state on launch and checks in any account that missed it",
+  "settings.checkin.enableDesc": "Verifies CN and Intl check-in state on launch and checks in missed accounts; the Intl path is community-reported, not official documentation",
   "settings.checkin.keepAlive": "Keep-alive threshold",
   "settings.checkin.keepAliveDesc": "days; 0 means refresh every day",
   "settings.checkin.lazy": "Lazy refresh",
@@ -185,8 +185,8 @@ const en: Dict = {
   "settings.checkin.already": "Already checked in",
   "settings.checkin.failed": "Failed",
   "settings.checkin.excluded": "Accounts skipped by auto check-in",
-  "settings.checkin.excludedDesc": "Checked accounts are skipped by auto and bulk check-in; manual check-in still works. Takes effect after saving.",
-  "settings.checkin.excludedEmpty": "No CN accounts yet",
+  "settings.checkin.excludedDesc": "Checked accounts are skipped by auto and bulk check-in across both editions; manual check-in still works. Takes effect after saving.",
+  "settings.checkin.excludedEmpty": "No accounts yet",
   "settings.checkin.running": "A check-in is already running, try again later",
 
   "settings.rotate.title": "CodeBuddy CLI auto-rotate",
@@ -299,7 +299,7 @@ const zhTW: Dict = {
   "settings.checkin.failed": "失敗",
   "settings.checkin.excluded": "不自動簽到的帳號",
   "settings.checkin.excludedDesc": "勾選的帳號不參與自動簽到與批次簽到；手動簽到不受影響，儲存後生效。",
-  "settings.checkin.excludedEmpty": "暫無國內版帳號",
+  "settings.checkin.excludedEmpty": "暫無帳號",
   "settings.checkin.running": "簽到任務正在進行，請稍後再試",
 
   "settings.rotate.title": "CodeBuddy CLI 自動輪換",
@@ -394,7 +394,7 @@ const ja: Dict = {
   "settings.checkin.failed": "失敗",
   "settings.checkin.excluded": "自動チェックイン対象外のアカウント",
   "settings.checkin.excludedDesc": "チェックしたアカウントは自動/一括チェックインをスキップします。手動チェックインは可能です。保存後に反映されます。",
-  "settings.checkin.excludedEmpty": "国内版アカウントはありません",
+  "settings.checkin.excludedEmpty": "アカウントはありません",
   "settings.checkin.running": "チェックイン実行中です。しばらくしてから再試行してください",
 
   "settings.rotate.title": "CodeBuddy CLI 自動ローテーション",
@@ -489,7 +489,7 @@ const ru: Dict = {
   "settings.checkin.failed": "Ошибка",
   "settings.checkin.excluded": "Аккаунты без авто-чекин-ина",
   "settings.checkin.excludedDesc": "Отмеченные аккаунты пропускаются при автоматическом и массовом чекин-ине; ручной чекин-ин работает. Применяется после сохранения.",
-  "settings.checkin.excludedEmpty": "Аккаунтов CN пока нет",
+  "settings.checkin.excludedEmpty": "Аккаунтов пока нет",
   "settings.checkin.running": "Отметка уже выполняется, попробуйте позже",
 
   "settings.rotate.title": "Авторотация CodeBuddy CLI",

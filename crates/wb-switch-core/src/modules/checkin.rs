@@ -2,7 +2,8 @@
 //!
 //! 对照 server.py `get_checkin_status` / `perform_checkin` /
 //! `checkin_account` / `run_checkin_cycle` / `_checkin_request` /
-//! `_is_unauthorized`。
+//! `_is_unauthorized`。国际版的路径与 `active` 字段依据社区报告的
+//! `L0NE-6/WorkBuddy-Daily` 实现；这不是官方接口文档。
 
 use chrono::Local;
 use serde_json::{json, Value};
@@ -14,24 +15,18 @@ use std::time::Duration;
 use crate::modules::account::{account_display_name, build_auth_headers, get_str, load_accounts};
 use crate::modules::config::{
     add_checkin_log, http_request, load_checkin_config, load_checkin_logs, now_ms, RunFlagGuard,
-    CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
-use crate::modules::edition::edition_of;
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token, restore_stored_credentials};
+use crate::modules::edition::{edition_of, Edition};
+use crate::modules::refresh::{
+    ensure_fresh_token, refresh_account_token, restore_stored_credentials,
+};
 
-/// 该账号所在档位是否支持每日签到。**国际版没有签到接口**。
+/// 该账号所在档位是否支持每日签到。
 ///
-/// 对照上游 `changexbc/workbuddy-switch` 的 `WbVariant::supports_checkin`。
+/// 国内版沿用现有接口；国际版路径依据社区报告的
+/// `L0NE-6/WorkBuddy-Daily`，不是官方接口文档。
 pub fn checkin_supported(account: &Value) -> bool {
     edition_of(account).supports_checkin()
-}
-
-/// 统一的「不支持」结果，供单账号与批量路径复用。
-pub(crate) fn unsupported_checkin_result(account: &Value) -> Value {
-    json!({
-        "result": "unsupported",
-        "error": format!("{}暂不支持签到", edition_of(account).label()),
-    })
 }
 
 /// 是否被用户勾成「不自动签到」（只按账号 `id` 匹配，不按昵称/邮箱）。
@@ -62,6 +57,7 @@ pub enum CheckinCycleMode {
 #[derive(Debug, Eq, PartialEq)]
 enum StatusDecision {
     Already,
+    Inactive,
     Submit,
     Error(String),
 }
@@ -114,11 +110,72 @@ fn is_unauthorized(resp: &Value) -> bool {
         .any(|k| msg.contains(k))
 }
 
-/// 发签到相关请求；遇到未授权且存在 refresh token 时刷新一次并重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckinPaths {
+    status: &'static str,
+    perform: &'static str,
+}
+
+/// 签到路径按档位隔离。国际版路径来自社区报告，不是官方接口文档。
+fn checkin_url(edition: Edition, path: &str) -> String {
+    format!("{}{path}", edition.api_endpoint())
+}
+
+fn checkin_paths(edition: Edition) -> CheckinPaths {
+    match edition {
+        Edition::Domestic => CheckinPaths {
+            status: "/v2/billing/meter/checkin-activity-status",
+            perform: "/v2/billing/meter/daily-checkin",
+        },
+        Edition::International => CheckinPaths {
+            status: "/billing/meter/checkin-activity-status",
+            perform: "/v2/billing/meter/daily-checkin",
+        },
+    }
+}
+
+/// 将签到状态响应收敛为前端和决策逻辑使用的结构。
+///
+/// 国际版社区报告的 `data.active` 表示活动是否开放；缺失时按关闭处理，
+/// 避免在状态不完整时误发领取请求。国内版没有该字段，保持原有行为。
+fn parse_checkin_status_response(edition: Edition, resp: &Value) -> Value {
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 && code != 200 {
+        return json!({
+            "ok": false,
+            "error": resp
+                .get("message")
+                .or_else(|| resp.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or(&format!("code={code}")),
+        });
+    }
+    let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
+    let active = match edition {
+        Edition::Domestic => true,
+        Edition::International => data.get("active").and_then(Value::as_bool).unwrap_or(false),
+    };
+    json!({
+        "ok": true,
+        "active": active,
+        "todayCheckedIn": data
+            .get("today_checked_in")
+            .or_else(|| data.get("todayCheckedIn"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "raw": data,
+    })
+}
+
+/// 发签到相关请求；遇到未授权且存在明文 refresh token 时刷新一次并重试。
+///
+/// `build_auth_headers` supplies Bearer authorization and includes `X-User-Id` only
+/// when the plaintext OAuth account record has a uid. No envelope is decrypted.
 async fn checkin_request(path: &str, account: &Value) -> Value {
     let mut working = restore_stored_credentials(account);
     // 只在缺少可用 AT 时强制恢复；有明文 RT 的混合记录仍可签到。
-    if get_str(&working, "access_token").is_none() && get_str(&working, "refresh_token").is_some()
+    if get_str(&working, "access_token").is_none()
+        && get_str(&working, "refresh_token").is_some()
         && working.get("needs_relogin").and_then(Value::as_bool) != Some(true)
     {
         working = refresh_account_token(working).await;
@@ -131,7 +188,7 @@ async fn checkin_request(path: &str, account: &Value) -> Value {
                 "没有可用明文凭据：本工具不会解密客户端信封，签到需要库内明文凭据或重新授权。".to_string()),
         });
     }
-    let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");
+    let url = checkin_url(edition_of(account), path);
     let headers = build_auth_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     if is_unauthorized(&resp)
@@ -153,59 +210,25 @@ async fn checkin_request(path: &str, account: &Value) -> Value {
     resp
 }
 
-/// 查询签到状态：新接口 checkin-activity-status，失败回退 checkin-status。
+/// 查询签到状态：国内版失败时保留旧路径回退；国际版只请求社区报告的状态路径。
 pub async fn get_checkin_status(account: &Value) -> Value {
-    if !checkin_supported(account) {
-        return json!({
-            "ok": false,
-            "todayCheckedIn": false,
-            "unsupported": true,
-            "error": format!("{}暂不支持签到", edition_of(account).label()),
-        });
+    let edition = edition_of(account);
+    let paths = checkin_paths(edition);
+    let resp = checkin_request(paths.status, account).await;
+    let status = parse_checkin_status_response(edition, &resp);
+    if status.get("ok").and_then(Value::as_bool) == Some(true) || edition == Edition::International
+    {
+        return status;
     }
-    let resp = checkin_request(
-        &format!("{CHECKIN_API_PREFIX}/checkin-activity-status"),
-        account,
-    )
-    .await;
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 0 || code == 200 {
-        let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
-        return json!({
-            "ok": true,
-            "todayCheckedIn": data.get("today_checked_in")
-                .or_else(|| data.get("todayCheckedIn"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            "raw": data,
-        });
-    }
-    let resp2 = checkin_request(&format!("{CHECKIN_API_PREFIX}/checkin-status"), account).await;
-    let code2 = resp2.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code2 == 0 || code2 == 200 {
-        let data = resp2.get("data").cloned().unwrap_or_else(|| json!({}));
-        return json!({
-            "ok": true,
-            "todayCheckedIn": data.get("today_checked_in")
-                .or_else(|| data.get("todayCheckedIn"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            "raw": data,
-        });
-    }
-    json!({
-        "ok": false,
-        "error": resp2.get("message")
-            .or_else(|| resp2.get("msg"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&format!("code={code2}"))
-            .to_string(),
-    })
+
+    let resp2 = checkin_request("/v2/billing/meter/checkin-status", account).await;
+    parse_checkin_status_response(edition, &resp2)
 }
 
 /// 执行签到（POST daily-checkin）；服务端返回已签到提示按成功处理。
 pub async fn perform_checkin(account: &Value) -> Value {
-    let resp = checkin_request(&format!("{CHECKIN_API_PREFIX}/daily-checkin"), account).await;
+    let path = checkin_paths(edition_of(account)).perform;
+    let resp = checkin_request(path, account).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code == 0 || code == 200 {
         return json!({"ok": true, "raw": resp.get("data").cloned().unwrap_or_else(|| json!({}))});
@@ -234,6 +257,8 @@ fn decide_from_status(status: &Value) -> StatusDecision {
     }
     if status.get("todayCheckedIn").and_then(Value::as_bool) == Some(true) {
         StatusDecision::Already
+    } else if status.get("active").and_then(Value::as_bool) == Some(false) {
+        StatusDecision::Inactive
     } else {
         StatusDecision::Submit
     }
@@ -241,10 +266,6 @@ fn decide_from_status(status: &Value) -> StatusDecision {
 
 /// 对单个账号执行完整签到流程：惰性刷新 → 查状态 → 未签到时提交 → 写提交日志。
 pub async fn checkin_account(account: &Value) -> Value {
-    // 国际版没有签到接口，直接短路，避免拿错域名去打请求
-    if !checkin_supported(account) {
-        return unsupported_checkin_result(account);
-    }
     let Some(_account_guard) = AccountRunGuard::try_acquire(account) else {
         return json!({"result": "error", "error": "该账号正在签到，请稍后再试"});
     };
@@ -253,6 +274,7 @@ pub async fn checkin_account(account: &Value) -> Value {
     let status = get_checkin_status(&acc).await;
     match decide_from_status(&status) {
         StatusDecision::Already => return json!({"result": "already"}),
+        StatusDecision::Inactive => return json!({"result": "inactive"}),
         StatusDecision::Error(error) => {
             return json!({"result": "error", "error": error});
         }
@@ -347,7 +369,7 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
 /// True when every stored account has a today's log of `success` or `already`.
 ///
 /// Empty account list is false so the tray keeps offering 一键签到.
-/// 不支持签到的档位（国际版）不参与判定，否则托盘会永远停在「待签到」。
+/// 只有有签到成功/已签到日志的账号计为完成，否则托盘保留「待签到」入口。
 pub fn all_accounts_checked_in_today() -> bool {
     let cfg = load_checkin_config();
     accounts_checked_in_today_with(
@@ -435,10 +457,16 @@ mod tests {
     #[test]
     fn excluded_account_ids_skip_only_matching_ids() {
         let cfg = json!({"excluded_account_ids": ["a1"]});
-        assert!(auto_checkin_excluded(&json!({"id": "a1", "email": "x@y"}), &cfg));
+        assert!(auto_checkin_excluded(
+            &json!({"id": "a1", "email": "x@y"}),
+            &cfg
+        ));
         assert!(!auto_checkin_excluded(&json!({"id": "a2"}), &cfg));
         // 只按账号 id 匹配，不按邮箱/昵称
-        assert!(!auto_checkin_excluded(&json!({"email": "a1", "nickname": "a1"}), &cfg));
+        assert!(!auto_checkin_excluded(
+            &json!({"email": "a1", "nickname": "a1"}),
+            &cfg
+        ));
     }
 
     #[tokio::test]
@@ -451,6 +479,68 @@ mod tests {
         let response = checkin_request("/not-a-real-request", &account).await;
         assert_eq!(response["code"], 401);
         assert_eq!(response["message"], "测试凭据已失效，请重新授权");
+    }
+
+    #[test]
+    fn checkin_paths_are_isolated_by_edition() {
+        assert_eq!(
+            checkin_url(Edition::Domestic, checkin_paths(Edition::Domestic).status),
+            "https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status"
+        );
+        assert_eq!(
+            checkin_url(
+                Edition::International,
+                checkin_paths(Edition::International).status
+            ),
+            "https://www.workbuddy.ai/billing/meter/checkin-activity-status"
+        );
+        assert_eq!(
+            checkin_paths(Edition::Domestic),
+            CheckinPaths {
+                status: "/v2/billing/meter/checkin-activity-status",
+                perform: "/v2/billing/meter/daily-checkin",
+            }
+        );
+        assert_eq!(
+            checkin_paths(Edition::International),
+            CheckinPaths {
+                status: "/billing/meter/checkin-activity-status",
+                perform: "/v2/billing/meter/daily-checkin",
+            }
+        );
+    }
+
+    #[test]
+    fn domestic_status_keeps_current_checked_in_behavior() {
+        let status = parse_checkin_status_response(
+            Edition::Domestic,
+            &json!({"code": 0, "data": {"today_checked_in": true}}),
+        );
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["todayCheckedIn"], true);
+        assert_eq!(status["active"], true);
+        assert_eq!(decide_from_status(&status), StatusDecision::Already);
+    }
+
+    #[test]
+    fn international_inactive_activity_is_not_claimable() {
+        let status = parse_checkin_status_response(
+            Edition::International,
+            &json!({"code": 0, "data": {"active": false, "today_checked_in": false}}),
+        );
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["active"], false);
+        assert_eq!(status["todayCheckedIn"], false);
+        assert_eq!(decide_from_status(&status), StatusDecision::Inactive);
+    }
+
+    #[test]
+    fn international_active_unchecked_activity_is_claimable() {
+        let status = parse_checkin_status_response(
+            Edition::International,
+            &json!({"code": 0, "data": {"active": true, "today_checked_in": false}}),
+        );
+        assert_eq!(decide_from_status(&status), StatusDecision::Submit);
     }
 
     #[test]
@@ -487,34 +577,40 @@ mod tests {
     }
 
     #[test]
-    fn only_domestic_accounts_support_checkin() {
-        assert!(checkin_supported(&json!({"id": "a", "edition": "domestic"})));
+    fn both_editions_support_checkin_without_changing_domestic_default() {
+        assert!(checkin_supported(
+            &json!({"id": "a", "edition": "domestic"})
+        ));
         assert!(checkin_supported(&json!({"id": "a"})));
-        assert!(checkin_supported(&json!({"id": "a", "domain": "www.codebuddy.cn"})));
-        assert!(!checkin_supported(&json!({"id": "a", "edition": "international"})));
-        // 无显式档位时按域名后缀兜底
-        assert!(!checkin_supported(&json!({"id": "a", "domain": "www.workbuddy.ai"})));
+        assert!(checkin_supported(
+            &json!({"id": "a", "domain": "www.codebuddy.cn"})
+        ));
+        assert!(checkin_supported(
+            &json!({"id": "a", "edition": "international"})
+        ));
+        assert!(checkin_supported(
+            &json!({"id": "a", "domain": "www.workbuddy.ai"})
+        ));
     }
 
     #[test]
-    fn international_accounts_are_ignored_by_daily_completion_check() {
+    fn both_editions_must_be_logged_checked_in_for_daily_completion() {
         let today = "2026-09-24";
         let accounts = vec![
             json!({"id": "cn", "edition": "domestic"}),
             json!({"id": "ai", "edition": "international"}),
         ];
-        let logs = vec![json!({"accountId": "cn", "result": "success", "ts": 0})];
-        // 国际版不参与判定：国内版签了就算全部完成
-        let logs_with_today = vec![json!({
+        let domestic_only = vec![json!({
             "accountId": "cn",
             "result": "success",
             "ts": date_ts_for(today),
         })];
-        assert!(accounts_checked_in_today(&accounts, &logs_with_today, today));
-        assert!(!accounts_checked_in_today(&accounts, &logs, today));
-        // 只有国际版账号时视为「无可签」→ false，托盘保留一键签到入口
-        let only_ai = vec![json!({"id": "ai", "edition": "international"})];
-        assert!(!accounts_checked_in_today(&only_ai, &logs_with_today, today));
+        assert!(!accounts_checked_in_today(&accounts, &domestic_only, today));
+        let both_done = vec![
+            json!({"accountId": "cn", "result": "success", "ts": date_ts_for(today)}),
+            json!({"accountId": "ai", "result": "already", "ts": date_ts_for(today)}),
+        ];
+        assert!(accounts_checked_in_today(&accounts, &both_done, today));
     }
 
     /// 指定日期当天中午的毫秒时间戳，用于构造「今天」的签到日志。

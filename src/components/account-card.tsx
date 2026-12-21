@@ -192,6 +192,8 @@ interface Props {
   /** 设置账号分组；不传则不显示分组入口。 */
   onSetGroup?: (a: AccountMeta, group: string) => void;
   todayCheckedIn?: boolean;
+  /** 国际版签到活动是否开放；undefined 表示尚未读到状态。 */
+  todayCheckinActive?: boolean;
   /** 今日旅行状态（undefined=查询中/未知，不渲染标签） */
   travelStatus?: TravelStatus;
   credit?: CreditExpiry;
@@ -247,7 +249,7 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
+export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const name = account.nickname || account.uid || t("未命名账号");
   const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
@@ -258,8 +260,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
 
   const activeProductCount = [workbuddyActive, codebuddyCliActive, codebuddyCnIdeActive].filter(Boolean).length;
-  /** 国际版没有签到接口（后端也会短路），这里同步隐藏签到相关 UI。 */
-  const checkinSupported = !isInternational(account);
+  /** 国际版签到路径依据社区报告实现；只在活动状态已明确开放时显示手动入口。 */
+  const checkinSupported = !isInternational(account) || todayCheckinActive === true || todayCheckedIn === true;
 
   const statusChips = (
     <>
@@ -278,6 +280,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
       )}
       {checkinSupported && todayCheckedIn !== undefined && (
         <Badge variant={todayCheckedIn ? "success" : "secondary"} className={cn(chipClass, !todayCheckedIn && "text-muted-foreground")}><CircleCheck /> {todayCheckedIn ? t("已签到") : t("未签到")}</Badge>
+      )}
+      {isInternational(account) && todayCheckinActive === false && todayCheckedIn !== true && (
+        <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("签到活动未开放")}</Badge>
       )}
       {travelChip(travelStatus)}
       {account.credentialsEncrypted ? (

@@ -67,22 +67,24 @@ function creditPriorityRank(credit?: CreditExpiry): number {
 }
 
 /** 并行查询今日签到；失败的账号不写入，由调用方保留原值。 */
+type TodayCheckinStatus = { checkedIn: boolean; active: boolean };
+
 async function fetchTodayCheckinMap(
-  accountIds: string[],
+  accounts: Pick<AccountMeta, "id" | "edition">[],
   isStale?: () => boolean,
-): Promise<Record<string, boolean>> {
+): Promise<Record<string, TodayCheckinStatus>> {
   const entries = await Promise.all(
-    accountIds.map(async (id) => {
+    accounts.map(async (account) => {
       try {
-        const res = await api.getCheckinStatus(id);
+        const res = await api.getCheckinStatus(account.id);
         if (isStale?.() || !res.ok) return null;
-        return [id, res.todayCheckedIn] as const;
+        return [account.id, { checkedIn: res.todayCheckedIn, active: res.active ?? (account.edition !== "international") }] as const;
       } catch {
         return null;
       }
     }),
   );
-  const next: Record<string, boolean> = {};
+  const next: Record<string, TodayCheckinStatus> = {};
   for (const entry of entries) {
     if (entry) next[entry[0]] = entry[1];
   }
@@ -138,8 +140,8 @@ export default function AccountsPage() {
   const [importing, setImporting] = useState(false);
   const [autoCheckinConfig, setAutoCheckinConfig] = useState<CheckinConfig | null>(null);
   const [autoCheckinSaving, setAutoCheckinSaving] = useState(false);
-  /** 账号 id -> 今日是否已签到（undefined=查询中/未知） */
-  const [checkinMap, setCheckinMap] = useState<Record<string, boolean>>({});
+  /** 账号 id -> 今日签到状态与活动开放状态（undefined=查询中/未知） */
+  const [checkinMap, setCheckinMap] = useState<Record<string, TodayCheckinStatus>>({});
   const [autoTravelConfig, setAutoTravelConfig] = useState<TravelConfig | null>(null);
   const [autoTravelSaving, setAutoTravelSaving] = useState(false);
   /** 账号 id -> 今日旅行状态（undefined=查询中/未知） */
@@ -320,7 +322,7 @@ export default function AccountsPage() {
     if (!accounts.length) return;
     let cancelled = false;
     void fetchTodayCheckinMap(
-      accounts.map((account) => account.id),
+      accounts,
       () => cancelled,
     ).then((next) => {
       if (!cancelled && Object.keys(next).length > 0) {
@@ -475,14 +477,17 @@ export default function AccountsPage() {
           ? t("签到成功")
           : res.result === "already"
             ? t("今天已签到")
-            : t("签到失败");
+            : res.result === "inactive"
+              ? t("签到活动未开放")
+              : t("签到失败");
       const description = `${a.nickname || a.email || a.id}${res.error ? `：${res.error}` : ""}`;
       if (res.result === "error") toast.error(label, { description });
+      else if (res.result === "inactive") toast.info(label, { description });
       else toast.success(label, { description });
       // 刷新该账号的今日签到状态
       try {
         const st = await api.getCheckinStatus(a.id);
-        if (st.ok) setCheckinMap((prev) => ({ ...prev, [a.id]: st.todayCheckedIn }));
+        if (st.ok) setCheckinMap((prev) => ({ ...prev, [a.id]: { checkedIn: st.todayCheckedIn, active: st.active ?? (a.edition !== "international") } }));
       } catch {
         /* ignore */
       }
@@ -509,47 +514,41 @@ export default function AccountsPage() {
     }
   }
 
-  /**
-   * 刷新按钮：先跑一轮批量签到并重查今日签到状态，再强制刷新**当前档位**账号积分。
-   *
-   * 国际版没有签到接口，所以国际版标签页下跳过签到，只刷新积分。
-   */
+  /** 批量签到覆盖两版账号，再强制刷新当前标签页的积分。 */
   async function onRefreshCredits() {
     const scope = editionAccounts;
     if (!scope.length || refreshingCredits || checkinAllRunning) return;
-    const checkinAvailable = editionTab !== "international";
     setCheckinAllRunning(true);
     try {
-      if (checkinAvailable) {
-        try {
-          const res = await api.checkinAll();
-          const entries = res.accounts ?? [];
-          const success = entries.filter((e) => e.result === "success").length;
-          const already = entries.filter((e) => e.result === "already").length;
-          const failed = entries.filter((e) => e.result === "error").length;
-          // 国际版账号会被后端标记为 unsupported，不计入失败
-          const considered = entries.filter((e) => e.result !== "unsupported").length;
-          const parts: string[] = [];
-          if (success > 0) parts.push(t("{p0} 个签到成功", { p0: (success) }));
-          if (already > 0) parts.push(t("{p0} 个已签到", { p0: (already) }));
-          if (failed > 0) parts.push(t("{p0} 个失败", { p0: (failed) }));
-          const summary = parts.length > 0 ? parts.join("，") : t("无账号需要签到");
-          if (considered > 0 && failed === considered) {
-            toast.error(t("签到失败"), { description: summary });
-          } else {
-            toast.success(t("签到完成"), { description: summary });
-          }
-          // 批量签到后重查全部账号的今日签到状态，无需切换页面即反映最新结果
-          const next = await fetchTodayCheckinMap(accounts.map((account) => account.id));
-          if (Object.keys(next).length > 0) {
-            setCheckinMap((prev) => ({ ...prev, ...next }));
-          }
-        } catch (e) {
-          toast.error(t("批量签到失败"), { description: api.asError(e) });
+      try {
+        const res = await api.checkinAll();
+        const entries = res.accounts ?? [];
+        const success = entries.filter((e) => e.result === "success").length;
+        const already = entries.filter((e) => e.result === "already").length;
+        const inactive = entries.filter((e) => e.result === "inactive").length;
+        const failed = entries.filter((e) => e.result === "error").length;
+        const considered = entries.filter((e) => e.result !== "unsupported").length;
+        const parts: string[] = [];
+        if (success > 0) parts.push(t("{p0} 个签到成功", { p0: (success) }));
+        if (already > 0) parts.push(t("{p0} 个已签到", { p0: (already) }));
+        if (inactive > 0) parts.push(t("{p0} 个活动未开放", { p0: (inactive) }));
+        if (failed > 0) parts.push(t("{p0} 个失败", { p0: (failed) }));
+        const summary = parts.length > 0 ? parts.join("，") : t("无账号需要签到");
+        if (considered > 0 && failed === considered) {
+          toast.error(t("签到失败"), { description: summary });
+        } else {
+          toast.success(t("签到完成"), { description: summary });
         }
+        // 批量签到后重查全部账号的今日签到状态，无需切换页面即反映最新结果
+        const next = await fetchTodayCheckinMap(accounts);
+        if (Object.keys(next).length > 0) {
+          setCheckinMap((prev) => ({ ...prev, ...next }));
+        }
+      } catch (e) {
+        toast.error(t("批量签到失败"), { description: api.asError(e) });
       }
       await refreshCredits(scope.map((account) => account.id));
-      if (checkinAvailable) {
+      if (editionTab !== "international") {
         await loadTravelMap(scope.map((account) => account.id));
         toast.success(t("积分到期情况已刷新"));
       } else {
@@ -811,7 +810,7 @@ export default function AccountsPage() {
           </TabsList>
           <TooltipProvider delayDuration={400}>
             <div className="flex flex-wrap items-center gap-2">
-              <div className={cn("mr-2 flex items-center gap-2", editionTab === "international" && "hidden")}>
+              <div className="mr-2 flex items-center gap-2">
                 <label htmlFor="accounts-auto-checkin" className="cursor-pointer text-xs font-medium text-muted-foreground">
                   {t("自动签到")}
                 </label>
@@ -866,7 +865,7 @@ export default function AccountsPage() {
                         className="size-8 rounded-lg"
                         disabled={refreshingCredits || checkinAllRunning || editionAccounts.length === 0}
                         onClick={() => void onRefreshCredits()}
-                        aria-label={editionTab === "international" ? t("国际版无签到接口，此处只刷新积分") : t("签到并刷新全部账号积分")}
+                        aria-label={t("签到全部账号，并刷新当前版本积分")}
                       >
                         <RefreshCw className={refreshingCredits || checkinAllRunning ? "animate-spin" : undefined} />
                       </Button>
@@ -876,24 +875,22 @@ export default function AccountsPage() {
                 <TooltipContent side="top">
                   {api.isDemoMode()
                     ? t("演示模式下不可操作")
-                    : editionTab === "international"
-                      ? t("国际版无签到接口，此处只刷新积分")
-                      : t("签到并刷新全部账号积分")}
+                    : t("签到全部账号，并刷新当前版本积分")}
                 </TooltipContent>
               </Tooltip>
             </div>
           </TooltipProvider>
         </div>
         <TabsContent value={editionTab} className="min-w-0 rounded-xl focus-visible:ring-2 focus-visible:ring-ring/50">
-        {/* 国际版能力说明：这些限制在后端也有对应的档位门控 */}
-        {editionTab === "international" && accounts.length > 0 && (
-          <p className="mb-3 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
-            国际版（WorkBuddy AI）使用独立的认证文件与进程，切换只影响该版本。
-            该档位<span className="font-medium text-foreground">{t("暂不支持")}</span>每日签到与成长中心（派猫猫）。
-            会话共享 / 复制作用于国际版自己的会话库；积分与 Token 刷新走
-            <code className="mx-1 rounded bg-background px-1">www.workbuddy.ai</code>。
-          </p>
-        )}
+          {/* 国际版能力说明：签到路径依据社区报告，尚未获官方确认 */}
+          {editionTab === "international" && accounts.length > 0 && (
+            <p className="mb-3 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
+              国际版（WorkBuddy AI）使用独立的认证文件与进程，切换只影响该版本。
+              {t("国际版签到路径依据社区报告，未获官方确认；自动签到仅在活动开放且状态接口可用时提交。")}
+              成长中心（派猫猫）仍不可用。会话共享 / 复制作用于国际版自己的会话库；积分、Token 刷新和签到走
+              <code className="mx-1 rounded bg-background px-1">www.workbuddy.ai</code>。
+            </p>
+          )}
         {loading && accounts.length === 0 ? (
           <div role="status" className="flex items-center justify-center gap-2 rounded-xl border bg-card py-16 text-sm text-muted-foreground">
             <Loader2 className="size-5 animate-spin text-primary" />
@@ -923,7 +920,8 @@ export default function AccountsPage() {
                 onSetGroup={onSetGroup}
                 onCheckin={onCheckin}
                 onRefresh={onRefresh}
-                todayCheckedIn={checkinMap[a.id]}
+                todayCheckedIn={checkinMap[a.id]?.checkedIn}
+                todayCheckinActive={checkinMap[a.id]?.active}
                 travelStatus={travelMap[a.id]}
                 credit={creditMap[a.id]}
                 creditLoading={creditLoadingMap[a.id]}

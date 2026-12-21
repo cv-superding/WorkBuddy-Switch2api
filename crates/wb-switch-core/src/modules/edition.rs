@@ -1,7 +1,9 @@
 //! 版本（国内版 / 国际版）定义。
 //!
-//! 两个版本的差异全部实测确认（2026-09-24）：
-//!
+//! 客户端、认证文件与 API 域名差异实测确认（2026-09-24）；国际版签到路径来自社区报告：
+//! https://github.com/L0NE-6/WorkBuddy-Daily/blob/main/workbuddy_intl_daily.py
+//! 社区实现非官方文档，路径/字段可能变化。
+
 //! | 项 | 国内版 | 国际版 |
 //! |---|---|---|
 //! | 官方认证文件 | `workbuddy-desktop.info` | `workbuddy-desktop-ai.info` |
@@ -149,9 +151,11 @@ impl Edition {
         }
     }
 
-    /// 是否支持每日签到。**国际版无签到接口**，上游一律跳过。
+    /// 是否支持每日签到路径。
+    ///
+    /// 国际版的社区报告实现尚未由官方文档确认。
     pub fn supports_checkin(self) -> bool {
-        matches!(self, Edition::Domestic)
+        true
     }
 
     /// 是否支持成长中心（派猫猫旅行）。**仅国内版**。

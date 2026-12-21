@@ -621,6 +621,8 @@ export function revealAppInFinder(): Promise<void> {
 export async function getCheckinStatus(accountId: string): Promise<{
   ok: boolean;
   todayCheckedIn: boolean;
+  /** International activity state from community-reported status response; not an official contract. */
+  active?: boolean;
   error?: string;
   raw?: unknown;
 }> {
@@ -628,6 +630,7 @@ export async function getCheckinStatus(accountId: string): Promise<{
     return screenshotDemoResponse("get_checkin_status", { accountId }) as {
       ok: boolean;
       todayCheckedIn: boolean;
+      active?: boolean;
       error?: string;
       raw?: unknown;
     };
@@ -640,13 +643,14 @@ export async function getCheckinStatus(accountId: string): Promise<{
         email: string;
         ok: boolean;
         todayCheckedIn: boolean;
+        active?: boolean;
         error?: string;
         raw?: unknown;
       }[];
     }>("get_checkin_status");
     const one = all.accounts.find((a) => a.accountId === accountId);
     return one
-      ? { ok: one.ok, todayCheckedIn: one.todayCheckedIn, error: one.error, raw: one.raw }
+      ? { ok: one.ok, todayCheckedIn: one.todayCheckedIn, active: one.active, error: one.error, raw: one.raw }
       : { ok: false, todayCheckedIn: false, error: t("未找到账号") };
   }
   return call("get_checkin_status", { accountId });

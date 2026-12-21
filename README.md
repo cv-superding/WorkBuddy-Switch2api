@@ -112,7 +112,7 @@ xattr -rd com.apple.quarantine "/Applications/WorkBuddy-Switch2api.app"
 | 账号管理 | OAuth 扫码登录、从本机导入、手动添加 token、删除账号 |
 | **账号分组** | 给账号标注「桌面端 / 反代API / 未分组」，账号卡片直接显示标签；反代页按分组挑选出站账号 |
 | 账号切换 | 备份认证文件 → 关闭 WorkBuddy → 写入目标账号 → 重启，切换过程实时进度反馈 |
-| **国内版 / 国际版** | 账号按客户端档位分开管理。国内版 = `WorkBuddy` + `workbuddy-desktop.info` + `www.codebuddy.cn`；国际版 = `WorkBuddyAI` + `workbuddy-desktop-ai.info` + `www.workbuddy.ai`。扫码登录、从本机导入、切换、Token 刷新、积分查询都按档位走对应域名与进程；账号页用「国内版 / 国际版」标签页分开显示。会话共享 / 复制按档位作用于各自的 `workbuddy.db`；国际版暂不支持每日签到与成长中心 |
+| **国内版 / 国际版** | 账号按客户端档位分开管理。国内版 = `WorkBuddy` + `workbuddy-desktop.info` + `www.codebuddy.cn`；国际版 = `WorkBuddyAI` + `workbuddy-desktop-ai.info` + `www.workbuddy.ai`。扫码登录、从本机导入、切换、Token 刷新、积分查询和签到都按档位走对应域名与进程；账号页用「国内版 / 国际版」标签页分开显示。国际版签到路径依据 [WorkBuddy-Daily 社区实现](https://github.com/L0NE-6/WorkBuddy-Daily/blob/main/workbuddy_intl_daily.py)，不是官方接口文档，尚未在生产端验证；只有状态接口确认活动开放且今日未领时才提交。会话共享 / 复制按档位作用于各自的 `workbuddy.db`；成长中心（派猫猫）仍暂不支持 |
 | **API 反代** | 内置 OpenAI 兼容网关：账号池轮转与失败冷却、按分组挑号、流式与非流式、`/v1/chat/completions`、`/v1/models`、`/healthz`、`/usage-stats`。**国内版与国际版各占一个独立入口**，同时开着互不影响 |
 | **反代取模型 ID** | 反代页有「获取模型ID」按钮：一键拉出可用模型列表并弹窗展示，逐个或整体复制 —— 不用再查文档猜客户端里 `model` 填什么。目录探测走 `/v3/config`（主）+ 企业端点（兜底）两路并发，结果与 `/v1/models`、版本校验放行**同一口径**；`/v1/models` 另透出上游真实下发的上下文 / 输出上限与能力标记 |
 | **反代分版本** | 国内版和国际版是两套上游、**模型列表不一样**，反代侧按版本分流：账号拆成「反代API · 国内版 / 国际版」两组；请求按 `model` 自动挑对应版本的账号（不再让国际版专属模型落到国内版）。两个入口**各列本版模型**（不混两档），`owned_by` 标出 `workbuddy-cn` / `workbuddy-intl` |
