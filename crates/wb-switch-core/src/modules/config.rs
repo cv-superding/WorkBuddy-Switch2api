@@ -177,7 +177,8 @@ pub fn default_checkin_config() -> Value {
         "enabled": true,
         "start_hour": 6,
         "end_hour": 12,
-        "keepalive_days": 0,
+        // Refresh only when expiry is within a week; zero is an explicit force-all setting.
+        "keepalive_days": 7,
         "lazy_refresh_hours": 24,
         // 不自动签到的账号（账号 id 列表，不按昵称/邮箱匹配）：勾选后自动周期与批量签到跳过它们。
         "excluded_account_ids": [],
@@ -836,6 +837,7 @@ mod tests {
         assert_eq!(cfg.get("enabled").and_then(Value::as_bool), Some(true));
         assert_eq!(cfg.get("start_hour").and_then(Value::as_i64), Some(6));
         assert_eq!(cfg.get("end_hour").and_then(Value::as_i64), Some(12));
+        assert_eq!(cfg.get("keepalive_days").and_then(Value::as_i64), Some(7));
     }
 
     #[test]

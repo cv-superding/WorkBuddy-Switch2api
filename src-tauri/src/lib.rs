@@ -53,7 +53,9 @@ fn spawn_background_loops() {
     });
 
     tauri::async_runtime::spawn(async move {
-        let mut last_keepalive_day = String::new();
+        // Do not rotate every account just because the app was launched; wait until the
+        // next local day for the first scheduled keepalive pass.
+        let mut last_keepalive_day = modules::checkin::date_str(None);
         let mut last_rotate_at: i64 = 0;
         loop {
             // 自动轮换（CodeBuddy CLI）：按配置间隔执行
@@ -71,7 +73,7 @@ fn spawn_background_loops() {
                 }
             }
             let today = modules::checkin::date_str(None);
-            if today != last_keepalive_day {
+            if modules::refresh::should_run_keepalive_on_day(&last_keepalive_day, &today) {
                 last_keepalive_day = today;
                 let _ = modules::refresh::run_keepalive_cycle().await;
             }

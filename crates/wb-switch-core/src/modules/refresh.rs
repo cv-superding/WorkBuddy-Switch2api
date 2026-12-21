@@ -18,9 +18,8 @@ static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 同一账号两次自动刷新（启动补跑 / 每日保活）的最小间隔：20 小时。
 ///
-/// `keepalive_days` 默认 0 时，每次启动或后台补跑都可能刷新全部账号；一天重启
-/// 几次就会把 refresh token 轮换几次，而同一账号同时还在 WorkBuddy 客户端 /
-/// CodeBuddy IDE 里被独立轮换，容易被上游判成 token 重用并吊销整个会话。
+/// 强制保活（keepalive_days=0）可能在每次启动都刷新全部账号；客户端 / IDE 也会独立
+/// 轮换 refresh token，重复提交容易被上游判成 token 重用并吊销整个会话。
 const MIN_AUTO_REFRESH_INTERVAL_MS: i64 = 20 * 3600 * 1000;
 
 /// 最近一次刷新是否仍在最小自动刷新间隔内，且 access token 还未临近过期。
@@ -705,8 +704,26 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
     account
 }
 
-/// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
-/// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
+/// Whether the daily keepalive loop has reached a day it has not processed yet.
+pub fn should_run_keepalive_on_day(last_day: &str, today: &str) -> bool {
+    !today.is_empty() && today != last_day
+}
+
+fn should_keepalive(account: &Value, now: i64, keep_days: i64) -> bool {
+    if recently_refreshed(account, now) {
+        return false;
+    }
+    let exp = account.get("expiresAt").and_then(Value::as_i64);
+    get_str(account, "access_token").is_none()
+        || keep_days <= 0
+        || match exp {
+            Some(e) => now >= e || e - now < keep_days * 24 * 3600 * 1000,
+            None => true,
+        }
+}
+
+/// 保活检查：每天由后台循环调用一次。默认只刷新剩余不足 7 天的账号；显式设置
+/// keepalive_days <= 0 时保留「强制刷新全部账号」行为。
 ///
 /// 高频保活是为了避免官方服务端清理闲置的 refresh 会话——曾出现闲置数天后
 /// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
@@ -726,16 +743,7 @@ pub async fn run_keepalive_cycle() -> Value {
     for acc in accounts {
         let mut acc = restore_stored_credentials(&acc);
         let now = now_ms();
-        if recently_refreshed(&acc, now) {
-            continue;
-        }
-        let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = get_str(&acc, "access_token").is_none() || keep_days <= 0
-            || match exp {
-                Some(e) => now >= e || e - now < keep_days * 24 * 3600 * 1000,
-                None => true,
-            };
-        if !stale {
+        if !should_keepalive(&acc, now, keep_days) {
             continue;
         }
         // 🔴 加密信封凭据无法保活：switch 手上只有密文，打不了刷新接口。
@@ -1255,6 +1263,36 @@ mod tests {
 
         let no_timestamp = json!({"expiresAt": now + 86_400_000});
         assert!(!recently_refreshed(&no_timestamp, now), "缺少 refreshedAt 时按旧逻辑尝试");
+    }
+
+    #[test]
+    fn keepalive_schedule_does_not_run_immediately_on_startup() {
+        let startup_day = "2026-12-21";
+        assert!(!should_run_keepalive_on_day(startup_day, startup_day));
+        assert!(should_run_keepalive_on_day(startup_day, "2026-12-22"));
+        assert!(!should_run_keepalive_on_day(startup_day, ""));
+    }
+
+    #[test]
+    fn default_keepalive_skips_healthy_accounts_but_explicit_zero_still_forces_refresh() {
+        let now = 1_800_000_000_000i64;
+        let default_days = crate::modules::config::default_checkin_config()["keepalive_days"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(default_days, 7);
+
+        let healthy = json!({
+            "access_token": "synthetic-access", "refresh_token": "synthetic-refresh",
+            "expiresAt": now + 30 * 86_400_000,
+        });
+        assert!(!should_keepalive(&healthy, now, default_days), "default startup check must not rotate a healthy account");
+
+        let expiring = json!({
+            "access_token": "synthetic-access", "refresh_token": "synthetic-refresh",
+            "expiresAt": now + 3 * 86_400_000,
+        });
+        assert!(should_keepalive(&expiring, now, default_days), "accounts inside the configured window remain eligible");
+        assert!(should_keepalive(&healthy, now, 0), "zero remains an explicit force-all setting");
     }
 
     #[test]

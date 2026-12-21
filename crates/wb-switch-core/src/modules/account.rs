@@ -353,6 +353,61 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
+/// Replace credentials with the just-stopped official client's snapshot for the same UID/edition.
+/// Unlike ordinary upserts, do not retain older plaintext credentials over client envelopes.
+pub(crate) fn persist_client_credentials(updated: &Value) -> Result<Value, String> {
+    update_accounts(|accounts| {
+        let index = replace_client_credentials_in(accounts, updated)?;
+        Ok(accounts[index].clone())
+    })
+}
+
+fn replace_client_credentials_in(accounts: &mut [Value], updated: &Value) -> Result<usize, String> {
+    let uid = get_str(updated, "uid")
+        .filter(|uid| !uid.trim().is_empty())
+        .ok_or_else(|| "客户端认证记录缺少 UID，无法同步凭据".to_string())?;
+    let edition = crate::modules::edition::edition_of(updated);
+    let id = get_str(updated, "id");
+    let matches_identity = |saved: &Value| {
+        get_str(saved, "uid").as_deref() == Some(uid.as_str())
+            && crate::modules::edition::edition_of(saved) == edition
+    };
+    let by_id = id.as_deref().and_then(|id| {
+        accounts.iter().position(|saved| {
+            get_str(saved, "id").as_deref() == Some(id) && matches_identity(saved)
+        })
+    });
+    let index = by_id
+        .or_else(|| accounts.iter().position(matches_identity))
+        .ok_or_else(|| "账号库中找不到对应版本和 UID 的账号，无法同步客户端凭据".to_string())?;
+
+    let saved = &mut accounts[index];
+    for key in [
+        "access_token",
+        "refresh_token",
+        "token_type",
+        "domain",
+        "expiresAt",
+        "refreshExpiresAt",
+        "refreshedAt",
+        "auth_raw",
+    ] {
+        match updated.get(key) {
+            Some(value) => saved[key] = value.clone(),
+            None => {
+                if let Some(object) = saved.as_object_mut() {
+                    object.remove(key);
+                }
+            }
+        }
+    }
+    saved.as_object_mut().unwrap().remove("needs_relogin");
+    saved.as_object_mut().unwrap().remove("needs_relogin_reason");
+    saved["session_revoked"] = json!(false);
+    sync_credentials_encrypted(saved);
+    Ok(index)
+}
+
 /// 内存实现，便于单测。
 pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     let id = get_str(updated, "id");
@@ -549,6 +604,49 @@ mod tests {
         let second_id = get_str(&accounts[1], "id").unwrap();
         upsert_account_in(&mut accounts, &json!({ "id": second_id, "uid": "u2", "nickname": "二号改" }));
         assert_eq!(accounts.len(), 2, "重复刷新不该复制记录");
+    }
+
+    #[test]
+    fn client_credential_reconciliation_preserves_envelopes_and_edition_identity() {
+        let envelope = json!({ "$wbEncrypted": 1, "envelope": "synthetic-client-envelope" });
+        let mut accounts = vec![
+            json!({
+                "id": "domestic-u1", "uid": "u1", "edition": "domestic", "group": "work",
+                "access_token": "stale-access", "refresh_token": "stale-refresh",
+                "needs_relogin": true, "needs_relogin_reason": "stale credentials",
+            }),
+            json!({
+                "id": "international-u1", "uid": "u1", "edition": "international",
+                "access_token": "other-edition-access", "refresh_token": "other-edition-refresh",
+            }),
+        ];
+        let current = json!({
+            "uid": "u1", "edition": "domestic",
+            "access_token": envelope,
+            "refresh_token": { "$wbEncrypted": 1, "envelope": "synthetic-refresh-envelope" },
+            "token_type": "Bearer", "domain": "www.codebuddy.cn",
+            "expiresAt": 5000, "refreshExpiresAt": 9000, "refreshedAt": 4000,
+            "auth_raw": { "auth": {
+                "accessToken": { "$wbEncrypted": 1, "envelope": "synthetic-client-envelope" },
+                "refreshToken": { "$wbEncrypted": 1, "envelope": "synthetic-refresh-envelope" }
+            } },
+        });
+
+        let index = replace_client_credentials_in(&mut accounts, &current).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(accounts[0]["id"], "domestic-u1", "retain the account-store identity");
+        assert_eq!(accounts[0]["group"], "work", "retain unrelated account metadata");
+        assert_eq!(accounts[0]["access_token"], current["access_token"], "preserve the encrypted envelope verbatim");
+        assert_eq!(accounts[0]["refresh_token"], current["refresh_token"]);
+        assert_eq!(accounts[0]["auth_raw"], current["auth_raw"]);
+        assert_eq!(accounts[0]["credentials_encrypted"], true);
+        assert!(accounts[0].get("needs_relogin").is_none(), "current client credentials heal stale relogin state");
+        assert_eq!(accounts[1]["access_token"], "other-edition-access", "do not update another edition's same UID");
+
+        let unknown_identity = json!({
+            "uid": "u2", "edition": "international", "access_token": "synthetic-a", "refresh_token": "synthetic-r"
+        });
+        assert!(replace_client_credentials_in(&mut accounts, &unknown_identity).is_err());
     }
 
     /// 无 id 的历史记录被采集覆盖时也要收敛出 id（否则每轮刷新都加一条副本）。
