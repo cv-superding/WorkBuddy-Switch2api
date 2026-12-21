@@ -28,6 +28,43 @@ pub const DESKTOP_VERSION: &str = "5.13.2";
 /// 官方桌面端内置 CLI 的版本号（UA 第三段）。
 pub const DESKTOP_CLI_VERSION: &str = "2.185.0";
 
+/// 官方 Linux 国内版桌面端的版本号。
+///
+/// 腾讯的 Linux 渠道（`copilot.tencent.com/v2/update?platform=workbuddy-linux-x64-deb`）
+/// 截至 2026-12-22 最新仍是 5.11.8，没有 5.13.x 的 Linux 版。
+/// 只用于国内版：国际版没有对应抓包，仍用 [`DESKTOP_VERSION`]。
+pub const LINUX_CN_DESKTOP_VERSION: &str = "5.11.8";
+/// 官方 Linux 国内版 5.11.8 内置 CLI 的版本号。
+pub const LINUX_CN_DESKTOP_CLI_VERSION: &str = "2.176.0";
+
+/// 反代出站时按哪个平台的官方客户端组装请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl ClientPlatform {
+    /// 本进程所在平台。
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            ClientPlatform::Windows
+        } else if cfg!(target_os = "macos") {
+            ClientPlatform::MacOs
+        } else {
+            ClientPlatform::Linux
+        }
+    }
+
+    /// 是否使用官方 Linux 国内版的请求形态。
+    ///
+    /// 所有 Linux 分支都从这里判断，国际版永远不会命中。
+    pub fn is_linux_domestic(self, edition: Edition) -> bool {
+        self == ClientPlatform::Linux && edition == Edition::Domestic
+    }
+}
+
 /// 本机正在使用的官方桌面端版本号。
 ///
 /// 从 `versions/<ver>/WorkBuddy-app.exe` 的目录名探测；探测不到才退回
@@ -70,9 +107,36 @@ pub fn desktop_version() -> String {
 ///
 /// 国内 chat 与 token 刷新都必须带它：上游按「UA 是否像官方桌面端」判渠道，
 /// 刷新链路拿浏览器 UA 去打，会被风控连同 refresh token 一起吊销。
-pub fn desktop_user_agent() -> String {
-    let version = desktop_version();
-    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{DESKTOP_CLI_VERSION}")
+pub fn desktop_user_agent(edition: Edition) -> String {
+    desktop_user_agent_for(ClientPlatform::current(), edition)
+}
+
+/// 按平台与档位取 UA。
+pub fn desktop_user_agent_for(platform: ClientPlatform, edition: Edition) -> String {
+    let version = desktop_version_for(platform, edition);
+    let cli = desktop_cli_version_for(platform, edition);
+    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}")
+}
+
+/// 按平台与档位取桌面端版本号。
+///
+/// Linux 国内版是固定值，不读也不写 [`desktop_version`] 的探测缓存，
+/// 因此不会影响国际版；其余组合沿用 [`desktop_version`]。
+pub fn desktop_version_for(platform: ClientPlatform, edition: Edition) -> String {
+    if platform.is_linux_domestic(edition) {
+        LINUX_CN_DESKTOP_VERSION.to_string()
+    } else {
+        desktop_version()
+    }
+}
+
+/// 按平台与档位取内置 CLI 版本号（UA 第三段、请求体 `harnessVersion`）。
+pub fn desktop_cli_version_for(platform: ClientPlatform, edition: Edition) -> &'static str {
+    if platform.is_linux_domestic(edition) {
+        LINUX_CN_DESKTOP_CLI_VERSION
+    } else {
+        DESKTOP_CLI_VERSION
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -470,6 +534,27 @@ pub fn edition_of(acc: &serde_json::Value) -> Edition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_identity_applies_only_to_the_domestic_edition() {
+        // 先取国内版再取国际版：国内版的值不能经缓存泄漏到国际版。
+        assert_eq!(
+            desktop_user_agent_for(ClientPlatform::Linux, Edition::Domestic),
+            "WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0"
+        );
+        assert_eq!(
+            desktop_user_agent_for(ClientPlatform::Linux, Edition::International),
+            format!("WorkBuddy/{0} WorkBuddy/{0} CLI/{DESKTOP_CLI_VERSION}", desktop_version())
+        );
+        #[cfg(not(windows))]
+        assert_eq!(desktop_version(), DESKTOP_VERSION);
+        for edition in [Edition::Domestic, Edition::International] {
+            for platform in [ClientPlatform::Windows, ClientPlatform::MacOs] {
+                assert_eq!(desktop_version_for(platform, edition), desktop_version());
+                assert_eq!(desktop_cli_version_for(platform, edition), DESKTOP_CLI_VERSION);
+            }
+        }
+    }
 
     #[test]
     fn file_names_match_measured_values() {

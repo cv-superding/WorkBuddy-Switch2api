@@ -35,9 +35,12 @@ fn confirmed_free(catalog: &EditionModels, model: &str) -> bool {
 
 /// Check the exact outgoing model on each attempt. A missing price is a policy
 /// refusal (None), so the transport retry loop never retries a price refusal.
+/// `payload` is the encoded `body` (possibly gzipped); `request` already carries
+/// the matching `Content-Type` / `Content-Encoding` headers.
 pub(super) async fn send_chat(
     request: reqwest::RequestBuilder,
     body: &Value,
+    payload: Vec<u8>,
     require_free: bool,
     catalog: impl std::future::Future<Output = Result<EditionModels, String>>,
 ) -> Option<reqwest::Result<reqwest::Response>> {
@@ -48,7 +51,7 @@ pub(super) async fn send_chat(
             return None;
         }
     }
-    Some(request.json(body).send().await)
+    Some(request.body(payload).send().await)
 }
 
 fn route_enabled(route: &ModelRouting, id: &str) -> bool {
@@ -236,7 +239,9 @@ mod tests {
                 Ok(from_config(&data))
             };
             let body = json!({"model":"chat-a", "messages":[{"role":"user","content":attempt.to_string()}]});
-            let sent = send_chat(client.post(&chat_url), &body, attempt != 4, catalog).await;
+            let request = client.post(&chat_url).header("Content-Type", "application/json");
+            let payload = serde_json::to_vec(&body).unwrap();
+            let sent = send_chat(request, &body, payload, attempt != 4, catalog).await;
             if matches!(attempt, 0 | 4) {
                 assert_eq!(sent.unwrap().unwrap().status(), StatusCode::OK);
             } else {

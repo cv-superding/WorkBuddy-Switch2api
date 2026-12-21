@@ -70,6 +70,10 @@ pub async fn current() -> Option<String> {
     if std::env::var_os("WB_SWITCH_DISABLE_DEVICE_TOKEN").is_some() {
         return None;
     }
+    // 只有 Windows 实现了采集；其它平台每次都走一遍失败 + 熔断日志没有意义。
+    if !cfg!(windows) {
+        return None;
+    }
     if let Some(token) = fresh_cached() {
         return Some(token);
     }
