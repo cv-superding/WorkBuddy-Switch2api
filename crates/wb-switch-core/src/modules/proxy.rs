@@ -17,6 +17,7 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -2355,6 +2356,66 @@ fn strip_env_injection(text: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+/// Convert provider-shaped error bodies into the OpenAI `error` envelope.
+/// WorkBuddy uses `code` + `msg` / `displayMsg`; compatible gateways may use
+/// `error.message` or `message`. Provider-only details are retained verbatim.
+fn normalize_upstream_error(text: &str) -> Value {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|value| {
+            [
+                "/error/message",
+                "/error/msg",
+                "/message",
+                "/msg",
+                "/displayMsg/en",
+                "/displayMsg/zh",
+                "/displayTips/en",
+                "/displayTips/zh",
+            ]
+            .into_iter()
+            .find_map(|path| value.pointer(path).and_then(Value::as_str))
+            .or_else(|| value.get("error").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| {
+            let fallback = text.trim();
+            if fallback.is_empty() {
+                "Upstream returned an error without a message."
+            } else {
+                fallback
+            }
+        });
+    const MAX_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
+    let message = if message.len() > MAX_ERROR_MESSAGE_BYTES {
+        format!("{}…", &message[..cut_at(message, MAX_ERROR_MESSAGE_BYTES)])
+    } else {
+        message.to_string()
+    };
+
+    let mut error = json!({
+        "message": message,
+        "type": "upstream_error",
+        "provider_error": text,
+    });
+    let code = parsed.as_ref().and_then(|value| {
+        value
+            .pointer("/error/code")
+            .or_else(|| value.get("code"))
+            .or_else(|| value.pointer("/error/errorCode"))
+    });
+    if let Some(code) = code.filter(|code| code.is_string() || code.is_number()) {
+        error["code"] = code.clone();
+    }
+    json!({ "error": error })
+}
+
+fn normalized_upstream_error_response(status: StatusCode, text: &str) -> Response {
+    (status, Json(normalize_upstream_error(text))).into_response()
+}
+
 /// 上游失败体里是否带某个业务码（形如 `"code":11133` 或 `"code": 11133`）。
 ///
 /// 🔴 不要直接 `text.contains("11128")`：`requestId` 是 32 位十六进制，
@@ -4211,7 +4272,26 @@ async fn messages_compat(
         .to_string();
     let openai = crate::modules::anthropic::anthropic_to_openai(&body);
 
-    let resp = chat_completions(State(st), h, Json(openai)).await;
+    let openai_body = match serde_json::to_vec(&openai) {
+        Ok(body) => Bytes::from(body),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": "Could not serialize the translated request.",
+                        "type": "server_error",
+                    }
+                })),
+            )
+                .into_response()
+        }
+    };
+    h.insert(
+        "content-type",
+        HeaderValue::from_static("application/json"),
+    );
+    let resp = chat_completions(State(st), h, openai_body).await;
     let status = resp.status();
     if !status.is_success() {
         // 错误（版本防火墙 / 无可用号 / 上游报错）原样给回去，客户端能直接看到原因
@@ -4311,14 +4391,162 @@ async fn messages_count_tokens(
     Json(json!({ "input_tokens": est })).into_response()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ChatRequestError {
+    message: &'static str,
+    param: Option<&'static str>,
+    code: &'static str,
+}
+
+/// Accept the media types supported by Axum's JSON extractor while parsing the
+/// body manually to produce OpenAI-shaped errors for invalid JSON and shapes.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get("content-type").and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json"
+        || media_type
+            .strip_prefix("application/")
+            .is_some_and(|subtype| subtype.ends_with("+json"))
+}
+
+/// Parse the OpenAI-compatible request body and report malformed payloads using
+/// the same error envelope as the proxy API. Validation is deliberately
+/// structural: valid provider-specific message fields and content are left
+/// untouched for the existing compatibility path.
+fn parse_chat_request(body: &[u8]) -> Result<Value, ChatRequestError> {
+    let invalid = |message, param, code| ChatRequestError {
+        message,
+        param,
+        code,
+    };
+    let incoming: Value = serde_json::from_slice(body)
+        .map_err(|_| invalid("Request body must be valid JSON.", None, "invalid_json"))?;
+    let Some(object) = incoming.as_object() else {
+        return Err(invalid(
+            "Request body must be a JSON object.",
+            None,
+            "invalid_request",
+        ));
+    };
+    let Some(messages) = object.get("messages") else {
+        return Err(invalid(
+            "The 'messages' field is required.",
+            Some("messages"),
+            "missing_messages",
+        ));
+    };
+    let Some(messages) = messages.as_array() else {
+        return Err(invalid(
+            "The 'messages' field must be an array.",
+            Some("messages"),
+            "invalid_messages",
+        ));
+    };
+    if messages.is_empty() {
+        return Err(invalid(
+            "The 'messages' field must contain at least one message.",
+            Some("messages"),
+            "empty_messages",
+        ));
+    }
+    for message in messages {
+        if !message.is_object() {
+            return Err(invalid(
+                "Each message must be a JSON object.",
+                Some("messages"),
+                "invalid_message",
+            ));
+        }
+        if message
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role.trim().is_empty())
+        {
+            return Err(invalid(
+                "Each message must have a non-empty string 'role'.",
+                Some("messages"),
+                "invalid_message_role",
+            ));
+        }
+    }
+    if let Some(model) = object.get("model") {
+        if model.as_str().is_none() {
+            return Err(invalid(
+                "The 'model' field must be a string.",
+                Some("model"),
+                "invalid_model",
+            ));
+        }
+        if model.as_str().is_some_and(|model| model.trim().is_empty()) {
+            return Err(invalid(
+                "The 'model' field must not be empty.",
+                Some("model"),
+                "invalid_model",
+            ));
+        }
+    }
+    if object.get("stream").is_some_and(|stream| !stream.is_boolean()) {
+        return Err(invalid(
+            "The 'stream' field must be a boolean.",
+            Some("stream"),
+            "invalid_stream",
+        ));
+    }
+    Ok(incoming)
+}
+
+fn invalid_chat_request(error: ChatRequestError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": error.message,
+                "type": "invalid_request_error",
+                "param": error.param,
+                "code": error.code,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn unsupported_chat_content_type() -> Response {
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(json!({
+            "error": {
+                "message": "Content-Type must be application/json.",
+                "type": "invalid_request_error",
+                "param": "Content-Type",
+                "code": "unsupported_media_type",
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn chat_completions(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(mut incoming): Json<Value>,
+    body: Bytes,
 ) -> Response {
     if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
+    if !is_json_content_type(&headers) {
+        return unsupported_chat_content_type();
+    }
+    let mut incoming = match parse_chat_request(&body) {
+        Ok(incoming) => incoming,
+        Err(error) => return invalid_chat_request(error),
+    };
     let want_stream = incoming
         .get("stream")
         .and_then(Value::as_bool)
@@ -4676,6 +4904,7 @@ async fn chat_completions(
                         "account": account_name,
                         "model": model,
                         "resetAt": reset_at,
+                        "provider_error": text,
                     }
                 })),
             )
@@ -4816,11 +5045,17 @@ async fn chat_completions(
                 )
             }
         } else {
-            text
+            return normalized_upstream_error_response(status, &text);
         };
         return (
             status,
-            Json(json!({"error": {"message": message, "type": "upstream_error"}})),
+            Json(json!({
+                "error": {
+                    "message": message,
+                    "type": "upstream_error",
+                    "provider_error": text,
+                }
+            })),
         )
             .into_response();
     };
@@ -5339,6 +5574,104 @@ pub fn restart_proxy_server() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_parser_preserves_valid_openai_payloads() {
+        let input = br#"{
+            "model":"example-chat-model",
+            "stream":true,
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"hello"}]},
+                {"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call-1","content":"result"}
+            ],
+            "max_completion_tokens":1234,
+            "response_format":{"type":"json_object"},
+            "metadata":{"client":"fixture"}
+        }"#;
+        let parsed = parse_chat_request(input).expect("valid OpenAI request should parse");
+        assert_eq!(parsed, serde_json::from_slice::<Value>(input).unwrap());
+    }
+
+    #[test]
+    fn chat_parser_rejects_invalid_openai_shapes_with_specific_codes() {
+        let fixtures: &[(&[u8], &str)] = &[
+            (b"{", "invalid_json"),
+            (b"[]", "invalid_request"),
+            (b"{}", "missing_messages"),
+            (br#"{"messages":"hello"}"#, "invalid_messages"),
+            (br#"{"messages":[]}"#, "empty_messages"),
+            (br#"{"messages":["not an object"]}"#, "invalid_message"),
+            (br#"{"messages":[{"role":4}]}"#, "invalid_message_role"),
+            (br#"{"messages":[{"role":"user"}],"model":4}"#, "invalid_model"),
+            (br#"{"messages":[{"role":"user"}],"stream":"true"}"#, "invalid_stream"),
+        ];
+
+        for (body, expected_code) in fixtures {
+            let error = parse_chat_request(body).expect_err("invalid fixture should be rejected");
+            assert_eq!(error.code, *expected_code, "fixture: {}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn chat_content_type_allows_json_and_rejects_unsupported_media() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_json_content_type(&headers), "missing content type stays rejected");
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("Application/JSON; charset=utf-8"),
+        );
+        assert!(is_json_content_type(&headers));
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("application/vnd.example+json"),
+        );
+        assert!(is_json_content_type(&headers));
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        assert!(!is_json_content_type(&headers));
+    }
+
+    #[test]
+    fn normalized_provider_error_keeps_message_code_and_exact_original_body() {
+        let raw = r#"{"code":11102,"msg":"model not found","displayMsg":{"en":"Model is unavailable"},"requestId":"fixture-id"}"#;
+        let response = normalize_upstream_error(raw);
+        assert_eq!(response["error"]["type"], "upstream_error");
+        assert_eq!(response["error"]["message"], "model not found");
+        assert_eq!(response["error"]["code"], 11102);
+        assert_eq!(response["error"]["provider_error"], raw);
+    }
+
+    #[test]
+    fn normalized_openai_error_keeps_standard_fields_and_raw_body() {
+        let raw = r#"{"error":{"message":"bad request","code":"invalid_argument"}}"#;
+        let response = normalize_upstream_error(raw);
+        assert_eq!(response["error"]["message"], "bad request");
+        assert_eq!(response["error"]["code"], "invalid_argument");
+        assert_eq!(response["error"]["provider_error"], raw);
+    }
+
+    #[test]
+    fn normalized_upstream_error_keeps_the_provider_http_status() {
+        let response = normalized_upstream_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"code":11102,"msg":"model not found"}"#,
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn malformed_request_responses_use_openai_status_codes() {
+        let bad_json = invalid_chat_request(ChatRequestError {
+            message: "Request body must be valid JSON.",
+            param: None,
+            code: "invalid_json",
+        });
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unsupported_chat_content_type().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+    }
 
     mod config_loader_regressions {
         use super::*;
