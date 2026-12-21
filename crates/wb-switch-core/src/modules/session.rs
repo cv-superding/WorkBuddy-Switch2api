@@ -24,6 +24,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -814,44 +815,118 @@ fn insert_edge_sync_mapping(db_path: &Path, new_cid: &str, target_uid: &str) -> 
 }
 
 /// 把已共享会话的云端映射切到目标账号，返回实际写入的会话数量。
+///
+/// 读取映射表一次并在单个事务里批量更新/插入。此前每个会话都执行一条
+/// `WHERE session_id = ? OR conversation_id = ?` 自动提交；对话数多时既会
+/// 全表扫描，又可能触发数千次 WAL 提交，导致切号长时间卡住。
 fn reassign_edge_sync_mappings(db_path: &Path, session_ids: &[String], target_uid: &str) -> i64 {
     if session_ids.is_empty() || !db_path.is_file() {
         return 0;
     }
-    let Some(conn) = open_db(db_path, false) else {
+    let Some(mut conn) = open_db(db_path, false) else {
         return 0;
     };
     if !table_exists(&conn, "edge_sync_mapping") {
         return 0;
     }
 
+    let wanted: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
+    let existing: Vec<(Option<String>, Option<String>)> = {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT session_id, conversation_id FROM edge_sync_mapping")
+        else {
+            return 0;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        }) else {
+            return 0;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+
     let channel = format!("convmsg:{target_uid}");
     let now = now_secs();
-    let mut written = 0;
-    for session_id in session_ids {
-        let updated = conn.execute(
-            "UPDATE edge_sync_mapping SET msg_channel = ?1 \
-             WHERE session_id = ?2 OR conversation_id = ?2",
-            rusqlite::params![&channel, session_id],
-        );
-        match updated {
-            Ok(rows) if rows > 0 => written += 1,
-            Ok(_) => {
-                if conn
-                    .execute(
-                        "INSERT OR REPLACE INTO edge_sync_mapping \
-                         (session_id, conversation_id, msg_channel, created_at) VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![session_id, session_id, &channel, now],
-                    )
-                    .is_ok()
-                {
-                    written += 1;
-                }
+    let Ok(tx) = conn.transaction() else {
+        return 0;
+    };
+    let mut matched_inputs: HashSet<String> = HashSet::new();
+    let mut update_session_ids: HashSet<String> = HashSet::new();
+    let mut update_conversation_ids: HashSet<String> = HashSet::new();
+    for (session_id, conversation_id) in &existing {
+        if let Some(sid) = session_id.as_deref().filter(|id| wanted.contains(id)) {
+            matched_inputs.insert(sid.to_string());
+            update_session_ids.insert(sid.to_string());
+        }
+        if let Some(cid) = conversation_id
+            .as_deref()
+            .filter(|id| wanted.contains(id))
+        {
+            matched_inputs.insert(cid.to_string());
+            if let Some(sid) = session_id {
+                update_session_ids.insert(sid.clone());
+            } else {
+                update_conversation_ids.insert(cid.to_string());
             }
-            Err(_) => {}
         }
     }
-    written
+
+    {
+        let Ok(mut update_session) = tx.prepare(
+            "UPDATE edge_sync_mapping SET msg_channel = ?1 WHERE session_id = ?2",
+        ) else {
+            return 0;
+        };
+        for session_id in &update_session_ids {
+            if update_session.execute(rusqlite::params![&channel, session_id]).is_err() {
+                return 0;
+            }
+        }
+        let Ok(mut update_conversation) = tx.prepare(
+            "UPDATE edge_sync_mapping SET msg_channel = ?1 WHERE conversation_id = ?2",
+        ) else {
+            return 0;
+        };
+        for conversation_id in &update_conversation_ids {
+            if update_conversation
+                .execute(rusqlite::params![&channel, conversation_id])
+                .is_err()
+            {
+                return 0;
+            }
+        }
+    }
+
+    {
+        let Ok(mut insert) = tx.prepare(
+            "INSERT OR REPLACE INTO edge_sync_mapping \
+             (session_id, conversation_id, msg_channel, created_at) VALUES (?1, ?2, ?3, ?4)",
+        ) else {
+            return 0;
+        };
+        for session_id in session_ids {
+            if matched_inputs.contains(session_id.as_str()) {
+                continue;
+            }
+            if insert
+                .execute(rusqlite::params![session_id, session_id, &channel, now])
+                .is_ok()
+            {
+                matched_inputs.insert(session_id.clone());
+            }
+        }
+    }
+
+    if tx.commit().is_err() {
+        return 0;
+    }
+    session_ids
+        .iter()
+        .filter(|session_id| matched_inputs.contains(session_id.as_str()))
+        .count() as i64
 }
 
 /// 切换前把勾选的会话复制到目标账号（国内版；保留旧签名）。
@@ -1540,6 +1615,88 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_file(edge_db);
+    }
+
+    #[test]
+    fn reassign_edge_sync_mappings_handles_conversation_alias_and_missing_rows() {
+        let edge_db = temp_db("mapping-alias");
+        let conn = Connection::open(&edge_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE edge_sync_mapping (
+                session_id TEXT PRIMARY KEY, conversation_id TEXT,
+                msg_channel TEXT, created_at INTEGER);
+             INSERT INTO edge_sync_mapping VALUES
+                ('storage-id', 'public-conversation-id', 'convmsg:old', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let written = reassign_edge_sync_mappings(
+            &edge_db,
+            &["public-conversation-id".to_string(), "missing-id".to_string()],
+            "uid-new",
+        );
+        assert_eq!(written, 2);
+
+        let conn = Connection::open(&edge_db).unwrap();
+        let old_row: String = conn
+            .query_row(
+                "SELECT msg_channel FROM edge_sync_mapping WHERE session_id='storage-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let inserted: String = conn
+            .query_row(
+                "SELECT msg_channel FROM edge_sync_mapping WHERE session_id='missing-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_row, "convmsg:uid-new");
+        assert_eq!(inserted, "convmsg:uid-new");
+        let _ = std::fs::remove_file(edge_db);
+    }
+
+    #[test]
+    fn reassign_edge_sync_mappings_scales_to_large_shared_library() {
+        let edge_db = temp_db("mapping-large");
+        let mut conn = Connection::open(&edge_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE edge_sync_mapping (
+                session_id TEXT PRIMARY KEY, conversation_id TEXT,
+                msg_channel TEXT, created_at INTEGER);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO edge_sync_mapping
+                     (session_id, conversation_id, msg_channel, created_at)
+                     VALUES (?1, ?2, 'convmsg:old', 1)",
+                )
+                .unwrap();
+            for index in 0..1200 {
+                let id = format!("bulk-{index:04}");
+                insert.execute(rusqlite::params![&id, &id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let ids: Vec<String> = (0..1200).map(|index| format!("bulk-{index:04}")).collect();
+        assert_eq!(reassign_edge_sync_mappings(&edge_db, &ids, "uid-new"), 1200);
+        let conn = Connection::open(&edge_db).unwrap();
+        let updated: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM edge_sync_mapping WHERE msg_channel='convmsg:uid-new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated, 1200);
         let _ = std::fs::remove_file(edge_db);
     }
 
