@@ -58,3 +58,6 @@ dist.bak-*
 
 # 备份 dist 用的目录（误提交过一次）
 dist.release/
+
+# Git worktrees created locally
+.worktrees/
