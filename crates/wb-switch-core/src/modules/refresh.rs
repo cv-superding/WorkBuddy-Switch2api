@@ -766,9 +766,9 @@ where
 
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
-        // A bare HTTP status is not an explicit business/auth rejection. Keep the one
-        // unambiguous HTTP auth response (401) as relogin-worthy; other status-only
-        // responses (e.g. a non-JSON 403 from a gateway) should remain retryable later.
+        // A bare HTTP status (including 401) is not an explicit credential refusal.
+        // Keep the existing account and back off unless the response body explicitly
+        // identifies a revoked refresh token or invalid_grant.
         if resp
             .get("http_status")
             .and_then(Value::as_u64)
@@ -1205,6 +1205,39 @@ mod tests {
     /// 明确吊销（12153 / invalid_grant / externalRevocation）要单独标记
     /// `session_revoked` 并给出可执行文案；裸 12153（如 Session doesn't have
     /// required client）不能误判成吊销。
+    #[tokio::test]
+    async fn bare_http_401_keeps_credentials_and_backs_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let account = json!({
+            "id": "bare-401",
+            "uid": "bare-401-user",
+            "access_token": "old-access",
+            "refresh_token": "r"
+        });
+        let calls = AtomicUsize::new(0);
+        let request = |_: String, _: HashMap<String, String>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(json!({"http_status": 401, "code": 401}))
+        };
+
+        for _ in 0..2 {
+            let result = refresh_account_token_with(
+                account.clone(),
+                Vec::new,
+                |_: &Value| panic!("bare HTTP 401 must not persist a relogin flag"),
+                &request,
+                |_: &Value, _: Option<&str>| panic!("bare HTTP 401 is not success"),
+            )
+            .await;
+            assert_eq!(result["access_token"], "old-access");
+            assert_eq!(result["refresh_token"], "r");
+            assert_ne!(result["needs_relogin"], true);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "backoff suppresses immediate retry");
+        assert_eq!(classify_refresh_auth_failure(&json!({"http_status": 401})), None);
+    }
+
     #[tokio::test]
     async fn explicit_revocation_marks_session_revoked_with_clear_reason() {
         let account = json!({
