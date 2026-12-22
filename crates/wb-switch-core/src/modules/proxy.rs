@@ -116,17 +116,6 @@ const BREAKER_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// 参数错误、内容被拦这类客户端错误直接透传，换号只会浪费别的账号。
 const MAX_ACCOUNT_RETRY: usize = 2;
 
-/// 上游「渠道校验」（`11128`）的最大重试次数。
-///
-/// 这个码**不是账号的问题**（同号读接口 200、打 chat 端点 11128），也**不一定**是
-/// 请求内容的问题。历史上它表现为间歇软拦截 —— 上游自己的文案就在邀请重发
-/// （`displayMsg.zh = "请求被拦截，请重新发送"`），所以值得重试一两次。
-///
-/// 🔴 但 2026-10-17 起国际版实测是**持续**拦截（5/5 号、4 种 UA、合规最小请求全挂），
-/// 重试只是把延迟拉长。所以重试次数保持很小、且**重试耗尽后绝不冷却账号**
-/// （理由与判据见 4xx 分支里 `is_channel_block` 那段注释）。
-const MAX_CHANNEL_RETRY: usize = 2;
-
 /// 上游**连接层**失败（DNS 解析不了 / 超时 / 连接被拒绝 / TLS 重置）的最大重试次数。
 ///
 /// 🔴 连接层失败**不是账号的问题**，绝不能拿它去冷却账号。
@@ -2627,8 +2616,7 @@ const MODEL_RETRY_BACKOFF_MS: [u64; MAX_MODEL_RETRY] = [1_000, 3_000, 8_000];
 /// 冻它只会把整个账号池拖空。理由见 4xx 分支里的实测记录。
 fn is_channel_block(text: &str) -> bool {
     // 🔴 必须先排除 11140：它的 msg 也是 `request illegal`（与 11128 一字不差），
-    // 只按 msg 判会把「账号被风控限制」误当成「渠道校验」，于是去重试 + 自愈，
-    // 在一个注定 403 的号上反复送请求。
+    // 只按 msg 判会把「账号被风控限制」误当成「渠道校验」。
     if is_account_restricted(text) {
         return false;
     }
@@ -2636,6 +2624,35 @@ fn is_channel_block(text: &str) -> bool {
     has_upstream_code(text, "11128")
         || text.contains("unapproved channel")
         || text.contains("request illegal")
+}
+
+fn upstream_retry_disabled(incoming: &Value) -> bool {
+    incoming.pointer("/retry_policy/retry").and_then(Value::as_bool) == Some(false)
+}
+
+fn should_retry_account_error(
+    status: StatusCode,
+    retries_disabled: bool,
+    channel_block: bool,
+    retry_count: usize,
+) -> bool {
+    !retries_disabled
+        && !channel_block
+        && retry_count < MAX_ACCOUNT_RETRY
+        && (status.as_u16() == 429 || status.is_server_error())
+}
+
+fn channel_block_error_message(edition_label: &str, status: u16, retries_disabled: bool) -> String {
+    let retry_note = if retries_disabled {
+        "请求中的 retry_policy.retry=false，未执行代理自动重发。"
+    } else {
+        "对这类策略拒绝不会自动重发。"
+    };
+    format!(
+        "上游拒绝了这次请求（{edition_label}，HTTP {status}）。这是上游对客户端或渠道的策略拒绝，\
+         不能据此认定账号失效；该错误不会触发换号或账号冷却。{retry_note}\
+         请使用上游批准的客户端/渠道，或向上游确认访问权限。"
+    )
 }
 
 /// 上游 APISIX / openresty 边缘网关返回的 **HTML 401**。
@@ -5026,20 +5043,14 @@ async fn chat_completions(
         .unwrap_or_else(|_| "{}".to_string()),
     );
 
-    // 🔴 发请求 + 「渠道校验软拦截」重试，见 MAX_CHANNEL_RETRY。
-    // 重试时**重新生成**会话头族（chat_headers 里的 id 是每次调用现算的），
-    // 免得同一个 request id 被上游当成重复包直接判掉。
-    let mut channel_retry = 0usize;
+    // DSH 等兼容客户端可在请求体中显式关闭代理侧自动重试。
+    let retries_disabled = upstream_retry_disabled(&incoming);
     let mut transport_retry = 0usize;
     let mut model_retry = 0usize;
     // 换号重试次数：只在「换号可能解决」的错误上消耗（429 / 5xx）。
     let mut account_retry = 0usize;
     // 版本名在多处文案里要用（传输失败 / 渠道校验），提前取一次。
     let edition_label = st.edition.label();
-    // 11128 自愈：第一次撞上 `unapproved channel`（负载变体）时，
-    // 用最大强度归一化重造一份请求再试 —— 见 sanitize_messages_aggressive。
-    let mut self_healed = false;
-    let mut send_body = upstream_body.clone();
     let resp = loop {
         let target_url = chat_url(&acc);
         let request_url = match node_bridge.as_ref() {
@@ -5056,13 +5067,13 @@ async fn chat_completions(
         for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
         }
-        let r = match req.json(&send_body).send().await {
+        let r = match req.json(&upstream_body).send().await {
             Ok(r) => r,
             Err(e) => {
                 // 🔴 连接层失败：**不冷却账号**（原因见 MAX_TRANSPORT_RETRY）。
                 // 退避重试几次应对瞬时抖动；仍失败就回 **502 + 可读原因**，
                 // 由客户端自己决定要不要再发 —— 号本身没坏，别把它冻掉。
-                if transport_retry < MAX_TRANSPORT_RETRY {
+                if !retries_disabled && transport_retry < MAX_TRANSPORT_RETRY {
                     let wait = TRANSPORT_RETRY_BACKOFF_MS[transport_retry];
                     transport_retry += 1;
                     eprintln!(
@@ -5085,12 +5096,17 @@ async fn chat_completions(
                 // 客户端会原样打给用户看，而用户看到「workbuddy.ai + 502」第一反应就是
                 // 「我的号是不是被封了」（2026-10-26 真实发生过）。
                 // 这里明确写清：连不上 ≠ 被拒，账号没坏，怎么处理。
+                let retry_summary = if retries_disabled {
+                    "请求策略禁用了自动重试".to_string()
+                } else {
+                    format!("已重试 {transport_retry} 次")
+                };
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
                         "error": {
                             "message": format!(
-                                "连不上上游（{edition_label}），已重试 {transport_retry} 次。\
+                                "连不上上游（{edition_label}），{retry_summary}。\
                                  这是**网络层**失败：DNS、超时、TLS 重置或线路抖动，\
                                  不是账号被封、不是鉴权失败、也不是频率超限 —— 账号本身是好的。\n\
                                  反代走**直连**（不读系统代理），线路一抖就会落到这里。\
@@ -5115,14 +5131,14 @@ async fn chat_completions(
         }
         let raw_status = r.status();
         let text = r.text().await.unwrap_or_default();
+        let channel_block = is_channel_block(&text);
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         let is_rate = raw_status.as_u16() == 429;
-        let is_5xx = raw_status.is_server_error();
-        if (is_rate || is_5xx) && account_retry < MAX_ACCOUNT_RETRY {
+        if should_retry_account_error(raw_status, retries_disabled, channel_block, account_retry) {
             account_retry += 1;
             if is_rate {
                 let cool = st.pool.mark_rate_limited(&uid, lease_edition);
@@ -5169,7 +5185,11 @@ async fn chat_completions(
         }
         // 🔴 模型侧瞬时故障（11133/11134/14003）：官方归类「模型侧状态」，
         // 重发即可能成功。**绝不能冷却账号** —— 见 is_transient_model_error。
-        if is_transient_model_error(&text) && model_retry < MAX_MODEL_RETRY {
+        if !channel_block
+            && !retries_disabled
+            && is_transient_model_error(&text)
+            && model_retry < MAX_MODEL_RETRY
+        {
             let wait = MODEL_RETRY_BACKOFF_MS[model_retry];
             model_retry += 1;
             eprintln!(
@@ -5179,42 +5199,11 @@ async fn chat_completions(
             tokio::time::sleep(Duration::from_millis(wait)).await;
             continue;
         }
-        if is_channel_block(&text) {
-            // 🔴 先试「自愈」：`unapproved channel` 是**负载**被判成非官方客户端，
-            // 用最大强度归一化重造请求往往能直接过（`request illegal` 是客户端身份
-            // 变体，改负载没用，所以只对前者做）。只做一次，避免死循环。
-            if !self_healed && text.contains("unapproved channel") {
-                self_healed = true;
-                let mut heal_degraded: Vec<String> = Vec::new();
-                let healed = build_upstream_body_ex(&incoming, st.edition, &mut heal_degraded, true);
-                if healed != send_body {
-                    eprintln!(
-                        "[反代] 上游判负载不合规（11128 unapproved channel），启用最大强度\
-                         归一化重试 (model={model}, uid={uid}): {}",
-                        degraded_summary(&heal_degraded)
-                    );
-                    send_body = healed;
-                    degraded.extend(heal_degraded);
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            }
-            if channel_retry < MAX_CHANNEL_RETRY {
-                channel_retry += 1;
-                // 退避：按次数递增，给上游的间歇判定留出恢复窗口。
-                tokio::time::sleep(Duration::from_millis(300 * channel_retry as u64)).await;
-                eprintln!(
-                    "[反代] 上游渠道校验拦下，第 {channel_retry}/{MAX_CHANNEL_RETRY} 次重试 \
-                     (model={model}, uid={uid})"
-                );
-                continue;
-            }
-        }
-        // 重试仍被拦、或本来就不是渠道校验的失败 → 才当账号/上游故障处理。
+        // 11128 是上游明确的策略拒绝，不是瞬时故障；拒绝后不再改写或重发请求。
         debug_dump(
             "last-failure.txt",
             &format!(
-                "status={}\nuid={uid}\nmodel={model}\nedition={}\nretries={channel_retry}\n\n{text}",
+                "status={}\nuid={uid}\nmodel={model}\nedition={}\nretries_disabled={retries_disabled}\nchannel_block={channel_block}\n\n{text}",
                 raw_status.as_u16(),
                 st.edition.label(),
             ),
@@ -5231,13 +5220,17 @@ async fn chat_completions(
         // 替代之前那坨双层转义的原始 JSON。
         // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
         // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = rate_limit_reset_ms(&text).or_else(|| {
-            if raw_status.as_u16() == 429 {
-                find_reset_datetime(&text)
-            } else {
-                None
-            }
-        });
+        let rate_limited_until = if channel_block {
+            None
+        } else {
+            rate_limit_reset_ms(&text).or_else(|| {
+                if raw_status.as_u16() == 429 {
+                    find_reset_datetime(&text)
+                } else {
+                    None
+                }
+            })
+        };
         if let Some(until_ms) = rate_limited_until {
             // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
             // 这个口径 ——「您也可以切换其他模型继续使用」）。另外给一次账号级
@@ -5331,9 +5324,10 @@ async fn chat_completions(
         }
         record_usage(&meta, None, false);
         // 429 但解析不出重置时刻时，也别把原始 JSON 糊给客户端 —— 给一句能读的话。
-        // 渠道校验（11128）同理：重试耗尽后原样透传只会让用户看到一坨双层转义的
-        // JSON，根本不知道自己该做什么。这里给一句可执行的话。
-        let message = if raw_status.as_u16() == 429 {
+        // 渠道拒绝优先分类：它不是账号频率限制，即使上游状态码异常也不能冷却账号。
+        let message = if channel_block {
+            channel_block_error_message(edition_label, raw_status.as_u16(), retries_disabled)
+        } else if raw_status.as_u16() == 429 {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
             )
@@ -5379,31 +5373,6 @@ async fn chat_completions(
                  期间建议先用国内版入口（国内版账号目前正常）。",
                 cooldown_h = restricted_cool.as_secs() / 3600,
             )
-        } else if is_channel_block(&text) {
-            // 两种 11128 变体成因不同，提示也要分开 —— 混在一起用户无从下手：
-            // - `unapproved channel`：**负载**被判成非官方客户端（角色/身份声明）
-            // - `request illegal`   ：**调用方**被判成非官方客户端（客户端身份）
-            if text.contains("unapproved channel") {
-                format!(
-                    "上游拒绝了这次请求：{edition_label}网关判定「负载不合规」\
-                     （11128 Illegal API invocation from an unapproved channel）。\
-                     已自动做最大强度归一化（角色收敛 + 去 name + 抹身份声明）重试仍被拦。\
-                     这不是账号失效、不是频率超限，换账号也不会解决。\n\
-                     这是腾讯风控在识别系统提示词里的**第三方 agent 身份声明**（典型是 \
-                     `DeepSeek Harness`）。DSH 用户可关掉原生开关 `includeHarnessIdentity`，\
-                     或把系统提示词里那段身份声明删掉，即可恢复。\n\
-                     若已关掉仍报，请开启 `~/.wb-switch/DEBUG_DUMP` 后复现一次，\
-                     把 `~/.wb-switch/dump/last-request.json` 发给作者定位。"
-                )
-            } else {
-                format!(
-                    "上游拒绝了这次调用：{edition_label}网关判定「调用方不是官方客户端」\
-                     （11128 request illegal），已自动重试 {channel_retry} 次仍被拦。\
-                     这不是账号失效，也不是频率超限 —— 该账号的只读接口仍然正常，换账号也不会解决。\
-                     这是上游对非官方客户端的策略拦截，本地无法绕过。可以稍后重试；\
-                     国内版入口通常比国际版宽松，必要时換用国内版。"
-                )
-            }
         } else {
             return normalized_upstream_error_response(status, &text);
         };
@@ -6425,15 +6394,54 @@ mod tests {
         assert_eq!(empty["byEdition"]["domestic"]["total"]["requests"], 0);
     }
 
-    /// 渠道校验软拦截（11128）要能被认出来 —— 它是**可重试**的，认错就会白冻一个号。
-    ///
-    /// 真实响应体长这样（上游把内层 JSON 当字符串塞进 `message`）：
-    /// `400: {"message":"{\"code\":11128,\"msg\":\"Illegal API invocation from an
-    /// unapproved channel\",...}","type":"upstream_error"}`
-    /// 🔴 业务码必须锚在 `"code":` 上。
-    ///
-    /// `requestId` 是 32 位十六进制，天然可能撞出 `11128` / `11133` 之类的子串；
-    /// 用裸 `contains` 会把别的错误误判成渠道校验 / 模型侧故障。
+    #[test]
+    fn channel_refusal_is_not_retried_or_routed_to_another_account() {
+        let refusal = r#"{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}"#;
+        assert!(is_channel_block(refusal));
+        assert!(!should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            true,
+            0,
+        ));
+        assert!(!should_retry_account_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false,
+            true,
+            0,
+        ));
+        assert!(!should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            true,
+            false,
+            0,
+        ));
+        assert!(should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            false,
+            0,
+        ));
+    }
+
+    #[test]
+    fn retry_policy_false_disables_automatic_retries() {
+        assert!(upstream_retry_disabled(&json!({"retry_policy": {"retry": false}})));
+        assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": true}})));
+        assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": "false"}})));
+        assert!(!upstream_retry_disabled(&json!({"model": "m"})));
+    }
+
+    #[test]
+    fn channel_refusal_error_does_not_recommend_bypassing_upstream_policy() {
+        let message = channel_block_error_message("国内版", 400, true);
+        assert!(message.contains("retry_policy.retry=false"));
+        assert!(message.contains("不会触发换号或账号冷却"));
+        assert!(!message.contains("includeHarnessIdentity"));
+        assert!(!message.contains("DEBUG_DUMP"));
+    }
+
+    /// 业务码必须锚在 `"code":` 上：`requestId` 可能包含类似 11128 的子串。
     #[test]
     fn upstream_code_must_be_anchored_not_substring() {
         // requestId 里含 11128，但真实业务码是 11133 → 不是渠道校验
