@@ -392,6 +392,24 @@ fn filter_windows_workbuddy_rows(rows: &[WindowsProcessRow]) -> Vec<WindowsProce
     out
 }
 
+fn filter_windows_workbuddy_rows_for_edition(
+    rows: &[WindowsProcessRow],
+    edition: Edition,
+) -> Vec<WindowsProcessRow> {
+    filter_windows_workbuddy_rows(rows)
+        .into_iter()
+        .filter(|row| {
+            let path_name = row
+                .exe_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            is_edition_workbuddy_exe_name(&row.name, edition)
+                || is_edition_workbuddy_exe_name(&path_name, edition)
+        })
+        .collect()
+}
+
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_TASKKILL_PID_BATCH_SIZE: usize = 64;
 
@@ -1433,14 +1451,7 @@ fn close_workbuddy_windows(edition: Edition, timeout_secs: i64) -> Result<(), St
     }
     // 🔴 只关目标档位：windows_workbuddy_process_rows 用家族前缀（workbuddy/codebuddy）
     // 抓 PID，会把 WorkBuddyAI 一起抓进来，切国内版时误杀国际版。这里按 edition 再过滤一层。
-    let rows: Vec<WindowsProcessRow> = rows
-        .into_iter()
-        .filter(|r| {
-            let name = r.name.as_str();
-            let path_name = r.exe_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            is_edition_workbuddy_exe_name(name, edition) || is_edition_workbuddy_exe_name(&path_name, edition)
-        })
-        .collect();
+    let rows = filter_windows_workbuddy_rows_for_edition(&rows, edition);
     if rows.is_empty() {
         return Ok(());
     }
@@ -1652,6 +1663,58 @@ mod tests {
             vec![newer, older]
         );
         assert!(windows_versioned_exe_candidates_in(&[fixture.0.join("missing")]).is_empty());
+    }
+
+    #[test]
+    fn close_filter_targets_only_the_requested_edition_process_rows() {
+        use super::{filter_windows_workbuddy_rows_for_edition, WindowsProcessRow};
+        use crate::modules::edition::Edition;
+        use std::path::PathBuf;
+
+        let rows = vec![
+            WindowsProcessRow {
+                pid: 101,
+                name: "WorkBuddy.exe".into(),
+                exe_path: None,
+            },
+            WindowsProcessRow {
+                pid: 102,
+                name: "WorkBuddy-app.exe".into(),
+                exe_path: None,
+            },
+            WindowsProcessRow {
+                pid: 201,
+                name: "WorkBuddyAI.exe".into(),
+                exe_path: None,
+            },
+            WindowsProcessRow {
+                pid: 202,
+                name: "launcher.exe".into(),
+                exe_path: Some(PathBuf::from(r"C:\Apps\WorkBuddyAI-app.exe")),
+            },
+            WindowsProcessRow {
+                pid: 301,
+                name: "CodeBuddy.exe".into(),
+                exe_path: None,
+            },
+            WindowsProcessRow {
+                pid: 302,
+                name: "WorkBuddyUpdateService.exe".into(),
+                exe_path: None,
+            },
+            WindowsProcessRow {
+                pid: 303,
+                name: "workbuddy-switch.exe".into(),
+                exe_path: None,
+            },
+        ];
+        let domestic = filter_windows_workbuddy_rows_for_edition(&rows, Edition::Domestic);
+        let international = filter_windows_workbuddy_rows_for_edition(&rows, Edition::International);
+        assert_eq!(domestic.iter().map(|row| row.pid).collect::<Vec<_>>(), vec![101, 102]);
+        assert_eq!(
+            international.iter().map(|row| row.pid).collect::<Vec<_>>(),
+            vec![201, 202],
+        );
     }
 
     #[test]
