@@ -12,6 +12,10 @@ use crate::modules::config::{accounts_file, atomic_write};
 
 static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 
+/// 本地展示字段长度上限（备注名称 / 自填手机号）。
+const NOTE_MAX_CHARS: usize = 32;
+const PHONE_NOTE_MAX_CHARS: usize = 32;
+
 fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
@@ -80,11 +84,31 @@ pub fn find_account(account_id: &str) -> Option<Value> {
 }
 
 /// 账号展示名（email → nickname → uid → unknown）。
+/// 从官方 profile_raw 读取脱敏手机号（如 177****6762）。
+fn profile_phone_number(acc: &Value) -> Option<String> {
+    acc.get("profile_raw")
+        .and_then(|p| p.get("phoneNumber"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 账号展示名：固定为「备注（名称） + 手机号」（自填完整号优先，官方脱敏号兜底）。
+///
+/// 旧版 `displayField` 三选一已废弃：字段保留在账号库仅用于兼容旧数据，不参与展示计算。
+/// 回退链 note → email → nickname → uid，保证到期查询、签到、切换等所有位置一致。
 pub fn account_display_name(acc: &Value) -> String {
-    get_str(acc, "email")
+    let name = get_str(acc, "note")
+        .or_else(|| get_str(acc, "email"))
         .or_else(|| get_str(acc, "nickname"))
         .or_else(|| get_str(acc, "uid"))
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let phone = get_str(acc, "phoneNote").or_else(|| profile_phone_number(acc));
+    match phone {
+        Some(phone) if phone != name => format!("{name} {phone}"),
+        _ => name,
+    }
 }
 
 /// 把任意 JSON 值收敛成「字符串或 null」。
@@ -154,6 +178,11 @@ pub fn account_meta(acc: &Value) -> Value {
         "uid": str_or_null(acc.get("uid")),
         "email": str_or_null(acc.get("email")),
         "nickname": str_or_null(acc.get("nickname")),
+        "phoneNumber": profile_phone_number(acc).map(Value::String).unwrap_or(Value::Null),
+        // 本地展示字段：备注名称 / 用户自填完整手机号 / 显示选择。
+        "phoneNote": str_or_null(acc.get("phoneNote")),
+        "note": str_or_null(acc.get("note")),
+        "displayField": str_or_null(acc.get("displayField")),
         "enterpriseName": str_or_null(acc.get("enterpriseName")),
         "expiresAt": num_or_null(acc.get("expiresAt")),
         "refreshExpiresAt": num_or_null(acc.get("refreshExpiresAt")),
@@ -270,6 +299,13 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
             }
         }
         for key in ["group", "lastSwitchedAt"] {
+            if let Some(value) = existing.get(key) {
+                collected[key] = value.clone();
+            }
+        }
+        // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方采集数据来：
+        // 命中已有账号时保留原值，避免扫码/导入覆盖掉用户备注。
+        for key in ["phoneNote", "note", "displayField"] {
             if let Some(value) = existing.get(key) {
                 collected[key] = value.clone();
             }
@@ -434,6 +470,16 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
         Some(index) => {
             let mut next = updated.clone();
             retain_plaintext_credentials(&mut next, &accounts[index]);
+            // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方数据来：updated 缺失时保留已有值。
+            if let Some(obj) = next.as_object_mut() {
+                for key in ["phoneNote", "note", "displayField"] {
+                    if !obj.contains_key(key) {
+                        if let Some(v) = accounts[index].get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
             sync_credentials_encrypted(&mut next);
             // 按 uid 命中时以本地 id 为准（即使刷新对象带了另一个 id）。
             if uid_index.is_some() {
@@ -985,6 +1031,183 @@ mod tests {
         let empty = account_meta(&json!({"id": "a2", "uid": "u2"}));
         assert!(empty["lastSwitchedAt"].is_null());
     }
+    // -----------------------------------------------------------------------
+    // 本地展示字段：备注 / 自填手机号 / 显示字段选择
+    // -----------------------------------------------------------------------
+
+    /// displayField = note / phone 时优先取对应字段，取不到回退原兜底链。
+    #[test]
+    fn display_name_ignores_legacy_display_field() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["note"] = json!("工作号");
+        acc["profile_raw"] = json!({"phoneNumber": "13800138000"});
+        let expected = "工作号 13800138000";
+        assert_eq!(account_display_name(&acc), expected);
+
+        // 旧版 displayField 残留任意值都不影响展示（固定「备注 + 手机号」）。
+        for field in ["note", "phone", "nickname", "email"] {
+            acc["displayField"] = json!(field);
+            assert_eq!(account_display_name(&acc), expected, "displayField={field} 不应改变展示");
+        }
+
+        acc["note"] = Value::Null;
+        assert_eq!(account_display_name(&acc), "小明 13800138000", "备注为空应回退昵称");
+        acc["profile_raw"] = Value::Null;
+        assert_eq!(account_display_name(&acc), "小明", "无手机号只显示昵称");
+    }
+
+    /// 备注/手机号同时存在时，所有展示名统一为「名称 + 手机号」。
+    #[test]
+    fn display_name_appends_phone_to_note() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["note"] = json!("春龙");
+        acc["phoneNote"] = json!("18127085326");
+        assert_eq!(account_display_name(&acc), "春龙 18127085326");
+
+        // 旧 displayField=phone 残留不影响：仍固定「备注 + 手机号」。
+        acc["displayField"] = json!("phone");
+        assert_eq!(account_display_name(&acc), "春龙 18127085326");
+
+        // 没有自填号时用官方脱敏号兜底。
+        acc["phoneNote"] = Value::Null;
+        acc["profile_raw"] = json!({"phoneNumber": "181****5326"});
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
+    }
+
+    /// account_meta 下发手机号（实时读 profile_raw）、备注与显示字段。
+    #[test]
+    fn account_meta_exposes_phone_note_and_display_field() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["profile_raw"] = json!({"phoneNumber": "13800138000"});
+        acc["note"] = json!("工作号");
+        acc["displayField"] = json!("phone");
+        let meta = account_meta(&acc);
+        assert_eq!(meta["phoneNumber"], "13800138000");
+        assert_eq!(meta["note"], "工作号");
+        assert_eq!(meta["displayField"], "phone");
+
+        // profile_raw 缺失或异常形态：手机号折叠为 null，不泄露对象。
+        let bare = account("a-2", Some("uid-2"), "小红", None);
+        let meta = account_meta(&bare);
+        assert!(meta["phoneNumber"].is_null());
+        assert!(meta["note"].is_null());
+        assert!(meta["displayField"].is_null());
+    }
+
+    /// 更新接口：设置 / 清空备注、切换显示字段、只更新传入项。
+    #[test]
+    fn update_account_display_sets_note_and_field() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        let updated = update_account_display_in(
+            &mut accounts,
+            "a-1",
+            &json!({"note": "  工作号  ", "displayField": "note"}),
+        )
+        .expect("valid patch should apply");
+        assert_eq!(updated["note"], "工作号", "备注应 trim");
+        assert_eq!(updated["displayField"], "note");
+
+        // 只改显示字段：备注保持。
+        update_account_display_in(&mut accounts, "a-1", &json!({"displayField": "nickname"}))
+            .expect("field-only patch should apply");
+        assert_eq!(accounts[0]["note"], "工作号");
+        assert_eq!(accounts[0]["displayField"], "nickname");
+
+        // 显式 null 与纯空白都等价于清空。
+        update_account_display_in(&mut accounts, "a-1", &json!({"note": null}))
+            .expect("null note should clear");
+        assert!(accounts[0]["note"].is_null());
+        update_account_display_in(&mut accounts, "a-1", &json!({"note": "   "}))
+            .expect("blank note should clear");
+        assert!(accounts[0]["note"].is_null());
+    }
+
+    /// 自填手机号：trim、清空、下发 meta，并作为 phone 显示字段的优先值。
+    #[test]
+    fn update_account_display_phone_note() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        let updated = update_account_display_in(
+            &mut accounts,
+            "a-1",
+            &json!({"phoneNote": " 138 0013 8000 ", "displayField": "phone"}),
+        )
+        .expect("valid phone note should apply");
+        assert_eq!(updated["phoneNote"], "138 0013 8000");
+        assert_eq!(account_meta(&updated)["phoneNote"], "138 0013 8000");
+        // 固定「名称 + 手机号」：无备注时名称回退昵称，不再因 displayField=phone 只显示号码。
+        assert_eq!(account_display_name(&updated), "小明 138 0013 8000");
+
+        update_account_display_in(&mut accounts, "a-1", &json!({"phoneNote": null}))
+            .expect("null phone note should clear");
+        assert!(accounts[0]["phoneNote"].is_null());
+        assert!(account_meta(&accounts[0])["phoneNote"].is_null());
+
+        let long = "1".repeat(PHONE_NOTE_MAX_CHARS + 1);
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"phoneNote": long})).is_err(),
+            "超长手机号应拒绝"
+        );
+    }
+
+    /// 更新接口的校验：非法字段 / 未知 id / 超长备注都不写入。
+    #[test]
+    fn update_account_display_rejects_invalid_patch() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"displayField": "email"}))
+                .is_err(),
+            "非白名单显示字段应拒绝"
+        );
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"note": 42})).is_err(),
+            "非字符串备注应拒绝"
+        );
+        assert!(
+            update_account_display_in(&mut accounts, "missing", &json!({"note": "x"})).is_err(),
+            "未知账号应报错"
+        );
+        let long = "字".repeat(NOTE_MAX_CHARS + 1);
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"note": long})).is_err(),
+            "超长备注应拒绝"
+        );
+        // 任一失败都不应留下部分更新。
+        assert!(accounts[0].get("note").is_none());
+        assert!(accounts[0].get("displayField").is_none());
+    }
+
+    /// 采集合并（扫码重登）保留本地备注与显示选择。
+    #[test]
+    fn collected_upsert_preserves_local_display_fields() {
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["note"] = json!("工作号");
+        existing["displayField"] = json!("note");
+        let mut accounts = vec![existing];
+
+        let collected = account("a-1", Some("uid-1"), "小明（官方更新）", None);
+        let saved = upsert_collected_account(&mut accounts, collected);
+        assert_eq!(saved["note"], "工作号");
+        assert_eq!(saved["displayField"], "note");
+        assert_eq!(saved["nickname"], "小明（官方更新）");
+    }
+
+    /// token 刷新路径（upsert_account_in）保留本地展示字段。
+    #[test]
+    fn refresh_upsert_preserves_local_display_fields() {
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["note"] = json!("工作号");
+        existing["displayField"] = json!("phone");
+        let mut accounts = vec![existing];
+
+        let refreshed = account("a-1", Some("uid-1"), "小明", None);
+        upsert_account_in(&mut accounts, &refreshed);
+        assert_eq!(accounts[0]["note"], "工作号");
+        assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
 }
 
 /// 删除账号（按 id）。
@@ -1015,6 +1238,83 @@ pub(crate) fn mark_switched_in(accounts: &mut [Value], account_id: &str, at: i64
         }
         None => false,
     }
+}
+
+/// 更新账号本地展示字段（备注 / 自填手机号 / 显示选择），落盘并返回 account_meta。
+pub fn update_account_display(account_id: &str, patch: &Value) -> Result<Value, String> {
+    let mut accounts = load_accounts();
+    let updated = update_account_display_in(&mut accounts, account_id, patch)?;
+    save_accounts(&accounts).map_err(|error| error.to_string())?;
+    Ok(account_meta(&updated))
+}
+
+/// 更新账号展示字段的内存实现（不落盘，便于单测）。
+/// 校验失败时不修改任何记录；成功时返回更新后的完整记录。
+pub fn update_account_display_in(
+    accounts: &mut [Value],
+    account_id: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    let index = accounts
+        .iter()
+        .position(|a| get_str(a, "id").as_deref() == Some(account_id))
+        .ok_or_else(|| "账号不存在".to_string())?;
+
+    let note_update = match patch.get("note") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(Value::Null)
+            } else if trimmed.chars().count() > NOTE_MAX_CHARS {
+                return Err(format!("备注不能超过 {NOTE_MAX_CHARS} 个字符"));
+            } else {
+                Some(Value::String(trimmed.to_string()))
+            }
+        }
+        Some(_) => return Err("备注格式无效".to_string()),
+    };
+    let phone_note_update = match patch.get("phoneNote") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(Value::Null)
+            } else if trimmed.chars().count() > PHONE_NOTE_MAX_CHARS {
+                return Err(format!("手机号不能超过 {PHONE_NOTE_MAX_CHARS} 个字符"));
+            } else {
+                Some(Value::String(trimmed.to_string()))
+            }
+        }
+        Some(_) => return Err("手机号格式无效".to_string()),
+    };
+    let field_update = match patch.get("displayField") {
+        None => None,
+        Some(value) => {
+            let field = value.as_str().unwrap_or("");
+            if !matches!(field, "nickname" | "phone" | "note") {
+                return Err("显示字段无效".to_string());
+            }
+            Some(Value::String(field.to_string()))
+        }
+    };
+
+    let obj = accounts[index]
+        .as_object_mut()
+        .ok_or_else(|| "账号记录损坏".to_string())?;
+    if let Some(note) = note_update {
+        obj.insert("note".to_string(), note);
+    }
+    if let Some(phone_note) = phone_note_update {
+        obj.insert("phoneNote".to_string(), phone_note);
+    }
+    if let Some(field) = field_update {
+        obj.insert("displayField".to_string(), field);
+    }
+
+    Ok(accounts[index].clone())
 }
 
 /// 导入本机当前账号（从认证文件读取）。

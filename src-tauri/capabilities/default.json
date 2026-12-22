@@ -9,6 +9,7 @@
     "opener:default",
     "updater:default",
     "notification:default",
+    "clipboard-manager:allow-write-text",
     "dialog:default",
     "dialog:allow-save"
   ]

@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import type { AccountMeta, Session } from "@/lib/types";
 
@@ -154,7 +155,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         shareSessions,
         copySessionIds: copySessions ? [...selected] : undefined,
       });
-      const nickname = account.nickname || account.email || account.uid || t("该账号");
+      const nickname = displayName(account);
       const targetEdition = isIntlAccount ? t("国际版") : t("国内版");
       const targetProduct = isIntlAccount ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
       const parts: string[] = [];
@@ -273,7 +274,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
           <DialogTitle>
             {t("切换到{p0}账号「{p1}」", {
               p0: isIntlAccount ? t("国际版") : t("国内版"),
-              p1: account?.nickname || account?.email || account?.uid || t("该账号"),
+              p1: account ? displayName(account) : t("该账号"),
             })}
           </DialogTitle>
           <DialogDescription>

@@ -755,6 +755,12 @@ pub fn get_proxy_status() -> Value {
     })
 }
 
+/// 更新账号本地展示字段（备注 / 自填手机号 / 显示选择）。
+#[tauri::command]
+pub fn update_account_display(account_id: String, patch: Value) -> Result<Value, String> {
+    account::update_account_display(&account_id, &patch)
+}
+
 /// 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。
 #[tauri::command]
 pub fn set_account_group(account_id: String, group: String) -> Result<Value, String> {

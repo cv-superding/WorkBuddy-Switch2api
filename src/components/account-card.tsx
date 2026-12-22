@@ -1,6 +1,7 @@
 import { t } from "@/lib/i18n";
 import { cleanCreditErrorMessage } from "@/lib/credit-error";
-import { ArrowRight, Check, CircleCheck, Clock3, Coins, Ellipsis, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
+import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -17,23 +18,11 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CodeBuddyCnIdeMark, CodeBuddyMark, WorkBuddyMark } from "@/components/product-marks";
 import { cn } from "@/lib/utils";
+import { accountIdentity, displayName } from "@/lib/account-display";
+import { avatarTone } from "@/lib/avatar-tone";
+import { copyToClipboard } from "@/lib/clipboard";
 import { demoModeEnabled } from "@/lib/demo-mode";
 import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type TravelStatus } from "@/lib/types";
-
-const AVATAR_TONES = [
-  "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300",
-  "bg-violet-500/15 text-violet-800 dark:text-violet-300",
-  "bg-sky-500/15 text-sky-800 dark:text-sky-300",
-  "bg-amber-500/15 text-amber-800 dark:text-amber-300",
-  "bg-rose-500/15 text-rose-800 dark:text-rose-300",
-  "bg-teal-500/15 text-teal-800 dark:text-teal-300",
-] as const;
-
-function avatarTone(name: string) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
-  return AVATAR_TONES[hash % AVATAR_TONES.length];
-}
 
 function formatCredits(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -99,15 +88,6 @@ function creditResources(credit?: CreditExpiry): CreditResource[] {
       return leftExpiry === rightExpiry ? left.index - right.index : leftExpiry - rightExpiry;
     })
     .map(({ resource }) => resource);
-}
-
-function accountIdentity(account: AccountMeta): string {
-  if (account.email) {
-    const [local, domain] = account.email.split("@");
-    if (!domain) return account.email;
-    return `${local.slice(0, 1)}${"*".repeat(Math.max(3, local.length - 1))}@${domain}`;
-  }
-  return account.uid ? `UID · ${account.uid}` : `ID · ${account.id}`;
 }
 
 const chipClass = "rounded-md px-1.5 py-0 text-[11px] font-medium";
@@ -188,6 +168,8 @@ interface Props {
   onDelete: (a: AccountMeta) => void;
   onCheckin?: (a: AccountMeta) => void;
   onRefresh?: (a: AccountMeta) => void;
+  /** 打开账号信息弹框（查看信息、编辑备注、选择显示字段）。 */
+  onShowInfo?: (a: AccountMeta) => void;
   onSwitch?: (a: AccountMeta) => void;
   /** 设置账号分组；不传则不显示分组入口。 */
   onSetGroup?: (a: AccountMeta, group: string) => void;
@@ -249,9 +231,28 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
+export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
-  const name = account.nickname || account.uid || t("未命名账号");
+  const [phoneCopied, setPhoneCopied] = useState(false);
+
+  // 完整号码只认自填的 phoneNote：官方下发的是脱敏号（151****8951），复制出去没有意义。
+  async function copyPhone() {
+    const full = (account.phoneNote ?? "").trim();
+    if (!full) {
+      toast.warning(t("官方只提供脱敏手机号，请在「账号信息」里填写完整号码"));
+      return;
+    }
+    try {
+      await copyToClipboard(full);
+      setPhoneCopied(true);
+      toast.success(t("已复制手机号"));
+      window.setTimeout(() => setPhoneCopied(false), 1500);
+    } catch (e) {
+      toast.error(t("复制手机号失败"), { description: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  // 卡片公开展示位：名称里的明文手机号打码；复制图标复制的仍是完整号码。
+  const name = displayName(account, { maskPhone: true });
   const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
   const avatarClass = avatarTone(name);
@@ -343,6 +344,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-40">
+                {onShowInfo && (
+                  <>
+                    <DropdownMenuItem onSelect={() => onShowInfo(account)}>
+                      <Info />{t("账号信息")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                )}
                 <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
                   <RefreshCw />{t("刷新 Token")}
                 </DropdownMenuItem>
@@ -378,7 +387,28 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         {compact ? (
           <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2">
             <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</span>
-            <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
+              {(account.phoneNote || account.phoneNumber) && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => void copyPhone()}
+                      aria-label={t("复制手机号")}
+                    >
+                      {phoneCopied ? (
+                        <Check className="size-3.5 text-primary" strokeWidth={2.5} />
+                      ) : (
+                        <Copy className="size-3.5" />
+                      )}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{t("复制手机号（自填完整号码）")}</TooltipContent>
+                </Tooltip>
+              )}
+            </div>
             <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden">{statusChips}</div>
             <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8">
               {workbuddyActive ? (
@@ -466,6 +496,25 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
                 <h3 className="truncate text-[15px] font-semibold leading-5" title={name}>{name}</h3>
+                {(account.phoneNote || account.phoneNumber) && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        className="shrink-0 cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => void copyPhone()}
+                        aria-label={t("复制手机号")}
+                      >
+                        {phoneCopied ? (
+                          <Check className="size-3.5 text-primary" strokeWidth={2.5} />
+                        ) : (
+                          <Copy className="size-3.5" />
+                        )}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">{t("复制手机号（自填完整号码）")}</TooltipContent>
+                  </Tooltip>
+                )}
                 {activeProductCount >= 2 && (
                   <Badge variant="success" className={chipClass}>{t("accounts.inUse", { count: activeProductCount })}</Badge>
                 )}

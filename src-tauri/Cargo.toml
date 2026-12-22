@@ -48,6 +48,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tauri-plugin-notification = "2"
+tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2.7.2"
 # 见上面 `[build-dependencies]` 的说明：这行是给 resolver 用的，源码里并未直接使用。
 indexmap = { version = "1.9", features = ["std"] }
