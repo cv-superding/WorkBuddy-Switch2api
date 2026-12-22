@@ -414,7 +414,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
                   </TooltipContent>
                 </Tooltip>
               )}
-              {codebuddyCnIdeActive ? (
+              {!isInternational(account) && (codebuddyCnIdeActive ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span className="relative inline-flex size-7 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
@@ -435,7 +435,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
                   </TooltipTrigger>
                   <TooltipContent side="top">{codebuddyCnIdeAvailable ? t("切换到 CodeBuddy IDE（会重启 IDE）") : t("未检测到 CodeBuddy IDE")}</TooltipContent>
                 </Tooltip>
-              )}
+              ))}
               {codebuddyCliActive ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -554,7 +554,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
               </TooltipContent>
             </Tooltip>
           )}
-          {codebuddyCnIdeActive ? <ProductCurrentState product="codebuddy-cn" compact /> : (
+          {!isInternational(account) && (codebuddyCnIdeActive ? <ProductCurrentState product="codebuddy-cn" compact /> : (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" disabled={featuresDisabled || !codebuddyCnIdeAvailable || !onSwitchCodebuddyCnIde || codebuddyCnIdeBusy} onClick={() => onSwitchCodebuddyCnIde?.(account)} aria-label={codebuddyCnIdeLoading ? t("正在切换 CodeBuddy IDE") : t("切换到 CodeBuddy IDE")} aria-busy={codebuddyCnIdeLoading}>
@@ -563,7 +563,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
               </TooltipTrigger>
               <TooltipContent side="top">{codebuddyCnIdeAvailable ? t("切换到 CodeBuddy IDE（会重启 IDE）") : t("未检测到 CodeBuddy IDE")}</TooltipContent>
             </Tooltip>
-          )}
+          ))}
           {codebuddyCliActive ? <ProductCurrentState product="codebuddy" compact /> : (
             <Tooltip>
               <TooltipTrigger asChild>

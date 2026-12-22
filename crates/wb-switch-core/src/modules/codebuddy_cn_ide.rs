@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::modules::account::{self, get_str, is_envelope};
+#[cfg(target_os = "macos")]
+use crate::modules::config::home_dir;
 use crate::modules::config::{
     atomic_write, clear_codebuddy_cn_app_cache, load_codebuddy_cn_app_cache, now_ms,
     save_codebuddy_cn_app_cache, store_dir,
 };
-#[cfg(target_os = "macos")]
-use crate::modules::config::home_dir;
+use crate::modules::edition::{edition_of, Edition};
 // 复用 process 模块带并发管道读取的正确实现；本地轮询版会在子进程输出
 // 超过 64KB（如 `ps -axo pid=,args=`）时因管道写满而死锁到超时。
 use crate::modules::process;
@@ -183,15 +184,37 @@ fn parse_token_from_secret(secret: &str) -> Option<(Option<String>, String)> {
 }
 
 fn match_account_for_token(uid: Option<&str>, token: &str) -> Option<Value> {
-    let accounts = account::load_accounts();
-    if let Some(uid) = uid.filter(|s| !s.is_empty()) {
-        if let Some(acc) = accounts.iter().find(|a| get_str(a, "uid").as_deref() == Some(uid)) {
-            return Some(acc.clone());
+    match_account_for_token_in(&account::load_accounts(), uid, token)
+}
+
+fn match_account_for_token_in(accounts: &[Value], uid: Option<&str>, token: &str) -> Option<Value> {
+    let mut domestic_accounts = accounts
+        .iter()
+        .filter(|account| edition_of(account) == Edition::Domestic);
+    if let Some(uid) = uid.filter(|uid| !uid.is_empty()) {
+        if let Some(account) = domestic_accounts.clone().find(|account| {
+            get_str(account, "uid").as_deref() == Some(uid)
+                && get_str(account, "access_token").as_deref() == Some(token)
+        }) {
+            return Some(account.clone());
+        }
+        if let Some(account) = domestic_accounts
+            .clone()
+            .find(|account| get_str(account, "uid").as_deref() == Some(uid))
+        {
+            return Some(account.clone());
         }
     }
-    accounts
-        .into_iter()
-        .find(|a| get_str(a, "access_token").as_deref() == Some(token))
+    domestic_accounts
+        .find(|account| get_str(account, "access_token").as_deref() == Some(token))
+        .cloned()
+}
+
+fn validate_cn_ide_account_edition(account: &Value) -> Result<(), String> {
+    if edition_of(account) != Edition::Domestic {
+        return Err("CodeBuddy CN IDE 仅支持国内版账号".to_string());
+    }
+    Ok(())
 }
 
 fn windows_image_stem(name: &str) -> &str {
@@ -967,8 +990,9 @@ pub fn status() -> Value {
 
 /// 切换 CodeBuddy CN IDE 账号：关进程 → 注入 secret → 启动。
 pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> {
-    let acc = account::find_account(account_id)
-        .ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    let acc =
+        account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    validate_cn_ide_account_edition(&acc)?;
     // 🔴 加密信封凭据取不到明文。绝不能拿空串往 vscdb 里写 —— 那会把 IDE
     // 已有的登录态弄坏。下面的 `get_str` 虽然也会拦住它，但会误报成
     // 「缺少 access_token」，这里提前给出准确原因。
@@ -1222,5 +1246,42 @@ mod tests {
         let bundle_kept = process::filter_ps_rows(&stdout, &macos_cn_bundle_patterns(None), self_pid);
         let bundle_pids: Vec<u32> = bundle_kept.iter().map(|(pid, _)| *pid).collect();
         assert_eq!(bundle_pids, vec![6001, 6004]);
+    }
+
+    #[test]
+    fn cn_ide_account_validation_rejects_international_accounts() {
+        let international = json!({
+            "id": "intl-account",
+            "uid": "same-uid",
+            "edition": "international",
+            "domain": "www.workbuddy.ai",
+            "access_token": "synthetic-international-access",
+        });
+        assert_eq!(
+            validate_cn_ide_account_edition(&international).unwrap_err(),
+            "CodeBuddy CN IDE 仅支持国内版账号"
+        );
+    }
+
+    #[test]
+    fn cn_ide_detection_prefers_domestic_token_for_duplicate_uid() {
+        let accounts = vec![
+            json!({
+                "id": "international-account",
+                "uid": "same-uid",
+                "edition": "international",
+                "access_token": "international-access",
+            }),
+            json!({
+                "id": "domestic-account",
+                "uid": "same-uid",
+                "edition": "domestic",
+                "access_token": "domestic-access",
+            }),
+        ];
+
+        let matched = match_account_for_token_in(&accounts, Some("same-uid"), "domestic-access")
+            .expect("the domestic account matching the native token should be selected");
+        assert_eq!(get_str(&matched, "id").as_deref(), Some("domestic-account"));
     }
 }
