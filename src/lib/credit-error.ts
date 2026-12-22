@@ -16,3 +16,9 @@ export function cleanCreditErrorMessage(message: string | null | undefined): str
   const title = /<title>([^<]*)<\/title>/i.exec(text)?.[1]?.trim();
   return title ? t("服务端拒绝了请求：{p0}", { p0: title }) : t("服务端返回了无法解析的错误响应");
 }
+
+/** 是否鉴权类失败（401/403/unauthorized）：用于把账号状态提示成「需要重新登录」而不是原始网关错误。 */
+export function isUnauthorizedError(message?: string | null): boolean {
+  if (!message) return false;
+  return /(^|\D)(401|403)(\D|$)|unauthorized|authorization required/i.test(message);
+}
