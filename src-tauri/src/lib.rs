@@ -106,6 +106,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init());
 
     #[cfg(desktop)]
@@ -204,6 +205,7 @@ pub fn run() {
             commands::save_proxy_edition_config,
             commands::get_proxy_status,
             commands::set_account_group,
+            commands::update_account_display,
             commands::get_proxy_usage,
             commands::reset_proxy_usage,
             commands::get_proxy_models,

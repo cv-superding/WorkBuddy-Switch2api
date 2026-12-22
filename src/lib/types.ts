@@ -1,11 +1,22 @@
 import { t } from "./i18n";
 // 与 Rust 后端命令返回结构对齐的类型定义（对照 server.py 各 API 响应）
 
+/** 本地显示字段偏好：note=备注名称 / phone=手机号 / nickname=昵称。 */
+export type DisplayField = "note" | "phone" | "nickname";
+
 export interface AccountMeta {
   id: string;
   uid: string | null;
   email: string | null;
   nickname: string | null;
+  /** 官方手机号（实时读 profile_raw，仅国内版账号可能有，且通常是脱敏号）。 */
+  phoneNumber?: string | null;
+  /** 本地自填手机号（完整号码，仅保存在本机，复制时优先使用）。 */
+  phoneNote?: string | null;
+  /** 本地备注（用户自填，不来自官方数据）。 */
+  note?: string | null;
+  /** 本地显示字段偏好。 */
+  displayField?: DisplayField | null;
   enterpriseName: string | null;
   expiresAt: number | null;
   refreshExpiresAt: number | null;

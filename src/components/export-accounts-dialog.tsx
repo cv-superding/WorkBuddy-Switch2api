@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import type { AccountMeta } from "@/lib/types";
 
@@ -23,9 +24,9 @@ interface Props {
   onExported?: (count: number) => void;
 }
 
-/** 账号展示名（与账号卡片一致）。 */
+/** 账号展示名（与账号卡片一致：备注 + 手机号优先）。 */
 function accountLabel(a: AccountMeta): string {
-  return a.nickname || a.email || a.uid || a.id;
+  return displayName(a);
 }
 
 /** 导出文件名：wb-switch-accounts-YYYY-MM-DD.json */

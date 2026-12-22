@@ -98,6 +98,16 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         {
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
+            // 本地展示字段（备注 / 自填手机号 / 显示选择）不从导入文件来：缺失时保留已有值。
+            if let Some(obj) = replaced.as_object_mut() {
+                for key in ["phoneNote", "note", "displayField"] {
+                    if !obj.contains_key(key) {
+                        if let Some(v) = existing.get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
             // 导入记录缺 id 时保留本地 id：账号库不允许出现无 id 记录
             //（删除按 id、列表 key、导出选择都依赖 id）。
             if account::get_str(&replaced, "id").is_none() {
