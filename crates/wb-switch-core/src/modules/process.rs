@@ -1384,10 +1384,11 @@ pub fn wait_process_gone(timeout_secs: f64) -> bool {
 }
 
 /// 关闭 WorkBuddy：优雅退出 → 超时后强杀 → 确认进程消失。对照 `close_workbuddy`。
-pub fn close_workbuddy(timeout_secs: i64) -> Result<(), String> {
+/// 关闭指定档位的客户端。edition 必须传入：国内版关闭时不能误杀国际版进程（反之亦然）。
+pub fn close_workbuddy(edition: Edition, timeout_secs: i64) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        close_workbuddy_windows(timeout_secs)
+        close_workbuddy_windows(edition, timeout_secs)
     }
     #[cfg(target_os = "macos")]
     {
@@ -1395,6 +1396,7 @@ pub fn close_workbuddy(timeout_secs: i64) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let _ = edition;
         if !is_workbuddy_running() {
             return Ok(());
         }
@@ -1413,7 +1415,7 @@ pub fn close_workbuddy(timeout_secs: i64) -> Result<(), String> {
 /// 按已捕获的 PID 关闭进程树；每次 taskkill 使用有界的多个 `/PID` 参数，
 /// 不按映像名扩大关闭范围。
 #[cfg(target_os = "windows")]
-fn close_workbuddy_windows(timeout_secs: i64) -> Result<(), String> {
+fn close_workbuddy_windows(edition: Edition, timeout_secs: i64) -> Result<(), String> {
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
     let deadline = started + timeout;
@@ -1426,6 +1428,19 @@ fn close_workbuddy_windows(timeout_secs: i64) -> Result<(), String> {
     let Some(rows) = rows else {
         return Err("无法确认 WorkBuddy 进程状态，请手动结束 WorkBuddy/CodeBuddy 进程".to_string());
     };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // 🔴 只关目标档位：windows_workbuddy_process_rows 用家族前缀（workbuddy/codebuddy）
+    // 抓 PID，会把 WorkBuddyAI 一起抓进来，切国内版时误杀国际版。这里按 edition 再过滤一层。
+    let rows: Vec<WindowsProcessRow> = rows
+        .into_iter()
+        .filter(|r| {
+            let name = r.name.as_str();
+            let path_name = r.exe_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            is_edition_workbuddy_exe_name(name, edition) || is_edition_workbuddy_exe_name(&path_name, edition)
+        })
+        .collect();
     if rows.is_empty() {
         return Ok(());
     }
@@ -1637,6 +1652,24 @@ mod tests {
             vec![newer, older]
         );
         assert!(windows_versioned_exe_candidates_in(&[fixture.0.join("missing")]).is_empty());
+    }
+
+    #[test]
+    fn close_filter_excludes_international_when_closing_domestic() {
+        // 国内版关闭时的 PID 过滤：只保留 WorkBuddy/WorkBuddy-app，不误杀 WorkBuddyAI。
+        let domestic = ["WorkBuddy.exe", "WorkBuddy-app.exe"];
+        let international = ["WorkBuddyAI.exe", "WorkBuddyAI-app.exe"];
+        for name in domestic {
+            assert!(is_edition_workbuddy_exe_name(name, Edition::Domestic), "{name} 应命中国内版");
+            assert!(!is_edition_workbuddy_exe_name(name, Edition::International), "{name} 不应命中国际版");
+        }
+        for name in international {
+            assert!(is_edition_workbuddy_exe_name(name, Edition::International), "{name} 应命中国际版");
+            assert!(!is_edition_workbuddy_exe_name(name, Edition::Domestic), "{name} 不应命中国内版");
+        }
+        // 家族前缀过滤会同时命中两者 —— 这正是误杀的根因，单测锁定它不能用于关闭路径。
+        assert!(is_workbuddy_image_name("WorkBuddyAI.exe"));
+        assert!(is_workbuddy_image_name("WorkBuddy.exe"));
     }
 
     #[test]

@@ -281,7 +281,7 @@ pub fn switch_account_in_edition(
         // 客户端运行中不宜写会话库，所以只在重启场景关闭进程
         if edition == Edition::Domestic {
             progress("正在关闭 WorkBuddy…");
-            close_workbuddy(20)?;
+            close_workbuddy(edition, 20)?;
         } else {
             progress("正在关闭 WorkBuddyAI…");
             client_ctl::close(edition, 20)?;
