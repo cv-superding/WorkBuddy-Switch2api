@@ -32,7 +32,7 @@ use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 
 use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
-use super::edition::{desktop_user_agent, desktop_version, edition_of, Edition};
+use super::edition::{desktop_user_agent, desktop_version, edition_of, ClientPlatform, Edition};
 use super::official;
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
@@ -2095,11 +2095,214 @@ fn chat_headers(
     acc: &Value,
     device_token: Option<&str>,
     conversation: Option<&str>,
+    user_turns: usize,
+) -> HashMap<String, String> {
+    chat_headers_for(
+        ClientPlatform::current(),
+        acc,
+        device_token,
+        conversation,
+        user_turns,
+    )
+}
+
+/// 按指定平台组装 chat 头（测试可分别校验 Windows / Linux 两种形态）。
+///
+/// `user_turns` 是请求里 `role=user` 的消息数：官方同一轮用户输入里的多次模型
+/// 调用（工具循环）共用一个 `X-Conversation-Request-ID`，新一轮才换。
+fn chat_headers_for(
+    platform: ClientPlatform,
+    acc: &Value,
+    device_token: Option<&str>,
+    conversation: Option<&str>,
+    user_turns: usize,
 ) -> HashMap<String, String> {
     match edition_of(acc) {
+        Edition::Domestic if platform == ClientPlatform::Linux => {
+            linux_domestic_chat_headers(acc, conversation, user_turns)
+        }
         Edition::Domestic => domestic_chat_headers(acc, device_token, conversation),
         Edition::International => international_chat_headers(acc),
     }
+}
+
+/// 请求里 `role=user` 的消息条数（见 [`chat_headers_for`] 的 `user_turns`）。
+fn user_turn_count(body: &Value) -> usize {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 官方 Linux CLI（agent-harness 2.176.0）内置 OpenAI SDK 的版本号。
+const LINUX_OPENAI_SDK_VERSION: &str = "6.25.0";
+/// 官方 Linux 5.11.8 自带 Electron 37.10.3 的 Node 版本（CLI 以 Electron-as-Node 运行）。
+const LINUX_NODE_RUNTIME_VERSION: &str = "v22.21.1";
+
+/// 由会话键派生的稳定 128 位值（同一会话、同一账号恒定）。
+fn conversation_digest(conversation: &str, uid: &str, salt: &str) -> [u8; 16] {
+    use sha1::{Digest, Sha1};
+    let mut digest = Sha1::new();
+    digest.update(salt.as_bytes());
+    digest.update(conversation.as_bytes());
+    digest.update(uid.as_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes
+}
+
+/// 一轮用户输入对应的 `X-Conversation-Request-ID`（v7 形态，首次见到时生成）。
+///
+/// 官方这个 id 带生成时刻的时间前缀，没法从会话键纯函数推出来，所以按
+/// `(会话, 用户轮次)` 记住第一次生成的值；表满了整体清空（最多只影响 id 连续性）。
+fn turn_request_id(conversation: &str, uid: &str, user_turns: usize) -> String {
+    use std::sync::Mutex;
+    static TURNS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let key = format!("{uid}\u{1f}{conversation}\u{1f}{user_turns}");
+    let mut guard = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 4096 {
+        map.clear();
+    }
+    map.entry(key).or_insert_with(official::hex_v7).clone()
+}
+
+/// 官方 Linux 客户端的 chat 头族（WorkBuddy 5.11.8 / CLI 2.176.0）。
+///
+/// 2026-12-22 在 Ubuntu 26.04 上对官方客户端真机抓包，会话持续可用、刷新正常。
+/// 官方 Linux 版**没有** Turing 设备令牌（SDK 只编译了 darwin / win32），上游
+/// 靠 `X-Client-Platform: linux` + SDK 报错原文识别这类客户端。反代在 Linux 上
+/// 如果按 Windows 5.13.2 的形态发（自称 5.13.2、报 `TURING_UNAVAILABLE`、
+/// 不带 `X-Client-*`），就成了「设备令牌缺失的 Windows 客户端」，正是被吊销的那类。
+///
+/// 与 Windows 形态的差别（逐头来自抓包）：
+/// - `X-Client-Version / X-Client-Platform: linux / X-Client-Product`；
+/// - `X-Device-Token-Error` 是 SDK 报错原文，不是 `TURING_UNAVAILABLE`；
+/// - OpenAI SDK 的 `x-stainless-*` 七件套，`Accept: application/json`，
+///   `X-Requested-With`、`x-codebuddy-request: 1`、`acp-connection-id`、`baggage`；
+/// - `X-Private-Data: false`；**没有** `X-Agent-Core` / `X-Userinfo`；
+/// - `X-Conversation-Request-ID = X-Root-Request-ID` 按用户轮次，不等于会话 ID；
+/// - trace 头是会话 span 的子 span（带 `X-B3-ParentSpanId`）；
+/// - 请求体 gzip（`Content-Encoding: gzip`，见 [`encode_chat_body`]）。
+fn linux_domestic_chat_headers(
+    acc: &Value,
+    conversation: Option<&str>,
+    user_turns: usize,
+) -> HashMap<String, String> {
+    use std::sync::OnceLock;
+    // 官方一个 CLI 进程一条 ACP 连接；反代进程内保持不变即可。
+    static ACP_CONNECTION_ID: OnceLock<String> = OnceLock::new();
+
+    let mut h = HashMap::new();
+    let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
+    let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let version = desktop_version();
+
+    // 没有会话键（无 system/user 文本）时退化为一次性会话。
+    let conversation_key = conversation
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut conv_bytes = conversation_digest(&conversation_key, uid, "conversation");
+    conv_bytes[6] = (conv_bytes[6] & 0x0f) | 0x40; // 官方会话 id 是 v4 UUID
+    conv_bytes[8] = (conv_bytes[8] & 0x3f) | 0x80;
+    let conversation_id = uuid::Uuid::from_bytes(conv_bytes).to_string();
+    let turn_id = turn_request_id(&conversation_key, uid, user_turns);
+    let message_id = official::hex_v7();
+    let trace_bytes = conversation_digest(&conversation_key, uid, "trace");
+    let trace = trace_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let parent = trace_bytes[..8]
+        .iter()
+        .rev()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    h.insert("Accept".into(), "application/json".into());
+    h.insert("Content-Type".into(), "application/json".into());
+    h.insert("X-Requested-With".into(), "XMLHttpRequest".into());
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    h.insert("x-stainless-arch".into(), arch.into());
+    h.insert("x-stainless-lang".into(), "js".into());
+    h.insert("x-stainless-os".into(), "Linux".into());
+    h.insert(
+        "x-stainless-package-version".into(),
+        LINUX_OPENAI_SDK_VERSION.into(),
+    );
+    h.insert("x-stainless-retry-count".into(), "0".into());
+    h.insert("x-stainless-runtime".into(), "node".into());
+    h.insert(
+        "x-stainless-runtime-version".into(),
+        LINUX_NODE_RUNTIME_VERSION.into(),
+    );
+    h.insert("X-Conversation-ID".into(), conversation_id.clone());
+    h.insert("X-Agent-Purpose".into(), "conversation".into());
+    h.insert("X-IDE-Type".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Name".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Version".into(), version);
+    h.insert("X-Agent-Intent".into(), "craft".into());
+    h.insert("X-Agent-Runtime".into(), "local-agent".into());
+    h.extend(official::client_identity_headers(ClientPlatform::Linux));
+    h.insert("X-Private-Data".into(), "false".into());
+    h.insert(
+        "acp-connection-id".into(),
+        ACP_CONNECTION_ID
+            .get_or_init(|| official::uuid_v7().to_string())
+            .clone(),
+    );
+    h.insert("x-codebuddy-request".into(), "1".into());
+    h.insert(
+        "X-Device-Token-Error".into(),
+        official::LINUX_DEVICE_TOKEN_ERROR.into(),
+    );
+    h.insert("X-Request-ID".into(), message_id.clone());
+    h.insert("X-Conversation-Message-ID".into(), message_id);
+    h.insert("X-Conversation-Request-ID".into(), turn_id.clone());
+    h.insert("X-Root-Request-ID".into(), turn_id.clone());
+    h.insert("X-Agent-Type".into(), "main".into());
+    h.insert(
+        "baggage".into(),
+        format!(
+            "buddyId=,buddyName=,codebuddy.session_id={conversation_id},codebuddy.conversation_request_id={turn_id}"
+        ),
+    );
+    h.insert("Content-Encoding".into(), "gzip".into());
+    h.extend(official::trace_headers_with_parent(&trace, &parent));
+    if !at.is_empty() {
+        h.insert("Authorization".into(), format!("Bearer {at}"));
+    }
+    if !uid.is_empty() {
+        h.insert("X-User-Id".into(), uid.into());
+    }
+    h.insert("X-Domain".into(), CN_CHAT_DOMAIN.into());
+    h.insert("X-Product".into(), "SaaS".into());
+    h.insert("User-Agent".into(), desktop_user_agent());
+    h
+}
+
+/// chat 请求体的出站字节：头里声明了 `Content-Encoding: gzip` 就压缩，否则原样 JSON。
+fn encode_chat_body(headers: &HashMap<String, String>, body: &Value) -> Vec<u8> {
+    let json = serde_json::to_vec(body).unwrap_or_default();
+    let gzip = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.eq_ignore_ascii_case("gzip"));
+    if !gzip {
+        return json;
+    }
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    if encoder.write_all(&json).is_err() {
+        return json;
+    }
+    encoder.finish().unwrap_or(json)
 }
 
 /// 国内版：与官方桌面端（5.13.2 / agent-cli 2.185.0）逐头对齐。
@@ -2993,7 +3196,7 @@ fn align_domestic_request_fields(body: &mut Value, model: &str, degraded: &mut V
         let context_window_id = uuid::Uuid::new_v4().to_string();
         let meta = json!({
             "schemaVersion": 1,
-            "harnessVersion": super::edition::DESKTOP_CLI_VERSION,
+            "harnessVersion": super::edition::desktop_cli_version(),
             "stepIndex": 0,
             "contextWindowId": context_window_id,
             "agent": { "depth": 0 },
@@ -5016,7 +5219,8 @@ async fn chat_completions(
     // 调试落盘（开关文件控制）：真实客户端报文与我们的复现差在哪，看这个。
     // 头族一起落盘（Authorization / 设备令牌脱敏），否则「设备令牌到底带没带」
     // 这种问题只能靠猜。
-    let debug_headers = chat_headers(&acc, device_token.as_deref(), session.as_deref())
+    let user_turns = user_turn_count(&incoming);
+    let debug_headers = chat_headers(&acc, device_token.as_deref(), session.as_deref(), user_turns)
         .into_iter()
         .map(|(k, v)| {
             let shown = if k.eq_ignore_ascii_case("authorization") {
@@ -5064,10 +5268,12 @@ async fn chat_completions(
                 .header("X-WB-Target", target_url)
                 .header("X-WB-Bridge-Token", &bridge.token);
         }
-        for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
+        let headers = chat_headers(&acc, device_token.as_deref(), session.as_deref(), user_turns);
+        let body = encode_chat_body(&headers, &upstream_body);
+        for (k, v) in headers {
             req = req.header(k, v);
         }
-        let r = match req.json(&upstream_body).send().await {
+        let r = match req.body(body).send().await {
             Ok(r) => r,
             Err(e) => {
                 // 🔴 连接层失败：**不冷却账号**（原因见 MAX_TRANSPORT_RETRY）。
@@ -6487,7 +6693,7 @@ mod tests {
             "domain": "www.workbuddy.ai",
             "edition": "international"
         });
-        let h = chat_headers(&acc, None, None);
+        let h = chat_headers_for(ClientPlatform::Windows, &acc, None, None, 1);
         for key in [
             "X-Conversation-ID",
             "X-Conversation-Request-ID",
@@ -6517,14 +6723,15 @@ mod tests {
             "domain": "www.codebuddy.cn",
             "enterpriseId": "e",
         });
-        let h = chat_headers(&acc, None, None);
+        let h = chat_headers_for(ClientPlatform::Windows, &acc, None, None, 1);
         assert_eq!(h["X-Product"], "SaaS");
         assert_eq!(h["X-Domain"], CN_CHAT_DOMAIN);
         assert_eq!(h["Accept"], "text/event-stream");
         let version = super::desktop_version();
+        let cli = super::super::edition::desktop_cli_version();
         assert_eq!(
             h["User-Agent"],
-            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0")
+            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}")
         );
         assert_eq!(h["X-IDE-Type"], "WorkBuddy");
         assert_eq!(h["X-IDE-Name"], "WorkBuddy");
@@ -6588,9 +6795,9 @@ mod tests {
     #[test]
     fn domestic_chat_headers_keep_conversation_id_stable_per_session() {
         let acc = json!({"access_token": "t", "uid": "u"});
-        let a = chat_headers(&acc, None, Some("session-a"));
-        let b = chat_headers(&acc, None, Some("session-a"));
-        let c = chat_headers(&acc, None, Some("session-b"));
+        let a = chat_headers_for(ClientPlatform::Windows, &acc, None, Some("session-a"), 1);
+        let b = chat_headers_for(ClientPlatform::Windows, &acc, None, Some("session-a"), 1);
+        let c = chat_headers_for(ClientPlatform::Windows, &acc, None, Some("session-b"), 1);
         assert_eq!(a["X-Conversation-ID"], b["X-Conversation-ID"]);
         assert_ne!(a["X-Conversation-ID"], c["X-Conversation-ID"]);
         assert_ne!(a["X-Request-ID"], b["X-Request-ID"]);
@@ -6599,12 +6806,157 @@ mod tests {
     #[test]
     fn domestic_chat_headers_attach_device_token_when_available() {
         let acc = json!({"access_token": "t", "uid": "u"});
-        let h = chat_headers(&acc, Some("v3:test-token"), None);
+        let h = chat_headers_for(ClientPlatform::Windows, &acc, Some("v3:test-token"), None, 1);
         assert_eq!(h["X-Device-Token"], "v3:test-token");
         // 空白令牌视为没有令牌，不能把空头发给上游。
-        let h = chat_headers(&acc, Some("   "), None);
+        let h = chat_headers_for(ClientPlatform::Windows, &acc, Some("   "), None, 1);
         assert!(!h.contains_key("X-Device-Token"));
         assert_eq!(h["X-Device-Token-Error"], "TURING_UNAVAILABLE");
+    }
+
+    /// 🔴 Linux 上国内版 chat 必须与官方 Linux 客户端（WorkBuddy 5.11.8 /
+    /// CLI 2.176.0，2026-12-22 Ubuntu 真机抓包）的头族逐个一致：
+    /// 头名集合完全相同，关键取值逐字相同。
+    #[test]
+    fn linux_domestic_chat_headers_match_official_linux_client() {
+        let acc = json!({
+            "access_token": "t",
+            "uid": "u",
+            "domain": "www.codebuddy.cn",
+        });
+        let h = chat_headers_for(ClientPlatform::Linux, &acc, None, Some("session-a"), 1);
+        let mut keys: Vec<String> = h.keys().map(|k| k.to_ascii_lowercase()).collect();
+        keys.sort_unstable();
+        // 抓包里的全部头名（去掉 Host / Connection / Content-Length /
+        // Accept-Encoding 这些由传输层负责的头）。
+        let mut expected: Vec<String> = [
+            "Accept", "Content-Type", "X-Requested-With",
+            "x-stainless-arch", "x-stainless-lang", "x-stainless-os",
+            "x-stainless-package-version", "x-stainless-retry-count",
+            "x-stainless-runtime", "x-stainless-runtime-version",
+            "X-Conversation-ID", "X-Agent-Purpose", "X-IDE-Type", "X-IDE-Name",
+            "X-IDE-Version", "X-Agent-Intent", "X-Agent-Runtime",
+            "X-Client-Version", "X-Client-Platform", "X-Client-Product",
+            "X-Private-Data", "acp-connection-id", "x-codebuddy-request",
+            "X-Device-Token-Error", "X-Request-ID", "X-Conversation-Message-ID",
+            "X-Conversation-Request-ID", "X-Root-Request-ID", "X-Agent-Type",
+            "baggage", "Content-Encoding", "traceparent", "b3", "X-B3-TraceId",
+            "X-B3-ParentSpanId", "X-B3-SpanId", "X-B3-Sampled", "X-Trace-ID",
+            "Authorization", "X-User-Id", "X-Domain", "X-Product", "User-Agent",
+        ]
+        .iter()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+
+        let version = super::desktop_version();
+        let cli = super::super::edition::desktop_cli_version();
+        assert_eq!(h["Accept"], "application/json");
+        assert_eq!(h["X-Client-Platform"], "linux");
+        assert_eq!(h["X-Client-Product"], "WorkBuddy");
+        assert_eq!(h["X-Client-Version"], version);
+        assert_eq!(h["X-IDE-Version"], version);
+        assert_eq!(
+            h["User-Agent"],
+            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/{cli}")
+        );
+        assert_eq!(
+            h["X-Device-Token-Error"],
+            "Turing SDK is only supported on desktop macOS and Windows (curre"
+        );
+        assert_eq!(h["x-stainless-os"], "Linux");
+        assert_eq!(h["x-stainless-lang"], "js");
+        assert_eq!(h["x-stainless-runtime"], "node");
+        assert_eq!(h["x-stainless-runtime-version"], "v22.21.1");
+        assert_eq!(h["x-stainless-package-version"], "6.25.0");
+        assert_eq!(h["x-stainless-retry-count"], "0");
+        assert_eq!(h["x-codebuddy-request"], "1");
+        assert_eq!(h["X-Private-Data"], "false");
+        assert_eq!(h["X-Agent-Type"], "main");
+        assert_eq!(h["X-Agent-Purpose"], "conversation");
+        assert_eq!(h["Content-Encoding"], "gzip");
+        assert_eq!(h["X-Domain"], CN_CHAT_DOMAIN);
+        assert_eq!(h["X-Product"], "SaaS");
+
+        // id 之间的关系与抓包一致。
+        let conv = uuid::Uuid::parse_str(&h["X-Conversation-ID"]).expect("会话 id 是 UUID");
+        assert_eq!(conv.get_version_num(), 4);
+        assert_eq!(h["X-Request-ID"], h["X-Conversation-Message-ID"]);
+        assert_eq!(h["X-Conversation-Request-ID"], h["X-Root-Request-ID"]);
+        assert_ne!(h["X-Conversation-Request-ID"], h["X-Request-ID"]);
+        assert_eq!(
+            h["baggage"],
+            format!(
+                "buddyId=,buddyName=,codebuddy.session_id={},codebuddy.conversation_request_id={}",
+                h["X-Conversation-ID"], h["X-Conversation-Request-ID"]
+            )
+        );
+        assert_eq!(
+            uuid::Uuid::parse_str(&h["acp-connection-id"]).unwrap().get_version_num(),
+            7
+        );
+        assert_eq!(
+            h["b3"],
+            format!(
+                "{}-{}-1-{}",
+                h["X-B3-TraceId"], h["X-B3-SpanId"], h["X-B3-ParentSpanId"]
+            )
+        );
+        for absent in ["X-Agent-Core", "X-Userinfo", "X-Device-Token", "Origin", "Referer"] {
+            assert!(!h.contains_key(absent), "官方 Linux chat 不带 {absent}");
+        }
+    }
+
+    /// 同一会话同一轮（工具循环）共用 request id 和 trace；新一轮换 request id；
+    /// 会话 id / trace 跨轮稳定；ACP 连接 id 进程内不变。
+    #[test]
+    fn linux_domestic_chat_headers_track_conversation_and_turns() {
+        let acc = json!({"access_token": "t", "uid": "u"});
+        let a1 = chat_headers_for(ClientPlatform::Linux, &acc, None, Some("session-x"), 1);
+        let a1b = chat_headers_for(ClientPlatform::Linux, &acc, None, Some("session-x"), 1);
+        let a2 = chat_headers_for(ClientPlatform::Linux, &acc, None, Some("session-x"), 2);
+        let b1 = chat_headers_for(ClientPlatform::Linux, &acc, None, Some("session-y"), 1);
+        assert_eq!(a1["X-Conversation-ID"], a1b["X-Conversation-ID"]);
+        assert_eq!(a1["X-Conversation-Request-ID"], a1b["X-Conversation-Request-ID"]);
+        assert_ne!(a1["X-Request-ID"], a1b["X-Request-ID"]);
+        assert_eq!(a1["X-Conversation-ID"], a2["X-Conversation-ID"]);
+        assert_ne!(a1["X-Conversation-Request-ID"], a2["X-Conversation-Request-ID"]);
+        assert_eq!(a1["X-B3-TraceId"], a2["X-B3-TraceId"]);
+        assert_eq!(a1["X-B3-ParentSpanId"], a2["X-B3-ParentSpanId"]);
+        assert_ne!(a1["X-B3-SpanId"], a1b["X-B3-SpanId"]);
+        assert_ne!(a1["X-Conversation-ID"], b1["X-Conversation-ID"]);
+        assert_eq!(a1["acp-connection-id"], b1["acp-connection-id"]);
+    }
+
+    #[test]
+    fn chat_body_is_gzipped_only_when_declared() {
+        use std::io::Read;
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let mut gz = HashMap::new();
+        gz.insert("Content-Encoding".to_string(), "gzip".to_string());
+        let bytes = encode_chat_body(&gz, &body);
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "应为 gzip 魔数");
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), body);
+        let plain = encode_chat_body(&HashMap::new(), &body);
+        assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap(), body);
+    }
+
+    #[test]
+    fn user_turn_count_counts_only_user_messages() {
+        let body = json!({"messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "tool", "content": "c"},
+            {"role": "user", "content": "d"},
+        ]});
+        assert_eq!(user_turn_count(&body), 2);
+        assert_eq!(user_turn_count(&json!({})), 0);
     }
 
     /// 国内版 chat host 必须是官方桌面端的 `www.workbuddy.cn`；

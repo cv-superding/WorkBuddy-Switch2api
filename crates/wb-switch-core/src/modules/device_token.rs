@@ -70,6 +70,10 @@ pub async fn current() -> Option<String> {
     if std::env::var_os("WB_SWITCH_DISABLE_DEVICE_TOKEN").is_some() {
         return None;
     }
+    // 只有 Windows 实现了采集；其它平台每次都走一遍失败 + 熔断日志没有意义。
+    if !cfg!(windows) {
+        return None;
+    }
     if let Some(token) = fresh_cached() {
         return Some(token);
     }
@@ -98,6 +102,21 @@ pub async fn current() -> Option<String> {
             eprintln!("[设备令牌] 获取失败，本请求降级为不带 X-Device-Token: {error}");
             None
         }
+    }
+}
+
+/// 取不到设备令牌时 `X-Device-Token-Error` 该报什么。
+///
+/// - Linux：官方客户端本来就没有 Turing SDK，报的是 SDK 的平台错误原文
+///   （[`official::LINUX_DEVICE_TOKEN_ERROR`]），与官方 Linux 客户端逐字一致；
+/// - 其它平台：沿用官方 `device-token.js` 的 `TURING_UNAVAILABLE`。
+///
+/// [`official::LINUX_DEVICE_TOKEN_ERROR`]: crate::modules::official::LINUX_DEVICE_TOKEN_ERROR
+pub fn unavailable_error() -> &'static str {
+    if crate::modules::edition::is_linux_client() {
+        crate::modules::official::LINUX_DEVICE_TOKEN_ERROR
+    } else {
+        "TURING_UNAVAILABLE"
     }
 }
 
