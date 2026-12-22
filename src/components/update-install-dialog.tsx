@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
-import { GITHUB_RELEASE_URL, openReleaseUrl } from "@/lib/update";
+import { GITHUB_RELEASE_URL, openReleaseUrl, resolveUpdateProxy } from "@/lib/update";
 import type { UpdateInfo } from "@/lib/types";
 
 type UpdateStage = "checking" | "downloading" | "latest" | "success" | "error";
@@ -62,6 +62,7 @@ interface UpdateInstallDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   update: UpdateInfo | null;
+  proxy?: string;
 }
 
 function formatBytes(bytes: number): string {
@@ -74,6 +75,7 @@ export function UpdateInstallDialog({
   open,
   onOpenChange,
   update,
+  proxy,
 }: UpdateInstallDialogProps) {
   const [stage, setStage] = useState<UpdateStage>("checking");
   const [error, setError] = useState<string | null>(null);
@@ -104,12 +106,14 @@ export function UpdateInstallDialog({
         }
 
         const { check } = await import("@tauri-apps/plugin-updater");
-        const configuredProxy = await api
-          .getGithubConfig()
-          .then((config) => config.proxy?.trim() || "")
-          .catch(() => "");
+        const configuredProxy = proxy === undefined
+          ? await api
+              .getGithubConfig()
+              .then((config) => config.proxy)
+              .catch(() => undefined)
+          : undefined;
         const candidate = await withTimeout(
-          check({ proxy: configuredProxy || undefined }),
+          check({ proxy: resolveUpdateProxy(proxy, configuredProxy) }),
           UPDATE_CHECK_TIMEOUT_MS,
         );
         if (cancelled) return;

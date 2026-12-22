@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::modules::config::{
     atomic_write, http_request_raw, http_request_with_proxy, now_secs, store_dir,
@@ -25,6 +26,7 @@ pub const GITHUB_REPO: &str = "WorkBuddy-Switch2api";
 /// 成功结果缓存有效期（6 小时）。自动轮询（30 分钟）命中缓存，不发网络请求；
 /// 设置页手动检查传 force=true 绕过缓存强制刷新。
 const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 进程级内存缓存，只缓存 ok=true 的结果；失败不写缓存。
 struct CachedCheck {
@@ -151,6 +153,25 @@ pub fn updater_manifest_urls(owner: &str, repo: &str, os: &str, arch: &str) -> V
     urls
 }
 
+fn effective_update_proxy<'a>(
+    requested: Option<&'a str>,
+    configured: Option<&'a str>,
+) -> Option<&'a str> {
+    let selected = requested.or(configured)?;
+    let trimmed = selected.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+async fn with_update_timeout<F, T>(
+    timeout: Duration,
+    future: F,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(timeout, future).await
+}
+
 /// 主端点：拉取 updater manifest。成功返回解析后的 JSON（含 version / pub_date），
 /// 失败返回可读错误信息。
 async fn fetch_manifest_version(
@@ -224,10 +245,63 @@ async fn fetch_latest_tag(
     Ok(tag)
 }
 
+async fn fetch_update_info(
+    owner: &str,
+    repo: &str,
+    proxy: Option<&str>,
+    release_url: &str,
+    current: &str,
+) -> Result<Value, (String, i64)> {
+    // 主端点：updater manifest（release 资产下载，不计 GitHub API 配额）。
+    if let Ok(manifest) = fetch_manifest_version(owner, repo, proxy).await {
+        let version = manifest
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let latest = version.strip_prefix('v').unwrap_or(version).to_string();
+        let tag = format!("v{latest}");
+        let release_name = manifest
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&tag)
+            .to_string();
+        let published_at = manifest
+            .get("pub_date")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        return Ok(json!({
+            "ok": true,
+            "current": current,
+            "latest": latest,
+            "latestTag": tag,
+            "hasUpdate": compare_versions(&latest, current) > 0,
+            "releaseName": release_name,
+            "releaseUrl": release_url,
+            "publishedAt": published_at,
+            "checkedAt": now_secs(),
+        }));
+    }
+
+    // 兜底端点：`/releases/latest` 的 302 Location 头解析 tag（仅 manifest 失败时）。
+    let tag = fetch_latest_tag(owner, repo, proxy).await?;
+    let latest = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    Ok(json!({
+        "ok": true,
+        "current": current,
+        "latest": latest,
+        "latestTag": tag,
+        "hasUpdate": compare_versions(&latest, current) > 0,
+        "releaseName": tag,
+        "releaseUrl": release_url,
+        "checkedAt": now_secs(),
+    }))
+}
+
 /// 查询最新 Release，与本地版本对比。对照 server.py `update_check`。
 ///
-/// `force=true` 绕过缓存强制刷新（设置页手动检查）；否则 6 小时内成功结果直接返回，
-/// 不发网络请求。主端点 manifest 失败时自动走 302 兜底；两个端点都失败返回可读错误。
+/// `force=true` 绕过缓存；未缓存的检查（manifest 候选与 302 兜底合计）最多等待 20 秒，
+/// 避免网络不可达时设置页的“检查更新”一直处于加载状态。
 pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
     if !force {
         if let Some(cached) = CACHE.lock().unwrap().as_ref() {
@@ -248,78 +322,45 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let configured_proxy = cfg
-        .get("proxy")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let proxy = proxy.or(configured_proxy);
+    let configured_proxy = cfg.get("proxy").and_then(Value::as_str);
+    let proxy = effective_update_proxy(proxy, configured_proxy);
     let release_url = format!("https://github.com/{owner}/{repo}/releases/latest");
     let current = APP_VERSION.to_string();
 
-    // 主端点：updater manifest（release 资产下载，不计 GitHub API 配额）。
-    if let Ok(manifest) = fetch_manifest_version(&owner, &repo, proxy).await {
-        let version = manifest
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let latest = version.strip_prefix('v').unwrap_or(version).to_string();
-        let tag = format!("v{latest}");
-        let release_name = manifest
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&tag)
-            .to_string();
-        let published_at = manifest
-            .get("pub_date")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let value = json!({
-            "ok": true,
-            "current": current,
-            "latest": latest,
-            "latestTag": tag,
-            "hasUpdate": compare_versions(&latest, &current) > 0,
-            "releaseName": release_name,
-            "releaseUrl": release_url,
-            "publishedAt": published_at,
-            "checkedAt": now_secs(),
-        });
-        *CACHE.lock().unwrap() = Some(CachedCheck {
-            checked_at: now_secs(),
-            value: value.clone(),
-        });
-        return value;
-    }
-
-    // 兜底端点：`/releases/latest` 的 302 Location 头解析 tag（仅 manifest 失败时）。
-    match fetch_latest_tag(&owner, &repo, proxy).await {
-        Ok(tag) => {
-            let latest = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-            let value = json!({
-                "ok": true,
-                "current": current,
-                "latest": latest,
-                "latestTag": tag,
-                "hasUpdate": compare_versions(&latest, &current) > 0,
-                "releaseName": tag.clone(),
-                "releaseUrl": release_url,
-                "checkedAt": now_secs(),
-            });
-            *CACHE.lock().unwrap() = Some(CachedCheck {
-                checked_at: now_secs(),
-                value: value.clone(),
-            });
-            value
-        }
-        Err((msg, code)) => json!({
+    let result = with_update_timeout(
+        UPDATE_CHECK_TIMEOUT,
+        fetch_update_info(&owner, &repo, proxy, &release_url, &current),
+    )
+    .await;
+    let value = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err((msg, code))) => json!({
             "ok": false,
             "error": msg,
             "message": format!("{msg}（code={code}）"),
             "releaseUrl": release_url,
         }),
+        Err(_) => {
+            let message = format!(
+                "GitHub 更新检查超过 {} 秒仍未完成；请检查网络连接和更新代理设置后重试。",
+                UPDATE_CHECK_TIMEOUT.as_secs()
+            );
+            json!({
+                "ok": false,
+                "error": message,
+                "message": message,
+                "releaseUrl": release_url,
+            })
+        }
+    };
+
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        *CACHE.lock().unwrap() = Some(CachedCheck {
+            checked_at: now_secs(),
+            value: value.clone(),
+        });
     }
+    value
 }
 
 #[cfg(test)]
@@ -328,7 +369,8 @@ mod tests {
 
     #[test]
     fn updater_manifest_urls_macos_skips_duplicate_fallback() {
-        let urls = updater_manifest_urls("cv-superding", "WorkBuddy-Switch2api", "macos", "aarch64");
+        let urls =
+            updater_manifest_urls("cv-superding", "WorkBuddy-Switch2api", "macos", "aarch64");
         assert_eq!(
             urls,
             vec![
@@ -340,7 +382,8 @@ mod tests {
 
     #[test]
     fn updater_manifest_urls_windows_keeps_macos_compat() {
-        let urls = updater_manifest_urls("cv-superding", "WorkBuddy-Switch2api", "windows", "x86_64");
+        let urls =
+            updater_manifest_urls("cv-superding", "WorkBuddy-Switch2api", "windows", "x86_64");
         assert_eq!(
             urls,
             vec![
@@ -349,6 +392,33 @@ mod tests {
                 "https://github.com/cv-superding/WorkBuddy-Switch2api/releases/latest/download/latest-macos-x86_64.json",
             ]
         );
+    }
+
+    #[test]
+    fn explicit_blank_update_proxy_disables_saved_proxy() {
+        assert_eq!(
+            effective_update_proxy(None, Some(" http://proxy.test:7897 ")),
+            Some("http://proxy.test:7897")
+        );
+        assert_eq!(
+            effective_update_proxy(Some(""), Some("http://proxy.test:7897")),
+            None
+        );
+        assert_eq!(
+            effective_update_proxy(
+                Some(" http://new-proxy.test:8080 "),
+                Some("http://proxy.test:7897")
+            ),
+            Some("http://new-proxy.test:8080")
+        );
+        assert_eq!(effective_update_proxy(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn update_check_timeout_returns_without_waiting_for_network() {
+        let result =
+            with_update_timeout(Duration::from_millis(5), std::future::pending::<()>()).await;
+        assert!(result.is_err());
     }
 
     #[test]

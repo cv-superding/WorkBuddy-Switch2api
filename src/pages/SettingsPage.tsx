@@ -922,6 +922,7 @@ function UpdateCard() {
           open={installOpen}
           onOpenChange={setInstallOpen}
           update={info}
+          proxy={proxyUrl}
         />
       </CardContent>
     </SettingsGroup>

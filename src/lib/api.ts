@@ -54,6 +54,7 @@ import type {
 import { EDITIONS } from "./types";
 import { DEMO_UNAVAILABLE_MESSAGE, demoModeEnabled } from "./demo-mode";
 import { screenshotDemoResponse } from "./screenshot-demo";
+import { updateCheckProxyArg } from "./update";
 
 /**
  * 双通道适配层：
@@ -851,7 +852,7 @@ export function saveGithubConfig(config: GithubConfig): Promise<GithubConfig> {
 }
 
 export function checkUpdate(proxy?: string, force?: boolean): Promise<UpdateInfo> {
-  return call("check_update", { proxy: proxy?.trim() || null, force: force ?? false });
+  return call("check_update", { proxy: updateCheckProxyArg(proxy), force: force ?? false });
 }
 
 export function relaunchApp(): Promise<void> {
