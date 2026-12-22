@@ -98,12 +98,15 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         {
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
-            // 本地展示字段（备注 / 自填手机号 / 显示选择）不从导入文件来：缺失时保留已有值。
+            // 本地展示字段始终以现有记录为准，不接受备份中的旧值覆盖。
             if let Some(obj) = replaced.as_object_mut() {
                 for key in ["phoneNote", "note", "displayField"] {
-                    if !obj.contains_key(key) {
-                        if let Some(v) = existing.get(key) {
-                            obj.insert(key.to_string(), v.clone());
+                    match existing.get(key) {
+                        Some(value) => {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                        None => {
+                            obj.remove(key);
                         }
                     }
                 }
@@ -303,6 +306,36 @@ mod tests {
         assert_eq!(accounts[0]["refresh_token"], "saved-r");
         assert_eq!(accounts[0]["expiresAt"], 123);
         assert_eq!(result.encrypted, 0, "已恢复库内明文时不能提示只能切换账号");
+    }
+
+    #[test]
+    fn importing_backup_never_overwrites_or_injects_local_display_metadata() {
+        let mut accounts = vec![json!({
+            "id": "local", "uid": "u", "edition": "domestic",
+            "access_token": "saved-a", "refresh_token": "saved-r",
+            "phoneNote": "13800138000", "note": "Local note", "displayField": "nickname",
+        })];
+        let text = json!([{
+            "id": "backup", "uid": "u", "edition": "domestic",
+            "access_token": "new-access", "phoneNote": "13900139000",
+            "note": "Stale backup note", "displayField": "phone",
+        }]).to_string();
+        let result = merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(result.overwritten, 1);
+        assert_eq!(accounts[0]["phoneNote"], "13800138000");
+        assert_eq!(accounts[0]["note"], "Local note");
+        assert_eq!(accounts[0]["displayField"], "nickname");
+
+        let mut no_local_metadata = vec![json!({
+            "id": "local-2", "uid": "u2", "edition": "domestic", "access_token": "saved-a",
+        })];
+        let imported = json!([{
+            "id": "backup-2", "uid": "u2", "edition": "domestic",
+            "access_token": "imported-a", "phoneNote": "13700137000", "note": "foreign note",
+        }]).to_string();
+        merge_import_records(&mut no_local_metadata, &imported, &[0]).unwrap();
+        assert!(no_local_metadata[0].get("phoneNote").is_none());
+        assert!(no_local_metadata[0].get("note").is_none());
     }
 
     #[test]

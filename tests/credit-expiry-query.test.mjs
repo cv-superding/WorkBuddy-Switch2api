@@ -97,7 +97,7 @@ test("queryExpiringCredits 按账号累计截止日前到期的积分，已过�
   assert.equal(rows[2].total, 0);
 });
 
-test("queryExpiringCredits 账号名优先显示备注并拼手机号", async () => {
+test("queryExpiringCredits 账号名优先显示备注并脱敏手机号", async () => {
   const mod = await load();
   const cutoff = cutoffFor(mod, "2026-12-26");
   const rows = mod.queryExpiringCredits(
@@ -105,7 +105,7 @@ test("queryExpiringCredits 账号名优先显示备注并拼手机号", async ()
     { a: credit([resource({ remaining: 10 })]) },
     cutoff,
   );
-  assert.equal(rows[0].accountName, "春龙 18127085326");
+  assert.equal(rows[0].accountName, "春龙 181****5326");
 });
 
 test("queryExpiringCredits 排序积分包，并保留查询中/失败/未采集/密文账号状态", async () => {

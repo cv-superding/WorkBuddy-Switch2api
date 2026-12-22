@@ -106,9 +106,29 @@ pub fn account_display_name(acc: &Value) -> String {
         .unwrap_or_else(|| "unknown".to_string());
     let phone = get_str(acc, "phoneNote").or_else(|| profile_phone_number(acc));
     match phone {
-        Some(phone) if phone != name => format!("{name} {phone}"),
+        Some(phone) if phone != name => format!("{name} {}", mask_phone_for_display(&phone)),
         _ => name,
     }
+}
+
+fn mask_phone_for_display(phone: &str) -> String {
+    let digit_count = phone.chars().filter(char::is_ascii_digit).count();
+    if digit_count < 7 {
+        return phone.to_string();
+    }
+    let mask_end = digit_count - 4;
+    let mut digit_index = 0;
+    phone
+        .chars()
+        .map(|ch| {
+            if !ch.is_ascii_digit() {
+                return ch;
+            }
+            let masked = (3..mask_end).contains(&digit_index);
+            digit_index += 1;
+            if masked { '*' } else { ch }
+        })
+        .collect()
 }
 
 /// 把任意 JSON 值收敛成「字符串或 null」。
@@ -864,6 +884,48 @@ mod tests {
     }
 
     #[test]
+    fn display_metadata_update_waits_for_refresh_and_preserves_rotated_credentials() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("wb-display-race-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        save_accounts_to_path(&path, &[json!({
+            "id": "account", "uid": "uid", "access_token": "old-access", "refresh_token": "old-refresh",
+        })]).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let refresh_path = path.clone();
+        let refresh = std::thread::spawn(move || update_accounts_at_path(&refresh_path, |accounts| {
+            accounts[0]["access_token"] = json!("new-access");
+            accounts[0]["refresh_token"] = json!("new-refresh");
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }).unwrap());
+        entered_rx.recv().unwrap();
+        let (display_tx, display_rx) = mpsc::channel();
+        let display_path = path.clone();
+        let display = std::thread::spawn(move || {
+            let result = update_account_display_at_path(
+                &display_path,
+                "account",
+                &json!({"note": "Work account"}),
+            );
+            display_tx.send(result).unwrap();
+        });
+        assert!(display_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        refresh.join().unwrap();
+        display.join().unwrap();
+        display_rx.recv().unwrap().unwrap();
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["access_token"], "new-access");
+        assert_eq!(saved[0]["refresh_token"], "new-refresh");
+        assert_eq!(saved[0]["note"], "Work account");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retained_rejected_refresh_token_keeps_its_relogin_state() {
         let mut accounts = vec![json!({
             "id":"a","uid":"u","access_token":"old-a","refresh_token":"revoked-r",
@@ -1041,7 +1103,7 @@ mod tests {
         let mut acc = account("a-1", Some("uid-1"), "小明", None);
         acc["note"] = json!("工作号");
         acc["profile_raw"] = json!({"phoneNumber": "13800138000"});
-        let expected = "工作号 13800138000";
+        let expected = "工作号 138****8000";
         assert_eq!(account_display_name(&acc), expected);
 
         // 旧版 displayField 残留任意值都不影响展示（固定「备注 + 手机号」）。
@@ -1051,7 +1113,7 @@ mod tests {
         }
 
         acc["note"] = Value::Null;
-        assert_eq!(account_display_name(&acc), "小明 13800138000", "备注为空应回退昵称");
+        assert_eq!(account_display_name(&acc), "小明 138****8000", "备注为空应回退昵称");
         acc["profile_raw"] = Value::Null;
         assert_eq!(account_display_name(&acc), "小明", "无手机号只显示昵称");
     }
@@ -1062,11 +1124,11 @@ mod tests {
         let mut acc = account("a-1", Some("uid-1"), "小明", None);
         acc["note"] = json!("春龙");
         acc["phoneNote"] = json!("18127085326");
-        assert_eq!(account_display_name(&acc), "春龙 18127085326");
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
 
-        // 旧 displayField=phone 残留不影响：仍固定「备注 + 手机号」。
+        // 旧 displayField=phone 残留不影响：仍固定「备注 + 脱敏手机号」。
         acc["displayField"] = json!("phone");
-        assert_eq!(account_display_name(&acc), "春龙 18127085326");
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
 
         // 没有自填号时用官方脱敏号兜底。
         acc["phoneNote"] = Value::Null;
@@ -1137,7 +1199,7 @@ mod tests {
         assert_eq!(updated["phoneNote"], "138 0013 8000");
         assert_eq!(account_meta(&updated)["phoneNote"], "138 0013 8000");
         // 固定「名称 + 手机号」：无备注时名称回退昵称，不再因 displayField=phone 只显示号码。
-        assert_eq!(account_display_name(&updated), "小明 138 0013 8000");
+        assert_eq!(account_display_name(&updated), "小明 138 **** 8000");
 
         update_account_display_in(&mut accounts, "a-1", &json!({"phoneNote": null}))
             .expect("null phone note should clear");
@@ -1242,10 +1304,18 @@ pub(crate) fn mark_switched_in(accounts: &mut [Value], account_id: &str, at: i64
 
 /// 更新账号本地展示字段（备注 / 自填手机号 / 显示选择），落盘并返回 account_meta。
 pub fn update_account_display(account_id: &str, patch: &Value) -> Result<Value, String> {
-    let mut accounts = load_accounts();
-    let updated = update_account_display_in(&mut accounts, account_id, patch)?;
-    save_accounts(&accounts).map_err(|error| error.to_string())?;
-    Ok(account_meta(&updated))
+    update_account_display_at_path(&accounts_file(), account_id, patch)
+}
+
+fn update_account_display_at_path(
+    path: &Path,
+    account_id: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    update_accounts_at_path(path, |accounts| {
+        let updated = update_account_display_in(accounts, account_id, patch)?;
+        Ok(account_meta(&updated))
+    })
 }
 
 /// 更新账号展示字段的内存实现（不落盘，便于单测）。

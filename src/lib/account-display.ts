@@ -34,12 +34,11 @@ function maskPhone(value: string): string {
  * 仅为兼容旧数据，不参与展示计算。回退链：note → email → nickname → uid → id。
  * 所有展示账号名的位置统一走本函数，保证卡片、到期查询、切换弹窗等名称一致。
  *
- * `options.maskPhone`：把名称里的明文手机号（自填号）打码显示，用于账号卡片等公开展示位；
- * 复制、导出等需要完整号码的场景不开启。
+ * `options.maskPhone = false` only reveals the complete phone in a private, explicit context.
  */
 export function displayName(account: DisplayableAccount, options?: { maskPhone?: boolean }): string {
   const rawPhone = account.phoneNote || account.phoneNumber;
-  const phone = rawPhone && options?.maskPhone ? maskPhone(rawPhone) : rawPhone;
+  const phone = rawPhone && options?.maskPhone !== false ? maskPhone(rawPhone) : rawPhone;
   const name =
     account.note ||
     account.email ||
