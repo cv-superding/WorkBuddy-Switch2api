@@ -1402,7 +1402,7 @@ pub fn wait_process_gone(timeout_secs: f64) -> bool {
 }
 
 /// 关闭 WorkBuddy：优雅退出 → 超时后强杀 → 确认进程消失。对照 `close_workbuddy`。
-/// 关闭指定档位的客户端。edition 必须传入：国内版关闭时不能误杀国际版进程（反之亦然）。
+/// Windows 按客户端档位筛选进程；其他平台保留现有关闭策略。
 pub fn close_workbuddy(edition: Edition, timeout_secs: i64) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -1410,6 +1410,7 @@ pub fn close_workbuddy(edition: Edition, timeout_secs: i64) -> Result<(), String
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = edition;
         close_workbuddy_macos(timeout_secs)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
