@@ -351,6 +351,23 @@ fn is_active_client_account_with(account: &Value, active_uid: Option<&str>) -> b
     active_uid.is_some_and(|active| active == uid.as_str())
 }
 
+fn is_active_codebuddy_cn_account_with(account: &Value, persisted_secret: Option<&str>) -> bool {
+    if edition_of(account) != crate::modules::edition::Edition::Domestic {
+        return false;
+    }
+    let Some(uid) = get_str(account, "uid") else {
+        return false;
+    };
+    let Some(refresh_token) = get_str(account, "refresh_token") else {
+        return false;
+    };
+    let Some(secret) = persisted_secret else {
+        return false;
+    };
+    client_credential_from_secret(secret, &uid, "codebuddy-ide")
+        .is_some_and(|active| active.refresh_token == refresh_token)
+}
+
 fn is_active_client_account(account: &Value) -> bool {
     let edition = edition_of(account);
     let active = crate::modules::auth_file::active_client_uid_for(edition);
@@ -368,6 +385,21 @@ pub async fn refresh_account_token(account: Value) -> Value {
         );
         return account;
     }
+    let domestic = edition_of(&account) == crate::modules::edition::Edition::Domestic;
+    let persisted_cn_ide_secret = if domestic {
+        crate::modules::vscode_cn_inject::read_codebuddy_cn_secret(None)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if is_active_codebuddy_cn_account_with(&account, persisted_cn_ide_secret.as_deref()) {
+        eprintln!(
+            "[refresh] 跳过 CodeBuddy CN 本地会话账号 uid={}（避免轮换其 refresh token）",
+            get_str(&account, "uid").unwrap_or_default()
+        );
+        return account;
+    }
     refresh_account_token_with_reconcile(
         account,
         load_accounts,
@@ -380,8 +412,11 @@ pub async fn refresh_account_token(account: Value) -> Value {
                 let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(account, previous_access_token);
             }
         },
-        reconcile_latest_client_credentials,
-    ).await
+        move |account| {
+            reconcile_latest_client_credentials(account, persisted_cn_ide_secret.as_deref())
+        },
+    )
+    .await
 }
 
 /// 本机客户端当前登录态里属于该账号的一代明文凭据。
@@ -510,7 +545,10 @@ fn adopt_newer_client_credential(account: &Value, candidate: &ClientCredential) 
     Some(updated)
 }
 
-fn reconcile_latest_client_credentials(account: &Value) -> Option<Value> {
+fn reconcile_latest_client_credentials(
+    account: &Value,
+    codebuddy_cn_secret: Option<&str>,
+) -> Option<Value> {
     let uid = get_str(account, "uid")?;
     let edition = edition_of(account);
     let mut best: Option<ClientCredential> = None;
@@ -527,8 +565,8 @@ fn reconcile_latest_client_credentials(account: &Value) -> Option<Value> {
         }
     }
     if edition == crate::modules::edition::Edition::Domestic {
-        if let Ok(Some(secret)) = crate::modules::vscode_cn_inject::read_codebuddy_cn_secret(None) {
-            consider(client_credential_from_secret(&secret, &uid, "codebuddy-ide"));
+        if let Some(secret) = codebuddy_cn_secret {
+            consider(client_credential_from_secret(secret, &uid, "codebuddy-ide"));
         }
     }
     let candidate = best?;
@@ -1087,6 +1125,53 @@ mod tests {
         assert!(!is_active_client_account_with(&acc, Some("u2")));
         assert!(!is_active_client_account_with(&acc, None));
         assert!(!is_active_client_account_with(&json!({}), Some("u1")));
+    }
+
+    #[test]
+    fn active_cn_ide_account_is_excluded_only_for_the_matching_domestic_refresh_token() {
+        let account = json!({
+            "uid": "shared-uid",
+            "edition": "domestic",
+            "access_token": "account-access",
+            "refresh_token": "same-family-refresh",
+        });
+        let secret = json!({
+            "token": "native-access",
+            "refreshToken": "same-family-refresh",
+            "expiresAt": 1_900_000_000_000_i64,
+            "account": {"uid": "shared-uid"},
+        })
+        .to_string();
+
+        // With no WorkBuddy auth-file UID, the existing guard alone leaves this account eligible.
+        assert!(!is_active_client_account_with(&account, None));
+        assert!(is_active_codebuddy_cn_account_with(&account, Some(&secret)));
+        assert!(!is_active_codebuddy_cn_account_with(
+            &account,
+            Some(&json!({
+                "token": "native-access",
+                "refreshToken": "different-family-refresh",
+                "expiresAt": 1_900_000_000_000_i64,
+                "account": {"uid": "shared-uid"},
+            }).to_string())
+        ));
+        assert!(!is_active_codebuddy_cn_account_with(
+            &account,
+            Some(&json!({
+                "token": "native-access",
+                "refreshToken": "same-family-refresh",
+                "expiresAt": 1_900_000_000_000_i64,
+                "account": {"uid": "different-uid"},
+            }).to_string())
+        ));
+        assert!(!is_active_codebuddy_cn_account_with(
+            &json!({
+                "uid": "shared-uid",
+                "edition": "international",
+                "refresh_token": "same-family-refresh",
+            }),
+            Some(&secret),
+        ));
     }
 
     /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
