@@ -1721,6 +1721,24 @@ mod tests {
     }
 
     #[test]
+    fn u033e_at_reported_byte_offset_does_not_panic_in_image_stem() {
+        // Issue #10: bytes 12..14 are U+033E; the old len-4 slice started at byte 13.
+        let reported = "WorkBuddy-AI\u{033e}exe";
+        assert_eq!(reported.len(), 17);
+        assert_eq!(&reported.as_bytes()[12..14], "\u{033e}".as_bytes());
+        assert_eq!(image_stem(reported), reported);
+    }
+
+    #[test]
+    fn u_fffd_at_reported_byte_offset_does_not_panic_in_image_stem() {
+        // Second Issue #10 report: U+FFFD spans bytes 24..27; the old len-4 slice started at byte 26.
+        let reported = format!("{}\u{fffd}exe", "x".repeat(24));
+        assert_eq!(reported.len(), 30);
+        assert_eq!(&reported.as_bytes()[24..27], "\u{fffd}".as_bytes());
+        assert_eq!(image_stem(&reported), reported);
+    }
+
+    #[test]
     fn non_ascii_lossy_names_do_not_panic_in_image_stem() {
         // 回归：GBK 进程名 "CTM工具" 经 from_utf8_lossy 变成 "CTM����"（15 字节），
         // 旧实现 &name[len - 4..] 恰好切在 U+FFFD 内部（字节 9..12）直接 panic。
