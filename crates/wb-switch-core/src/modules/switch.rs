@@ -131,6 +131,38 @@ fn validate_switch_credentials(acc: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_switch_account_with<Load>(
+    account_id: &str,
+    edition: Edition,
+    load: Load,
+) -> Result<(Value, tokio::sync::OwnedMutexGuard<()>), String>
+where
+    Load: Fn(&str) -> Option<Value>,
+{
+    let selected = load(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    if edition_of(&selected) != edition {
+        return Err(format!(
+            "该账号属于「{}」，不能切到「{}」客户端",
+            edition_of(&selected).label(),
+            edition.label()
+        ));
+    }
+    validate_switch_access(&selected)?;
+    let uid = account::get_str(&selected, "uid")
+        .ok_or_else(|| "该账号缺少 UID，无法安全切换".to_string())?;
+    // 刷新已发出时不能取消；在停止客户端前返回，让它完成轮换和落盘。
+    let guard = crate::modules::refresh::credential_lock(edition, &uid)
+        .try_lock_owned()
+        .map_err(|_| "该账号正在刷新凭据，请稍后重试切换（本次未关闭客户端）".to_string())?;
+    // 第一次读取到加锁之间也可能完成过刷新，写客户端只能使用锁内的最新记录。
+    let acc = load(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    if edition_of(&acc) != edition || account::get_str(&acc, "uid").as_deref() != Some(uid.as_str()) {
+        return Err("账号身份已变化，请重新选择账号后切换".to_string());
+    }
+    validate_switch_access(&acc)?;
+    Ok((acc, guard))
+}
+
 /// 切换账号（国内版）。保留旧签名，调用点无需改动。
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
@@ -171,20 +203,8 @@ pub fn switch_account_in_edition(
     };
 
     progress("开始切换账号…");
-    let mut acc =
-        account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
-
-    // 账号自带版本标记；缺省视为国内版（向后兼容老账号库）。
-    let acc_edition = edition_of(&acc);
-    if acc_edition != edition {
-        return Err(format!(
-            "该账号属于「{}」，不能切到「{}」客户端",
-            acc_edition.label(),
-            edition.label()
-        ));
-    }
-    // Reject accounts without any access credential before potentially stopping a client.
-    validate_switch_access(&acc)?;
+    let (mut acc, _credential_guard) =
+        prepare_switch_account_with(account_id, edition, account::find_account)?;
 
     let mut copy_report: Option<Value> = None;
     let mut session_report: Option<Value> = None;
@@ -303,6 +323,111 @@ pub fn switch_account_in_edition(
 mod tests {
     use super::{acquire_switch_guard, reconcile_client_credentials, validate_switch_access};
     use serde_json::json;
+
+    #[test]
+    fn switch_refuses_in_flight_refresh_before_selecting_native_credentials() {
+        let selected = json!({
+            "id": "switch-refresh-busy", "uid": "switch-refresh-busy-user",
+            "edition": "domestic", "access_token": "old-access", "refresh_token": "old-refresh",
+        });
+        let lock = crate::modules::refresh::credential_lock(
+            crate::modules::edition::Edition::Domestic,
+            "switch-refresh-busy-user",
+        );
+        let refreshing = lock.try_lock_owned().unwrap();
+        let prepared = super::prepare_switch_account_with(
+            "switch-refresh-busy",
+            crate::modules::edition::Edition::Domestic,
+            |_| Some(selected.clone()),
+        );
+        assert!(prepared.is_err(), "switching must not snapshot a token being rotated");
+        drop(refreshing);
+    }
+
+    #[tokio::test]
+    async fn switch_waits_for_refresh_result_without_cancelling_rotation() {
+        let initial = json!({
+            "id": "switch-after-refresh", "uid": "switch-after-refresh-user",
+            "edition": "international", "access_token": "old-access", "refresh_token": "old-refresh",
+        });
+        let store = std::cell::RefCell::new(initial.clone());
+        let (complete, response) = tokio::sync::oneshot::channel();
+        let response = std::cell::RefCell::new(Some(response));
+        let refresh = crate::modules::refresh::refresh_account_token_with(
+            initial,
+            || vec![store.borrow().clone()],
+            |account| *store.borrow_mut() = account.clone(),
+            |_, _| {
+                let response = response.borrow_mut().take().unwrap();
+                async move { response.await.unwrap() }
+            },
+            |_, _| {},
+        );
+        tokio::pin!(refresh);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        assert!(super::prepare_switch_account_with(
+            "switch-after-refresh", super::Edition::International,
+            |_| Some(store.borrow().clone()),
+        ).is_err());
+        complete.send(json!({"code": 0, "data": {
+            "accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600,
+        }})).unwrap();
+        refresh.await;
+        let (selected, _lease) = super::prepare_switch_account_with(
+            "switch-after-refresh", super::Edition::International,
+            |_| Some(store.borrow().clone()),
+        ).unwrap();
+        assert_eq!(selected["access_token"], "new-access");
+        assert_eq!(selected["refresh_token"], "new-refresh");
+    }
+
+    #[test]
+    fn switch_reloads_credentials_under_lease_and_keeps_editions_separate() {
+        let reads = std::cell::Cell::new(0);
+        let (selected, lease) = super::prepare_switch_account_with(
+            "switch-reload",
+            super::Edition::International,
+            |_| {
+                let generation = reads.get();
+                reads.set(generation + 1);
+                Some(json!({
+                    "id": "switch-reload", "uid": "switch-reload-user", "edition": "international",
+                    "access_token": format!("access-{generation}"),
+                    "refresh_token": format!("refresh-{generation}"),
+                }))
+            },
+        ).unwrap();
+        assert_eq!(selected["access_token"], "access-1");
+        assert_eq!(selected["refresh_token"], "refresh-1");
+        let lock = crate::modules::refresh::credential_lock(
+            super::Edition::International, "switch-reload-user",
+        );
+        assert!(lock.clone().try_lock_owned().is_err());
+        assert!(crate::modules::refresh::credential_lock(
+            super::Edition::Domestic, "switch-reload-user",
+        ).try_lock_owned().is_ok());
+        drop(lease);
+        assert!(lock.try_lock_owned().is_ok());
+    }
+
+    #[test]
+    fn switch_rejects_identity_change_during_reload_and_releases_lease() {
+        let reads = std::cell::Cell::new(0);
+        let prepared = super::prepare_switch_account_with(
+            "switch-identity", super::Edition::Domestic, |_| {
+                let generation = reads.get();
+                reads.set(generation + 1);
+                Some(json!({
+                    "id": "switch-identity", "uid": format!("switch-identity-{generation}"),
+                    "edition": "domestic", "access_token": "access",
+                }))
+            },
+        );
+        assert!(prepared.is_err());
+        assert!(crate::modules::refresh::credential_lock(
+            super::Edition::Domestic, "switch-identity-0",
+        ).try_lock_owned().is_ok());
+    }
 
     #[test]
     fn switch_rejects_missing_access_credential_before_any_client_stop() {
