@@ -217,7 +217,12 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edition_of(acc).api_domain().to_string());
     obj.insert("domain".to_string(), domain.into());
-    obj.insert("lastRefreshTime".to_string(), json!(now));
+    // 切号不是 token 刷新；只能保留来源证据，不能制造更晚的一代凭据。
+    if !obj.contains_key("lastRefreshTime") {
+        if let Some(refreshed_at) = acc.get("refreshedAt") {
+            obj.insert("lastRefreshTime".to_string(), refreshed_at.clone());
+        }
+    }
     setdefault(
         &mut obj,
         "scope",
@@ -886,6 +891,24 @@ mod tests {
         assert_eq!(auth["accessToken"]["$wbEncrypted"], 1, "信封不得被清成空串");
         assert_eq!(auth["accessToken"]["envelope"], "atok-env");
         assert_eq!(auth["refreshToken"]["$wbEncrypted"], 1);
+    }
+
+    #[test]
+    fn building_desktop_auth_preserves_refresh_evidence_instead_of_switch_time() {
+        let original = json!({
+            "uid": "refresh-evidence-user", "access_token": "at", "refresh_token": "rt",
+            "auth_raw": {"auth": {"lastRefreshTime": 1_700_000_000_123i64}},
+        });
+        assert_eq!(build_auth_obj(&original)["lastRefreshTime"], 1_700_000_000_123i64);
+        let without_source_time = json!({
+            "uid": "missing-evidence-user", "access_token": "at", "refresh_token": "rt",
+        });
+        assert!(build_auth_obj(&without_source_time).get("lastRefreshTime").is_none());
+        let actual_refresh = json!({
+            "uid": "api-evidence-user", "access_token": "at", "refresh_token": "rt",
+            "refreshedAt": 1_710_000_000_456i64,
+        });
+        assert_eq!(build_auth_obj(&actual_refresh)["lastRefreshTime"], 1_710_000_000_456i64);
     }
 
     /// 明文路径不受影响；确实没有任何凭据时仍写空串（保持「主动清空登录态」语义）。

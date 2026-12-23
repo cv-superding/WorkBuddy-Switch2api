@@ -70,43 +70,33 @@ fn reconcile_client_credentials(selected: &Value, official: &Value) -> Option<Va
 
     let access_token = account::secret_value(official, "access_token")?;
     let refresh_token = account::secret_value(official, "refresh_token");
-    let credentials_changed = account::secret_value(selected, "access_token").as_ref()
+    let current = account::desktop_credentials_for_switch(selected)
+        .unwrap_or_else(|| selected.clone());
+    let credentials_changed = account::secret_value(&current, "access_token").as_ref()
         != Some(&access_token)
-        || account::secret_value(selected, "refresh_token").as_ref() != refresh_token.as_ref();
-    if !credentials_changed || !official_client_credentials_are_newer(selected, official) {
+        || account::secret_value(&current, "refresh_token").as_ref() != refresh_token.as_ref();
+    if !credentials_changed || !official_client_credentials_are_newer(&current, official) {
         return None;
     }
 
-    let mut reconciled = selected.clone();
-    reconciled["access_token"] = access_token;
+    // 原生快照只供切号；不得覆盖 API 明文、伪造刷新时间或清除吊销状态。
+    let mut snapshot = json!({
+        "uid": uid,
+        "edition": edition_of(selected).key(),
+        "access_token": access_token,
+        "api_access_token": account::secret_value(selected, "access_token"),
+        "api_refresh_token": account::secret_value(selected, "refresh_token"),
+    });
     if let Some(refresh_token) = refresh_token {
-        reconciled["refresh_token"] = refresh_token;
-    } else if let Some(object) = reconciled.as_object_mut() {
-        object.remove("refresh_token");
+        snapshot["refresh_token"] = refresh_token;
     }
-    for key in [
-        "token_type",
-        "domain",
-        "expiresAt",
-        "refreshExpiresAt",
-        "auth_raw",
-    ] {
-        match official.get(key) {
-            Some(value) => reconciled[key] = value.clone(),
-            None => {
-                if let Some(object) = reconciled.as_object_mut() {
-                    object.remove(key);
-                }
-            }
+    for key in ["token_type", "domain", "expiresAt", "refreshExpiresAt", "refreshedAt", "auth_raw"] {
+        if let Some(value) = official.get(key) {
+            snapshot[key] = value.clone();
         }
     }
-    reconciled["refreshedAt"] = json!(crate::modules::config::now_ms());
-    if let Some(object) = reconciled.as_object_mut() {
-        object.remove("needs_relogin");
-        object.remove("needs_relogin_reason");
-    }
-    reconciled["session_revoked"] = json!(false);
-    account::sync_credentials_encrypted(&mut reconciled);
+    let mut reconciled = selected.clone();
+    reconciled["desktop_credentials"] = snapshot;
     Some(reconciled)
 }
 
@@ -338,6 +328,7 @@ pub fn switch_account_in_edition(
             account::persist_client_credentials,
         )?;
     }
+    acc = account::desktop_credentials_for_switch(&acc).unwrap_or(acc);
     validate_switch_credentials(&acc)?;
 
     progress("正在写入认证文件…");
@@ -389,7 +380,7 @@ pub fn switch_account_in_edition(
 
 #[cfg(test)]
 mod tests {
-    use super::{acquire_switch_guard, reconcile_client_credentials, validate_switch_access};
+    use super::{account, acquire_switch_guard, reconcile_client_credentials, validate_switch_access};
     use serde_json::json;
 
     #[test]
@@ -522,6 +513,37 @@ mod tests {
     }
 
     #[test]
+    fn desktop_reconciliation_keeps_api_pair_and_revocation_state_unchanged() {
+        let stored = json!({
+            "id": "plain", "uid": "plain-user", "edition": "domestic",
+            "access_token": "api-access", "refresh_token": "api-refresh",
+            "expiresAt": 1000, "refreshExpiresAt": 2000, "refreshedAt": 900,
+            "needs_relogin": true, "needs_relogin_reason": "explicit revocation",
+            "session_revoked": true,
+        });
+        let envelope = json!({"$wbEncrypted": 1, "envelope": "synthetic-desktop"});
+        let official = json!({
+            "uid": "plain-user", "edition": "domestic", "access_token": envelope,
+            "refresh_token": envelope, "expiresAt": 3000,
+        });
+        let updated = reconcile_client_credentials(&stored, &official).unwrap();
+        for key in ["access_token", "refresh_token", "expiresAt", "refreshExpiresAt", "refreshedAt",
+            "needs_relogin", "needs_relogin_reason", "session_revoked"] {
+            assert_eq!(updated[key], stored[key], "desktop capture must preserve {key}");
+        }
+        assert_eq!(updated["desktop_credentials"]["access_token"], envelope);
+        assert_eq!(updated["desktop_credentials"]["api_access_token"], "api-access");
+        assert_eq!(updated["desktop_credentials"]["api_refresh_token"], "api-refresh");
+        assert_eq!(account::build_auth_headers(&updated)["Authorization"], "Bearer api-access");
+        assert_eq!(account::account_meta(&updated)["credentialsEncrypted"], false);
+        let desktop = account::desktop_credentials_for_switch(&updated).unwrap();
+        let written = crate::modules::auth_file::build_auth_obj(&desktop);
+        assert_eq!(written["accessToken"], envelope);
+        assert_eq!(written["refreshToken"], envelope);
+        assert_eq!(updated["access_token"], "api-access");
+    }
+
+    #[test]
     fn switching_away_preserves_only_known_outgoing_identity_without_opening_envelopes() {
         let target = json!({
             "id": "outgoing-b", "uid": "outgoing-b-user", "edition": "domestic",
@@ -554,8 +576,10 @@ mod tests {
         let preserved = persisted.expect("outgoing A's newer native credentials are saved");
         assert_eq!(preserved["id"], outgoing["id"]);
         assert_eq!(preserved["nickname"], outgoing["nickname"]);
-        assert_eq!(preserved["access_token"], envelope);
-        assert_eq!(preserved["refresh_token"], envelope);
+        assert_eq!(preserved["access_token"], "a-old-access");
+        assert_eq!(preserved["refresh_token"], "a-old-refresh");
+        assert_eq!(preserved["desktop_credentials"]["access_token"], envelope);
+        assert_eq!(preserved["desktop_credentials"]["refresh_token"], envelope);
         assert!(super::reconcile_stopped_client_credentials(
             &target,
             &official,
@@ -601,10 +625,14 @@ mod tests {
         let reconciled = reconcile_client_credentials(&selected, &official).unwrap();
         assert_eq!(reconciled["id"], "local-u1");
         assert_eq!(reconciled["nickname"], "Saved nickname");
-        assert_eq!(reconciled["access_token"], official["access_token"], "envelope must be copied verbatim");
-        assert_eq!(reconciled["refresh_token"], "synthetic-rotated-refresh");
-        assert_eq!(reconciled["auth_raw"], official["auth_raw"]);
-        assert!(reconciled.get("needs_relogin").is_none());
+        assert_eq!(reconciled["access_token"], "stale-access");
+        assert_eq!(reconciled["refresh_token"], "stale-refresh");
+        assert_eq!(reconciled["needs_relogin"], true);
+        let desktop = account::desktop_credentials_for_switch(&reconciled).unwrap();
+        assert_eq!(desktop["access_token"], official["access_token"], "envelope must be copied verbatim for desktop only");
+        assert_eq!(desktop["refresh_token"], "synthetic-rotated-refresh");
+        assert_eq!(desktop["auth_raw"], official["auth_raw"]);
+        assert_eq!(desktop["needs_relogin"], true);
 
         let another_uid = json!({ "uid": "u2", "edition": "domestic", "access_token": "a", "refresh_token": "r" });
         assert!(reconcile_client_credentials(&selected, &another_uid).is_none());
@@ -615,8 +643,11 @@ mod tests {
             "expiresAt": 5000, "refreshExpiresAt": 9000,
         });
         let reconciled = reconcile_client_credentials(&selected, &missing_refresh).unwrap();
-        assert_eq!(reconciled["access_token"], "latest-access");
-        assert!(reconciled.get("refresh_token").is_none(), "do not carry a stale refresh token absent from the official file");
+        assert_eq!(reconciled["access_token"], "stale-access");
+        assert_eq!(reconciled["refresh_token"], "stale-refresh");
+        let desktop = account::desktop_credentials_for_switch(&reconciled).unwrap();
+        assert_eq!(desktop["access_token"], "latest-access");
+        assert!(desktop.get("refresh_token").is_none(), "do not carry an API refresh token absent from the desktop snapshot");
 
         let older_official = json!({
             "uid": "u1", "edition": "domestic", "access_token": "older-access",

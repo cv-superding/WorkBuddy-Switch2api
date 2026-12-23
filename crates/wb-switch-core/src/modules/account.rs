@@ -341,6 +341,7 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         if let Some(created_at) = existing.get("createdAt").cloned() {
             collected["createdAt"] = created_at;
         }
+        retain_bound_desktop_credentials(&mut collected, existing);
         // 命中身份后补齐 id：老库里缺 id 的记录在这一步被收敛，
         // 之后每轮刷新都按 id 命中，不再新增副本。
         ensure_account_id(&mut collected);
@@ -409,8 +410,8 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
-/// Replace credentials with the just-stopped official client's snapshot for the same UID/edition.
-/// Unlike ordinary upserts, do not retain older plaintext credentials over client envelopes.
+/// Save an opaque desktop snapshot without replacing the independently authorized API pair.
+/// The binding is checked against the current store inside the account transaction.
 pub(crate) fn persist_client_credentials(updated: &Value) -> Result<Value, String> {
     update_accounts(|accounts| {
         let index = replace_client_credentials_in(accounts, updated)?;
@@ -437,31 +438,55 @@ fn replace_client_credentials_in(accounts: &mut [Value], updated: &Value) -> Res
         .or_else(|| accounts.iter().position(matches_identity))
         .ok_or_else(|| "账号库中找不到对应版本和 UID 的账号，无法同步客户端凭据".to_string())?;
 
-    let saved = &mut accounts[index];
-    for key in [
-        "access_token",
-        "refresh_token",
-        "token_type",
-        "domain",
-        "expiresAt",
-        "refreshExpiresAt",
-        "refreshedAt",
-        "auth_raw",
-    ] {
-        match updated.get(key) {
-            Some(value) => saved[key] = value.clone(),
-            None => {
-                if let Some(object) = saved.as_object_mut() {
-                    object.remove(key);
-                }
-            }
+    let snapshot = updated.get("desktop_credentials")
+        .filter(|snapshot| desktop_snapshot_matches(&accounts[index], snapshot))
+        .ok_or_else(|| "客户端凭据快照身份或 API 凭据绑定已改变，请重新采集".to_string())?;
+    accounts[index]["desktop_credentials"] = snapshot.clone();
+    Ok(index)
+}
+
+const DESKTOP_CREDENTIAL_FIELDS: &[&str] = &[
+    "access_token", "refresh_token", "token_type", "domain", "expiresAt",
+    "refreshExpiresAt", "refreshedAt", "auth_raw",
+];
+
+fn desktop_snapshot_matches(account: &Value, snapshot: &Value) -> bool {
+    use crate::modules::edition::edition_of;
+    snapshot.is_object()
+        && get_str(account, "uid").is_some()
+        && get_str(snapshot, "uid") == get_str(account, "uid")
+        && get_str(snapshot, "edition").as_deref() == Some(edition_of(account).key())
+        && edition_of(snapshot) == edition_of(account)
+        && snapshot.get("api_access_token") == Some(&secret_value(account, "access_token").unwrap_or(Value::Null))
+        && snapshot.get("api_refresh_token") == Some(&secret_value(account, "refresh_token").unwrap_or(Value::Null))
+        && secret_value(snapshot, "access_token").is_some()
+}
+
+/// Project only a still-bound desktop generation; absent metadata must not fall back to API data.
+pub(crate) fn desktop_credentials_for_switch(account: &Value) -> Option<Value> {
+    let snapshot = account.get("desktop_credentials")?;
+    if !desktop_snapshot_matches(account, snapshot) {
+        return None;
+    }
+    let mut desktop = account.clone();
+    let object = desktop.as_object_mut()?;
+    for &field in DESKTOP_CREDENTIAL_FIELDS {
+        match snapshot.get(field) {
+            Some(value) => { object.insert(field.to_string(), value.clone()); }
+            None => { object.remove(field); }
         }
     }
-    saved.as_object_mut().unwrap().remove("needs_relogin");
-    saved.as_object_mut().unwrap().remove("needs_relogin_reason");
-    saved["session_revoked"] = json!(false);
-    sync_credentials_encrypted(saved);
-    Ok(index)
+    Some(desktop)
+}
+
+fn retain_bound_desktop_credentials(account: &mut Value, saved: &Value) {
+    // Only the dedicated snapshot transaction may replace a currently bound snapshot.
+    // In-flight background account clones can contain an older snapshot or none at all.
+    if let Some(snapshot) = saved.get("desktop_credentials")
+        .filter(|snapshot| desktop_snapshot_matches(account, snapshot))
+    {
+        account["desktop_credentials"] = snapshot.clone();
+    }
 }
 
 /// 内存实现，便于单测。
@@ -490,6 +515,7 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
         Some(index) => {
             let mut next = updated.clone();
             retain_plaintext_credentials(&mut next, &accounts[index]);
+            retain_bound_desktop_credentials(&mut next, &accounts[index]);
             // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方数据来：updated 缺失时保留已有值。
             if let Some(obj) = next.as_object_mut() {
                 for key in ["phoneNote", "note", "displayField"] {
@@ -673,6 +699,109 @@ mod tests {
     }
 
     #[test]
+    fn desktop_snapshot_persistence_preserves_api_credentials_and_revocation() {
+        let root = json!({
+            "id":"snapshot-cn", "uid":"snapshot-u", "edition":"domestic",
+            "access_token":"api-a", "refresh_token":"api-r", "token_type":"Bearer",
+            "expiresAt":1234, "refreshExpiresAt":5678, "refreshedAt":100,
+            "auth_raw":{"api":"original"}, "credentials_encrypted":false,
+            "needs_relogin":true, "needs_relogin_reason":"revoked",
+            "session_revoked":true, "refresh_failure":"revoked"
+        });
+        let other = json!({"uid":"snapshot-u", "edition":"international", "access_token":"other"});
+        let mut accounts = vec![root.clone(), other.clone()];
+        let snapshot = json!({
+            "uid":"snapshot-u", "edition":"domestic",
+            "access_token":{"$wbEncrypted":1,"envelope":"synthetic-a"},
+            "refresh_token":{"$wbEncrypted":1,"envelope":"synthetic-r"},
+            "expiresAt":9999, "auth_raw":{"desktop":"opaque"},
+            "api_access_token":"api-a", "api_refresh_token":"api-r"
+        });
+        let mut updated = root.clone();
+        updated["desktop_credentials"] = snapshot.clone();
+        assert_eq!(replace_client_credentials_in(&mut accounts, &updated).unwrap(), 0);
+        let mut expected = root;
+        expected["desktop_credentials"] = snapshot;
+        assert_eq!(accounts[0], expected, "only the opaque snapshot may change");
+        assert_eq!(accounts[1], other);
+        assert!(account_meta(&accounts[0]).get("desktop_credentials").is_none());
+    }
+
+    #[test]
+    fn desktop_snapshot_persistence_rejects_stale_api_binding_without_mutation() {
+        let root = json!({"uid":"snapshot-u", "edition":"international", "access_token":"new-a", "refresh_token":"new-r"});
+        let mut accounts = vec![root.clone()];
+        let updated = json!({"uid":"snapshot-u", "edition":"international", "desktop_credentials":{
+            "uid":"snapshot-u", "edition":"international", "access_token":"desktop-a",
+            "api_access_token":"old-a", "api_refresh_token":"old-r"
+        }});
+        assert!(replace_client_credentials_in(&mut accounts, &updated).is_err());
+        assert_eq!(accounts, vec![root]);
+    }
+
+    #[test]
+    fn desktop_snapshot_projection_is_whole_generation_and_invalidates_on_new_api_pair() {
+        let mut account = json!({
+            "uid":"projection-u", "edition":"international", "access_token":"api-a", "refresh_token":"api-r",
+            "expiresAt":500, "refreshExpiresAt":600, "refreshedAt":100,
+            "token_type":"Bearer", "domain":"www.workbuddy.ai", "auth_raw":{"api":true},
+            "needs_relogin":true, "session_revoked":true,
+            "desktop_credentials":{
+                "uid":"projection-u", "edition":"international", "access_token":{"$wbEncrypted":1},
+                "api_access_token":"api-a", "api_refresh_token":"api-r", "expiresAt":900
+            }
+        });
+        let desktop = desktop_credentials_for_switch(&account).unwrap();
+        assert!(is_envelope(&desktop, "access_token"));
+        assert_eq!(desktop["expiresAt"], 900);
+        for field in ["refresh_token", "refreshExpiresAt", "refreshedAt", "token_type", "domain", "auth_raw"] {
+            assert!(desktop.get(field).is_none(), "must not fill {field} from the API generation");
+        }
+        assert_eq!(desktop["needs_relogin"], true);
+        assert_eq!(desktop["session_revoked"], true);
+        for field in ["uid", "edition", "api_access_token", "api_refresh_token", "access_token"] {
+            let mut invalid = account.clone();
+            invalid["desktop_credentials"].as_object_mut().unwrap().remove(field);
+            assert!(desktop_credentials_for_switch(&invalid).is_none(), "missing {field}");
+        }
+        account["access_token"] = json!("oauth-a");
+        assert!(desktop_credentials_for_switch(&account).is_none());
+        account["access_token"] = json!("api-a");
+        account["refresh_token"] = json!("oauth-r");
+        assert!(desktop_credentials_for_switch(&account).is_none());
+    }
+
+    #[test]
+    fn desktop_snapshot_survives_same_pair_collection_and_background_upsert() {
+        let root = json!({
+            "id":"merge-u", "uid":"merge-u", "edition":"international",
+            "access_token":"api-a", "refresh_token":"api-r",
+            "desktop_credentials":{
+                "uid":"merge-u", "edition":"international", "access_token":{"$wbEncrypted":1},
+                "api_access_token":"api-a", "api_refresh_token":"api-r"
+            }
+        });
+        let mut accounts = vec![root.clone()];
+        let mut update = root.clone();
+        update.as_object_mut().unwrap().remove("desktop_credentials");
+        upsert_account_in(&mut accounts, &update);
+        assert_eq!(accounts[0]["desktop_credentials"], root["desktop_credentials"]);
+        let collected = upsert_collected_account(&mut accounts, update.clone());
+        assert_eq!(collected["desktop_credentials"], root["desktop_credentials"]);
+        let mut stale_update = update.clone();
+        stale_update["desktop_credentials"] = root["desktop_credentials"].clone();
+        stale_update["desktop_credentials"]["access_token"] = json!("outdated-desktop-a");
+        upsert_account_in(&mut accounts, &stale_update);
+        assert_eq!(accounts[0]["desktop_credentials"], root["desktop_credentials"], "background saves cannot roll back a newer snapshot");
+        let collected = upsert_collected_account(&mut accounts, stale_update);
+        assert_eq!(collected["desktop_credentials"], root["desktop_credentials"]);
+        update["access_token"] = json!("oauth-a");
+        update["refresh_token"] = json!("oauth-r");
+        let authorized = upsert_collected_account(&mut accounts, update);
+        assert!(desktop_credentials_for_switch(&authorized).is_none());
+    }
+
+    #[test]
     fn client_credential_reconciliation_preserves_envelopes_and_edition_identity() {
         let envelope = json!({ "$wbEncrypted": 1, "envelope": "synthetic-client-envelope" });
         let mut accounts = vec![
@@ -698,16 +827,20 @@ mod tests {
             } },
         });
 
-        let index = replace_client_credentials_in(&mut accounts, &current).unwrap();
+        let mut snapshot = current;
+        snapshot["api_access_token"] = json!("stale-access");
+        snapshot["api_refresh_token"] = json!("stale-refresh");
+        let mut updated = accounts[0].clone();
+        updated["desktop_credentials"] = snapshot.clone();
+        let index = replace_client_credentials_in(&mut accounts, &updated).unwrap();
         assert_eq!(index, 0);
-        assert_eq!(accounts[0]["id"], "domestic-u1", "retain the account-store identity");
-        assert_eq!(accounts[0]["group"], "work", "retain unrelated account metadata");
-        assert_eq!(accounts[0]["access_token"], current["access_token"], "preserve the encrypted envelope verbatim");
-        assert_eq!(accounts[0]["refresh_token"], current["refresh_token"]);
-        assert_eq!(accounts[0]["auth_raw"], current["auth_raw"]);
-        assert_eq!(accounts[0]["credentials_encrypted"], true);
-        assert!(accounts[0].get("needs_relogin").is_none(), "current client credentials heal stale relogin state");
-        assert_eq!(accounts[1]["access_token"], "other-edition-access", "do not update another edition's same UID");
+        assert_eq!(accounts[0]["id"], "domestic-u1");
+        assert_eq!(accounts[0]["group"], "work");
+        assert_eq!(accounts[0]["access_token"], "stale-access");
+        assert_eq!(accounts[0]["refresh_token"], "stale-refresh");
+        assert_eq!(accounts[0]["needs_relogin"], true);
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+        assert_eq!(accounts[1]["access_token"], "other-edition-access");
 
         let unknown_identity = json!({
             "uid": "u2", "edition": "international", "access_token": "synthetic-a", "refresh_token": "synthetic-r"

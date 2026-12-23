@@ -98,6 +98,14 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         {
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
+            // 相同 API 代次不能被旧备份抹掉本机已观察到的桌面轮换记录。
+            if ["access_token", "refresh_token"].iter().all(|key| {
+                account::secret_value(&replaced, key) == account::secret_value(existing, key)
+            }) {
+                if let Some(snapshot) = existing.get("desktop_credentials") {
+                    replaced["desktop_credentials"] = snapshot.clone();
+                }
+            }
             // 本地展示字段始终以现有记录为准，不接受备份中的旧值覆盖。
             if let Some(obj) = replaced.as_object_mut() {
                 for key in ["phoneNote", "note", "displayField"] {
@@ -336,6 +344,28 @@ mod tests {
         merge_import_records(&mut no_local_metadata, &imported, &[0]).unwrap();
         assert!(no_local_metadata[0].get("phoneNote").is_none());
         assert!(no_local_metadata[0].get("note").is_none());
+    }
+
+    #[test]
+    fn reimporting_same_api_pair_keeps_the_current_desktop_rotation_snapshot() {
+        let mut accounts = vec![json!({
+            "id": "local", "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "api-at", "refresh_token": "api-rt",
+            "desktop_credentials": {"marker": "newer-local-desktop"},
+        })];
+        let text = json!([{
+            "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "api-at", "refresh_token": "api-rt",
+            "desktop_credentials": {"marker": "old-backup-desktop"},
+        }]).to_string();
+        merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(accounts[0]["desktop_credentials"]["marker"], "newer-local-desktop");
+        let new_pair = json!([{
+            "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "new-api-at", "refresh_token": "new-api-rt",
+        }]).to_string();
+        merge_import_records(&mut accounts, &new_pair, &[0]).unwrap();
+        assert!(accounts[0].get("desktop_credentials").is_none());
     }
 
     #[test]
