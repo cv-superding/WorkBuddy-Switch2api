@@ -19,7 +19,9 @@ const PHONE_NOTE_MAX_CHARS: usize = 32;
 fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
-            return accounts;
+            // 手工编辑过的账号库可能混入非对象元素；放行会让后续所有
+            // `acc["field"]` 取值直接 panic，整条保活/签到循环跟着挂掉。
+            return accounts.into_iter().filter(Value::is_object).collect();
         }
     }
     vec![]
@@ -112,11 +114,17 @@ pub fn account_display_name(acc: &Value) -> String {
 }
 
 fn mask_phone_for_display(phone: &str) -> String {
+    // 官方下发的号码通常已经打过码；再次脱敏会把中间的 * 和数字混在一起改坏。
+    if phone.contains('*') {
+        return phone.to_string();
+    }
     let digit_count = phone.chars().filter(char::is_ascii_digit).count();
     if digit_count < 7 {
         return phone.to_string();
     }
-    let mask_end = digit_count - 4;
+    // 7–10 位沿用「前 3 后 4」时遮罩为空，会把号码原样展示出去。
+    let (head, tail) = if digit_count >= 11 { (3, 4) } else { (2, 2) };
+    let mask_end = digit_count - tail;
     let mut digit_index = 0;
     phone
         .chars()
@@ -124,7 +132,7 @@ fn mask_phone_for_display(phone: &str) -> String {
             if !ch.is_ascii_digit() {
                 return ch;
             }
-            let masked = (3..mask_end).contains(&digit_index);
+            let masked = (head..mask_end).contains(&digit_index);
             digit_index += 1;
             if masked { '*' } else { ch }
         })
@@ -528,13 +536,12 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
             let mut next = updated.clone();
             retain_plaintext_credentials(&mut next, &accounts[index]);
             retain_bound_desktop_credentials(&mut next, &accounts[index]);
-            // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方数据来：updated 缺失时保留已有值。
+            // 后台刷新拿的是账号库的旧副本：它带的展示字段可能早于用户刚改的备注，
+            // 因此始终以库内现有值为准，缺失时才保留 updated 自己的值。
             if let Some(obj) = next.as_object_mut() {
                 for key in ["phoneNote", "note", "displayField"] {
-                    if !obj.contains_key(key) {
-                        if let Some(v) = accounts[index].get(key) {
-                            obj.insert(key.to_string(), v.clone());
-                        }
+                    if let Some(v) = accounts[index].get(key) {
+                        obj.insert(key.to_string(), v.clone());
                     }
                 }
             }
@@ -1018,6 +1025,19 @@ mod tests {
     }
 
     #[test]
+    fn malformed_non_object_accounts_are_dropped_on_load() {
+        let root =
+            std::env::temp_dir().join(format!("wb-accounts-shape-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, r#"[42, "x", {"id":"ok","uid":"u"}, null]"#).unwrap();
+        let loaded = load_accounts_from_path(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["id"], "ok");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn persisted_same_name_accounts_can_be_found_and_deleted_independently() {
         let test_dir = std::env::temp_dir().join(format!(
             "wb-switch-same-name-{}",
@@ -1345,6 +1365,22 @@ mod tests {
         assert_eq!(account_display_name(&acc), "春龙 181****5326");
     }
 
+    /// 7–10 位号码也必须遮住中间：沿用「前 3 后 4」时遮罩为空，会把号码原样展示出去。
+    #[test]
+    fn display_name_masks_short_phone_numbers() {
+        let mut acc = account("a-short", Some("uid-short"), "小明", None);
+        acc["note"] = json!("Short");
+        for (phone, expected) in [
+            ("1234567", "Short 12***67"),
+            ("12345678", "Short 12****78"),
+            ("1234567890", "Short 12******90"),
+            ("12345", "Short 12345"),
+        ] {
+            acc["phoneNote"] = json!(phone);
+            assert_eq!(account_display_name(&acc), expected, "phone={phone}");
+        }
+    }
+
     /// account_meta 下发手机号（实时读 profile_raw）、备注与显示字段。
     #[test]
     fn account_meta_exposes_phone_note_and_display_field() {
@@ -1477,6 +1513,12 @@ mod tests {
         upsert_account_in(&mut accounts, &refreshed);
         assert_eq!(accounts[0]["note"], "工作号");
         assert_eq!(accounts[0]["displayField"], "phone");
+
+        // 后台刷新用的是旧副本：它带的旧备注不能覆盖用户刚改的新备注。
+        let mut stale = account("a-1", Some("uid-1"), "小明", None);
+        stale["note"] = json!("旧备注");
+        upsert_account_in(&mut accounts, &stale);
+        assert_eq!(accounts[0]["note"], "工作号");
     }
 
 }
