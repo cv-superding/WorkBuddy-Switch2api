@@ -998,6 +998,48 @@ pub fn status() -> Value {
     })
 }
 
+/// 账号在本机凭据锁里的身份：优先 uid，缺 uid 时退回 id（与后台刷新同一规则）。
+fn credential_identity(acc: &Value) -> String {
+    get_str(acc, "uid")
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| get_str(acc, "id"))
+        .unwrap_or_default()
+}
+
+/// 拿到该账号的凭据锁，或立刻失败。IDE 切号会改掉 IDE 手里的 RT，
+/// 必须和后台刷新互斥，否则刷新轮换后 IDE 仍用旧 RT，触发上游重用检测。
+fn try_credential_guard(
+    identity: &str,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+    if identity.is_empty() {
+        return Ok(None);
+    }
+    crate::modules::refresh::credential_lock(Edition::Domestic, identity)
+        .try_lock_owned()
+        .map(Some)
+        .map_err(|_| {
+            "该账号正在刷新凭据，请稍后重试切换（本次未修改 IDE 登录态）".to_string()
+        })
+}
+
+/// IDE 里当前持久化的会话属于哪个账号（uid）。
+fn persisted_session_identity() -> String {
+    let Ok(Some(secret)) = read_codebuddy_cn_secret(None) else {
+        return String::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&secret) else {
+        return String::new();
+    };
+    parsed
+        .get("account")
+        .and_then(|account| account.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// 切换 CodeBuddy CN IDE 账号：关进程 → 注入 secret → 启动。
 pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> {
     let acc =
@@ -1016,6 +1058,23 @@ pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> 
     if token.is_empty() {
         return Err("账号 access_token 为空".to_string());
     }
+    // refresh token 是信封时 `build_session_json` 只能写空串：注入出去的是一个
+    // 无法刷新的残缺登录态，不如明确拒绝。
+    if is_envelope(&acc, "refresh_token") {
+        return Err(
+            "该账号 refresh token 为加密存储，无法注入 CodeBuddy CN；请重新登录后再试".to_string(),
+        );
+    }
+
+    // 与后台刷新互斥：刷新轮换 RT 后 IDE 还握着旧值，会被上游判成重用。
+    let identity = credential_identity(&acc);
+    let _target_guard = try_credential_guard(&identity)?;
+    let outgoing_identity = persisted_session_identity();
+    let _outgoing_guard = if outgoing_identity.is_empty() || outgoing_identity == identity {
+        None
+    } else {
+        try_credential_guard(&outgoing_identity)?
+    };
 
     let data_dir = codebuddy_cn_data_dir()
         .ok_or_else(|| "无法定位 CodeBuddy CN 数据目录".to_string())?;
