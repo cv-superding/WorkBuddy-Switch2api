@@ -486,6 +486,18 @@ fn retain_bound_desktop_credentials(account: &mut Value, saved: &Value) {
         .filter(|snapshot| desktop_snapshot_matches(account, snapshot))
     {
         account["desktop_credentials"] = snapshot.clone();
+        return;
+    }
+    // The API pair changed (refresh/re-authorization) and the store has no snapshot for the new
+    // generation. Never persist an incoming clone's snapshot from the superseded generation: it
+    // would become usable again if that old API pair were ever restored (e.g. importing a backup).
+    let incoming_is_bound = account
+        .get("desktop_credentials")
+        .is_some_and(|snapshot| desktop_snapshot_matches(account, snapshot));
+    if !incoming_is_bound {
+        if let Some(object) = account.as_object_mut() {
+            object.remove("desktop_credentials");
+        }
     }
 }
 
@@ -799,6 +811,70 @@ mod tests {
         update["refresh_token"] = json!("oauth-r");
         let authorized = upsert_collected_account(&mut accounts, update);
         assert!(desktop_credentials_for_switch(&authorized).is_none());
+    }
+
+    #[test]
+    fn background_api_rotation_drops_superseded_desktop_snapshot() {
+        let mut accounts = vec![json!({
+            "id":"rotate-u", "uid":"rotate-u", "edition":"international",
+            "access_token":"api-a1", "refresh_token":"api-r1",
+            "desktop_credentials":{
+                "uid":"rotate-u", "edition":"international",
+                "access_token":{"$wbEncrypted":1, "envelope":"generation-1"},
+                "api_access_token":"api-a1", "api_refresh_token":"api-r1"
+            }
+        })];
+        let mut refreshed = accounts[0].clone();
+        refreshed["access_token"] = json!("api-a2");
+        refreshed["refresh_token"] = json!("api-r2");
+        refreshed["expiresAt"] = json!(2000);
+        upsert_account_in(&mut accounts, &refreshed);
+        assert_eq!(accounts[0]["access_token"], "api-a2");
+        assert_eq!(accounts[0]["refresh_token"], "api-r2");
+        assert!(
+            accounts[0].get("desktop_credentials").is_none(),
+            "a snapshot bound to the previous API pair must not survive a background refresh"
+        );
+    }
+
+    #[test]
+    fn bound_incoming_snapshot_is_kept_when_store_has_none() {
+        let mut accounts = vec![json!({
+            "id":"incoming-u", "uid":"incoming-u", "edition":"international",
+            "access_token":"api-a", "refresh_token":"api-r"
+        })];
+        let mut incoming = accounts[0].clone();
+        incoming["desktop_credentials"] = json!({
+            "uid":"incoming-u", "edition":"international",
+            "access_token":{"$wbEncrypted":1, "envelope":"generation-1"},
+            "api_access_token":"api-a", "api_refresh_token":"api-r"
+        });
+        upsert_account_in(&mut accounts, &incoming);
+        assert_eq!(
+            accounts[0]["desktop_credentials"],
+            incoming["desktop_credentials"],
+            "a still-bound snapshot from collection/import must be preserved"
+        );
+        assert!(desktop_credentials_for_switch(&accounts[0]).is_some());
+    }
+
+    #[test]
+    fn superseded_incoming_snapshot_is_dropped_when_store_has_none() {
+        let mut accounts = vec![json!({
+            "id":"superseded-u", "uid":"superseded-u", "edition":"international",
+            "access_token":"api-a2", "refresh_token":"api-r2"
+        })];
+        let mut incoming = accounts[0].clone();
+        incoming["desktop_credentials"] = json!({
+            "uid":"superseded-u", "edition":"international",
+            "access_token":{"$wbEncrypted":1, "envelope":"generation-1"},
+            "api_access_token":"api-a1", "api_refresh_token":"api-r1"
+        });
+        upsert_account_in(&mut accounts, &incoming);
+        assert!(
+            accounts[0].get("desktop_credentials").is_none(),
+            "an unbound snapshot must not be persisted just because it arrived in a background clone"
+        );
     }
 
     #[test]
