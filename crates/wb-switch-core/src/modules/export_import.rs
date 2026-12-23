@@ -85,16 +85,25 @@ enum MergeOutcome {
 /// 按 UID 与版本去重；同身份的密文不能覆盖已有明文，无法匹配则追加。
 /// 缺少 access_token 的记录跳过，不进入账号库。
 fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
+    // 桌面快照只属于导出方那台机器：导入方不能继承，否则切号会写回异机/过期的密文快照。
+    // 本机同代次已有的快照在下面的覆盖分支里单独保留。
+    let item = {
+        let mut item = item.clone();
+        if let Some(object) = item.as_object_mut() {
+            object.remove("desktop_credentials");
+        }
+        item
+    };
     // 凭据判定与采集同口径：非空明文串、或 `$wbEncrypted` 加密信封都放行；
     // 缺失 / 空串 / 普通对象跳过（加密凭据能切换账号，但刷不了 token）。
-    if account::secret_value(item, "access_token").is_none() {
+    if account::secret_value(&item, "access_token").is_none() {
         return MergeOutcome::Skipped;
     }
-    if let Some(uid) = account::get_str(item, "uid").as_deref() {
+    if let Some(uid) = account::get_str(&item, "uid").as_deref() {
         if let Some(existing) = accounts
             .iter_mut()
             .find(|a| account::get_str(a, "uid").as_deref() == Some(uid)
-                && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(item))
+                && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(&item))
         {
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
@@ -195,7 +204,12 @@ pub fn select_export_records(accounts: &[Value], ids: &[String]) -> Result<Vec<V
             .iter()
             .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
         {
-            exported.push(acc.clone());
+            let mut acc = acc.clone();
+            // 桌面快照是本机状态：只对当前机器上的客户端有意义，不能跟着备份走。
+            if let Some(object) = acc.as_object_mut() {
+                object.remove("desktop_credentials");
+            }
+            exported.push(acc);
         }
     }
     if exported.is_empty() {
@@ -344,6 +358,53 @@ mod tests {
         merge_import_records(&mut no_local_metadata, &imported, &[0]).unwrap();
         assert!(no_local_metadata[0].get("phoneNote").is_none());
         assert!(no_local_metadata[0].get("note").is_none());
+    }
+
+    #[test]
+    fn desktop_snapshots_stay_machine_local_across_export_and_import() {
+        let account = json!({
+            "id": "export-snapshot", "uid": "export-snapshot-user", "edition": "domestic",
+            "access_token": "at", "refresh_token": "rt",
+            "desktop_credentials": {
+                "uid": "export-snapshot-user", "edition": "domestic",
+                "access_token": {"$wbEncrypted": 1}, "api_access_token": "at",
+                "api_refresh_token": "rt",
+            },
+        });
+        let exported =
+            select_export_records(&[account], &["export-snapshot".to_string()]).unwrap();
+        assert!(
+            exported[0].get("desktop_credentials").is_none(),
+            "a machine-local switch snapshot must not be exported"
+        );
+
+        let mut appended: Vec<Value> = Vec::new();
+        let text = json!([{
+            "uid": "foreign-snapshot-user", "edition": "domestic",
+            "access_token": "at2", "refresh_token": "rt2",
+            "desktop_credentials": {
+                "uid": "foreign-snapshot-user", "edition": "domestic",
+                "access_token": {"$wbEncrypted": 1, "envelope": "foreign"},
+                "api_access_token": "at2", "api_refresh_token": "rt2",
+            },
+        }])
+        .to_string();
+        merge_import_records(&mut appended, &text, &[0]).unwrap();
+        assert!(
+            appended[0].get("desktop_credentials").is_none(),
+            "an imported account must not adopt the backup's desktop snapshot"
+        );
+
+        let mut replaced = vec![json!({
+            "id": "local", "uid": "foreign-snapshot-user", "edition": "domestic",
+            "access_token": "at1", "refresh_token": "rt1",
+        })];
+        merge_import_records(&mut replaced, &text, &[0]).unwrap();
+        assert_eq!(replaced[0]["access_token"], "at2");
+        assert!(
+            replaced[0].get("desktop_credentials").is_none(),
+            "changing the API pair must not carry the backup snapshot along"
+        );
     }
 
     #[test]
