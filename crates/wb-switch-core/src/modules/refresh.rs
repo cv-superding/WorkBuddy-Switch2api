@@ -700,23 +700,43 @@ where
     let uid = account
         .get("uid")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("")
         .to_string();
+    // 缺 uid 的账号（导入数据可能没有）仍必须进同一把锁：退回用账号 id 作为身份，
+    // 否则并发刷新会把同一个 RT 提交两次。
+    let lock_identity = if !uid.is_empty() {
+        uid.clone()
+    } else {
+        account
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
     // 同账号刷新串行化：并发提交同一个 refresh token 会被上游判成重放，
     // 吊销整个 token 家族（详见 [`credential_lock`] 的取证）。
-    let _guard = if uid.is_empty() {
+    let _guard = if lock_identity.is_empty() {
         None
     } else {
-        Some(credential_lock(edition_of(&account), &uid).lock_owned().await)
+        Some(credential_lock(edition_of(&account), &lock_identity).lock_owned().await)
     };
 
     // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
     // 拿旧 RT 再提交一次正好命中上游的重用检测 —— 所以这里直接换成磁盘上的最新值。
-    if !uid.is_empty() {
+    if !lock_identity.is_empty() {
+        let account_id = account.get("id").and_then(|v| v.as_str()).map(str::to_string);
         if let Some(disk) = load()
             .into_iter()
-            .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
-                && edition_of(a) == edition_of(&account))
+            .find(|a| {
+                edition_of(a) == edition_of(&account)
+                    && if !uid.is_empty() {
+                        a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
+                    } else {
+                        account_id.is_some() && a.get("id").and_then(Value::as_str) == account_id.as_deref()
+                    }
+            })
         {
             // A same-pair desktop rotation can arrive without changing the API pair.
             // Observe it under the credential lock before reconciliation or any request.
@@ -968,6 +988,8 @@ where
         .get("accessToken")
         .and_then(|v| v.as_str())
         .or_else(|| data.get("access_token").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let Some(new_at) = new_at else {
         eprintln!(
@@ -982,6 +1004,8 @@ where
         .get("refreshToken")
         .and_then(|v| v.as_str())
         .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         account["refresh_token"] = json!(new_rt);
     }
@@ -992,7 +1016,7 @@ where
         None => data
             .get("expiresIn")
             .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
+            .map(|e| now_ms().saturating_add(e.saturating_mul(1000))),
     };
     if let Some(v) = new_exp {
         account["expiresAt"] = json!(v);
@@ -1727,6 +1751,32 @@ mod tests {
             assert_ne!(first["needs_relogin"], true, "case={case}");
             assert_ne!(second["needs_relogin"], true, "case={case}");
         }
+    }
+
+    /// 上游返回 200 但 token 为空串时，绝不能把库里的有效凭据覆盖成空。
+    #[tokio::test]
+    async fn empty_success_tokens_do_not_wipe_stored_credentials() {
+        let account = json!({
+            "id": "empty-token",
+            "uid": "empty-token-user",
+            "edition": "international",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+        });
+        let store = StdMutex::new(vec![account.clone()]);
+        let result = refresh_account_token_with(
+            account,
+            || store.lock().unwrap().clone(),
+            |saved: &Value| store.lock().unwrap()[0] = saved.clone(),
+            |_: String, _: HashMap<String, String>| async {
+                json!({"code": 0, "data": {"accessToken": "   ", "refreshToken": ""}})
+            },
+            |_: &Value, _: Option<&str>| {},
+        )
+        .await;
+        assert_eq!(result["access_token"], "old-access");
+        assert_eq!(result["refresh_token"], "old-refresh");
+        assert_eq!(store.lock().unwrap()[0]["access_token"], "old-access");
     }
 
     #[tokio::test]
