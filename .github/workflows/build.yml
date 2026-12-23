@@ -172,7 +172,8 @@ jobs:
       # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
       - name: Build frontend
         run: |
-          npm install
+          npm ci
+          npm test
           npm run build
 
       # CLI 二进制

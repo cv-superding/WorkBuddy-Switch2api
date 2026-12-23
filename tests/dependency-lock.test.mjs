@@ -4,6 +4,14 @@ import test from "node:test";
 
 const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
 
+test("Tauri JavaScript API matches the locked Rust major/minor", () => {
+  const cargo = readFileSync(new URL("../Cargo.lock", import.meta.url), "utf8");
+  const rust = cargo.match(/\[\[package\]\]\s+name = "tauri"\s+version = "([^"]+)"/);
+  assert.ok(rust, "the Rust Tauri dependency must be locked");
+  const api = lock.packages["node_modules/@tauri-apps/api"].version;
+  assert.equal(api.split(".").slice(0, 2).join("."), rust[1].split(".").slice(0, 2).join("."));
+});
+
 test("Tailwind WASI bundled dependencies are fully recorded in the lockfile", () => {
   const path = "node_modules/@tailwindcss/oxide-wasm32-wasi";
   const bundle = lock.packages[path];
