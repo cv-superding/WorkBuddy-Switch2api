@@ -273,7 +273,17 @@ pub async fn checkin_account(account: &Value) -> Value {
     let acc = ensure_fresh_token(account.clone(), &cfg).await;
     let status = get_checkin_status(&acc).await;
     match decide_from_status(&status) {
-        StatusDecision::Already => return json!({"result": "already"}),
+        StatusDecision::Already => {
+            // 「今天已签到」同样要落日志：托盘与「今日全部签完」都按日志判断，
+            // 不记的话客户端自己签过之后这里会一直显示待签到。
+            add_checkin_log(&json!({
+                "result": "already",
+                "ts": now_ms(),
+                "accountId": acc.get("id").cloned().unwrap_or(Value::Null),
+                "email": account_display_name(&acc),
+            }));
+            return json!({"result": "already"});
+        }
         StatusDecision::Inactive => return json!({"result": "inactive"}),
         StatusDecision::Error(error) => {
             return json!({"result": "error", "error": error});
