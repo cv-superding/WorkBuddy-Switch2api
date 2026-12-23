@@ -182,7 +182,10 @@ jobs:
       - name: Core switch credential regression (macOS)
         if: runner.os == 'macOS'
         shell: bash
-        run: cargo test -p wb-switch-core --test issue22_switch_credentials
+        env:
+          # 运行检测挡住时直接失败，避免端到端回归静默跳过
+          WB_SWITCH_REQUIRE_SWITCH_REGRESSION: "1"
+        run: cargo test -p wb-switch-core --test issue22_switch_credentials -- --nocapture
 
       # CLI 二进制
       - name: Build server binary

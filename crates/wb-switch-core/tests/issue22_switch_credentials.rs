@@ -123,6 +123,12 @@ fn sandbox_home() -> PathBuf {
 #[test]
 fn switching_out_never_overwrites_api_plaintext_with_client_envelope() {
     if process::is_workbuddy_running() || client_ctl::is_running(Edition::Domestic) {
+        // CI 里必须真的跑到这条端到端回归；被运行检测挡住就直接失败，不能静默变成 ok。
+        assert!(
+            std::env::var("WB_SWITCH_REQUIRE_SWITCH_REGRESSION").as_deref() != Ok("1"),
+            "WorkBuddy is running, so the switch regression cannot execute; \
+             stop the client locally or unset WB_SWITCH_REQUIRE_SWITCH_REGRESSION"
+        );
         eprintln!(
             "skipping issue #22 switch regression: WorkBuddy is running, \
              switch refuses to modify its auth file"
