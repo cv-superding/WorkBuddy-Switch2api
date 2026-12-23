@@ -187,6 +187,12 @@ jobs:
           WB_SWITCH_REQUIRE_SWITCH_REGRESSION: "1"
         run: cargo test -p wb-switch-core --test issue22_switch_credentials -- --nocapture
 
+      # macOS 应用定位（新旧 bundle 名）只有 macOS 才编译，必须在该平台跑单测。
+      - name: Core macOS app discovery tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cargo test -p wb-switch-core --lib codebuddy_cn_ide
+
       # CLI 二进制
       - name: Build server binary
         shell: bash
