@@ -28,8 +28,10 @@ use crate::modules::vscode_cn_inject::{
 const STATE_FILE: &str = "codebuddy_cn_ide.json";
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &str = "com.tencent.codebuddycn";
+/// macOS bundle 名称。5.1.0 起官方把 App 改名为 `WorkBuddy Code CN.app`，
+/// bundle id 仍是 `com.tencent.codebuddycn`；旧名称保留兜底。
 #[cfg(target_os = "macos")]
-const MACOS_APP_NAME: &str = "CodeBuddy CN.app";
+const MACOS_APP_NAMES: [&str; 2] = ["WorkBuddy Code CN.app", "CodeBuddy CN.app"];
 
 fn state_path() -> PathBuf {
     store_dir().join(STATE_FILE)
@@ -263,17 +265,22 @@ fn persist_cn_app_cache(path: &Path) {
 
 #[cfg(target_os = "macos")]
 fn macos_cn_app_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/Applications").join(MACOS_APP_NAME),
-        home.join("Applications").join(MACOS_APP_NAME),
-    ]
+    let mut out = Vec::new();
+    for name in MACOS_APP_NAMES {
+        out.push(PathBuf::from("/Applications").join(name));
+        out.push(home.join("Applications").join(name));
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
 fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![format!("{}/Contents/MacOS", app.display())],
-        None => vec!["CodeBuddy CN.app/Contents/MacOS".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| format!("{name}/Contents/MacOS"))
+            .collect(),
     }
 }
 
@@ -281,7 +288,10 @@ fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
 fn macos_cn_bundle_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![app.display().to_string()],
-        None => vec!["CodeBuddy CN.app".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
     }
 }
 
@@ -868,7 +878,7 @@ fn validate_macos_cn_startup(app: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn launch_codebuddy_cn_macos() -> Result<(), String> {
     let app = macos_cn_app_path_resolved().ok_or_else(|| {
-        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/CodeBuddy CN.app）。请先手动打开一次 CodeBuddy CN 后重试。".to_string()
+        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/WorkBuddy Code CN.app、/Applications/CodeBuddy CN.app）。请先手动打开一次客户端后重试。".to_string()
     })?;
     if !process::is_app_bundle(&app) {
         return Err(format!(
@@ -1206,21 +1216,29 @@ mod tests {
     fn macos_cn_pattern_fallback_does_not_match_international_codebuddy() {
         assert_eq!(
             macos_cn_main_patterns(None),
-            vec!["CodeBuddy CN.app/Contents/MacOS".to_string()]
+            vec![
+                "WorkBuddy Code CN.app/Contents/MacOS".to_string(),
+                "CodeBuddy CN.app/Contents/MacOS".to_string(),
+            ]
         );
         assert_eq!(
             macos_cn_bundle_patterns(None),
-            vec!["CodeBuddy CN.app".to_string()]
+            vec![
+                "WorkBuddy Code CN.app".to_string(),
+                "CodeBuddy CN.app".to_string(),
+            ]
         );
         assert_eq!(
-            macos_cn_main_patterns(Some(Path::new("/Applications/CodeBuddy CN.app"))),
-            vec!["/Applications/CodeBuddy CN.app/Contents/MacOS".to_string()]
+            macos_cn_main_patterns(Some(Path::new("/Applications/WorkBuddy Code CN.app"))),
+            vec!["/Applications/WorkBuddy Code CN.app/Contents/MacOS".to_string()]
         );
         let cands = macos_cn_app_candidates(Path::new("/Users/tester"));
         let s: Vec<String> = cands.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         assert_eq!(
             s,
             vec![
+                "/Applications/WorkBuddy Code CN.app".to_string(),
+                "/Users/tester/Applications/WorkBuddy Code CN.app".to_string(),
                 "/Applications/CodeBuddy CN.app".to_string(),
                 "/Users/tester/Applications/CodeBuddy CN.app".to_string(),
             ]

@@ -1,8 +1,8 @@
 //! 本机 Node HTTPS 网络桥（Electron-as-Node）。
 //!
-//! Windows 上复用已安装 WorkBuddy 的 Node 运行时，提供可选的流式 HTTPS 传输。
-//! 运行时不同不代表请求身份、TLS 指纹或风控结果与官方客户端一致，也不能恢复
-//! 已被上游吊销的凭据；issue #11 仍需真实客户端复测。
+//! Windows / macOS 上复用已安装官方客户端的 Node 运行时，提供可选的流式
+//! HTTPS 传输。运行时不同不代表请求身份、TLS 指纹或风控结果与官方客户端一致，
+//! 也不能恢复已被上游吊销的凭据；issue #11 仍需真实客户端复测。
 //!
 //! 桥只监听 127.0.0.1，父进程通过 stdin 传入临时密钥后才开始接收请求。
 //! 仅允许 `POST /v2/chat/completions` 转发到固定的 WorkBuddy 国内版 HTTPS
@@ -161,7 +161,35 @@ fn workbuddy_node_exe() -> Option<PathBuf> {
     Some(exe)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn workbuddy_node_exe() -> Option<PathBuf> {
+    // 测试 / 高级用法：显式指定一个 Electron-as-Node 运行时。
+    if let Ok(value) = std::env::var("WB_SWITCH_NODE_BRIDGE_EXE") {
+        let value = value.trim();
+        if !value.is_empty() {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let app = crate::modules::process::macos_workbuddy_app_path();
+    let exe = app.join("Contents").join("MacOS").join("Electron");
+    if exe.is_file() {
+        return Some(exe);
+    }
+    // 桌面端未安装 / 路径未识别时，WorkBuddy Code IDE 的 Electron 同样能跑
+    // 桥脚本（只是 Node https 转发，不依赖 IDE 的业务代码）。
+    let ide = crate::modules::codebuddy_cn_ide::codebuddy_cn_app_path()?;
+    let exe = ide.join("Contents").join("MacOS").join("Electron");
+    if exe.is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn workbuddy_node_exe() -> Option<PathBuf> {
     None
 }
