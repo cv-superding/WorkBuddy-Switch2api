@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-switch2api-darwin-arm64",
-  "version": "1.7.23",
+  "version": "1.7.24",
   "description": "workbuddy-switch2api platform binary (darwin-arm64)",
   "os": [
     "darwin"
