@@ -86,9 +86,14 @@ export function CreditExpiryDialog({
   const [cutoff, setCutoff] = useState(defaultCutoff);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
+  // 每次打开重置成「当月最后一天」（跨月后旧默认值会过期），并清空展开状态；
+  // 打开期间允许清空日期输入，不能再被立刻填回默认值。
   useEffect(() => {
-    if (open && cutoffEndOfDay(cutoff) === null) setCutoff(defaultCutoff());
-  }, [open, cutoff]);
+    if (open) {
+      setCutoff(defaultCutoff());
+      setExpanded(new Set());
+    }
+  }, [open]);
 
   const cutoffMs = useMemo(() => cutoffEndOfDay(cutoff), [cutoff]);
   const rows = useMemo(

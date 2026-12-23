@@ -193,10 +193,16 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
   if (needed.length === 0) return;
   if (!silent) {
     if (force) visibleCreditRefreshes++;
-    useAccountsStore.setState((s) => ({
-      creditLoadingMap: { ...s.creditLoadingMap, ...Object.fromEntries(needed.map((id) => [id, true])) },
-      refreshingCredits: visibleCreditRefreshes > 0,
-    }));
+    useAccountsStore.setState((s) => {
+      // 非 force 的补查只针对缺数据/进行中的账号：已有数据的卡片不能被切回「查询中…」。
+      const loadingIds = force ? needed : needed.filter((id) => s.creditMap[id] === undefined);
+      return {
+        creditLoadingMap: loadingIds.length
+          ? { ...s.creditLoadingMap, ...Object.fromEntries(loadingIds.map((id) => [id, true])) }
+          : s.creditLoadingMap,
+        refreshingCredits: visibleCreditRefreshes > 0,
+      };
+    });
   }
   try {
     await Promise.all(needed.map((id) => {

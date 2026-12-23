@@ -68,16 +68,25 @@ export function useCreditAutoRefresh() {
     };
     document.addEventListener("visibilitychange", onVisibility);
 
+    // listen() 是异步的：组件可能在它 resolve 之前就卸载，此时必须立刻反注册，
+    // 否则这个全局事件监听会随着每次挂载泄漏一份。
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     if (!api.isWebui()) {
       void listen<boolean>("main-window-visible", (event) => {
-        setVisible(event.payload);
-      }).then((fn) => {
-        unlisten = fn;
-      });
+        if (!disposed) setVisible(event.payload);
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {
+          // 事件系统不可用时退化为仅靠 visibilitychange。
+        });
     }
 
     return () => {
+      disposed = true;
       stopTimer();
       document.removeEventListener("visibilitychange", onVisibility);
       unlisten?.();

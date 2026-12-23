@@ -20,11 +20,16 @@ export interface DisplayableAccount {
   displayField?: DisplayField | null;
 }
 
-/** 手机号脱敏：保留前 3 后 4，中间打码；非手机号形态（数字不足 7 位）原样返回。 */
+/** 手机号脱敏：11 位及以上保留前 3 后 4，较短号码保留前 2 后 2；不足 7 位原样返回。 */
 function maskPhone(value: string): string {
+  // 官方下发的号码通常已经打过码；再次脱敏会把中间的 * 和数字混在一起改坏。
+  if (value.includes("*")) return value;
   const digits = value.replace(/\D/g, "");
   if (digits.length < 7) return value;
-  return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+  // 7–10 位若沿用「前 3 后 4」，遮罩为空会把号码原样展示出去。
+  const head = digits.length >= 11 ? 3 : 2;
+  const tail = digits.length >= 11 ? 4 : 2;
+  return `${digits.slice(0, head)}${"*".repeat(digits.length - head - tail)}${digits.slice(-tail)}`;
 }
 
 /**

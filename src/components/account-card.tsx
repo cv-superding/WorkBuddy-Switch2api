@@ -519,7 +519,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                   <Badge variant="success" className={chipClass}>{t("accounts.inUse", { count: activeProductCount })}</Badge>
                 )}
               </div>
-              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={account.email || account.uid || account.id}>{accountIdentity(account)}</p>
+              {/* 悬停提示必须用脱敏后的身份：直接放完整邮箱会把卡片上的打码泄漏出去。 */}
+              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={accountIdentity(account)}>{accountIdentity(account)}</p>
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">{statusChips}</div>
             </div>
           </div>
