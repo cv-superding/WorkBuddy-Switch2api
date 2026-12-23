@@ -4130,6 +4130,18 @@ fn migrate_legacy_usage_with(doc: Value, ed_of: &HashMap<String, Edition>) -> Va
 }
 
 /// 读统计文件；损坏或不存在就返回空结构。旧格式会被就地迁移。
+/// 统计文件可能被手工编辑坏：顶层不是对象、或 `byEdition` 不是对象时，
+/// 后续 `doc["byEdition"][key] = ...` 会直接 panic，把整条记录链路带崩。
+fn normalize_usage_doc(mut doc: Value) -> Value {
+    if !doc.is_object() {
+        return empty_usage();
+    }
+    if !doc["byEdition"].is_object() {
+        doc["byEdition"] = json!({});
+    }
+    doc
+}
+
 pub fn load_usage() -> Value {
     let p = usage_path();
     if !p.is_file() {
@@ -4139,7 +4151,7 @@ pub fn load_usage() -> Value {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
     {
-        Some(v) => migrate_legacy_usage(v),
+        Some(v) => normalize_usage_doc(migrate_legacy_usage(v)),
         None => empty_usage(),
     }
 }
@@ -6371,6 +6383,20 @@ mod tests {
         // 拆不开的 byModel 不保留（纯展示项）
         assert!(cn["byModel"].as_object().unwrap().is_empty());
         assert!(ai["byModel"].as_object().unwrap().is_empty());
+    }
+
+    /// 统计文件被手改坏（顶层非对象 / byEdition 非对象）时，记录链不能 panic。
+    #[test]
+    fn malformed_usage_document_is_normalized_before_mutation() {
+        let doc = normalize_usage_doc(json!({"byEdition": 5, "updatedAt": 7}));
+        assert!(doc["byEdition"].is_object(), "byEdition 必须被修正成对象");
+        assert_eq!(doc["updatedAt"], 7);
+
+        let non_object = normalize_usage_doc(json!([1, 2]));
+        assert!(non_object["byEdition"].is_object());
+
+        let ok = normalize_usage_doc(json!({"byEdition": {"domestic": {"total": {}}}}));
+        assert!(ok["byEdition"]["domestic"]["total"].is_object());
     }
 
     /// 已经是新格式时迁移必须是空操作（幂等），且不误判损坏文件。

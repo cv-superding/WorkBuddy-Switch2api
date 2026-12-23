@@ -144,6 +144,13 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
     // 追加分支也必须带 id：否则下一次刷新回写会再追加一条（issue #111）。
     let mut appended = item.clone();
     account::ensure_account_id(&mut appended);
+    // 备份里的 id 可能和本机已有账号撞车（不同机器各自生成的 UUID 不会撞，
+    // 但手工改过的备份会）；撞了就换新 id，避免按 id 删除/列表 key 串号。
+    let collides = account::get_str(&appended, "id")
+        .is_some_and(|id| accounts.iter().any(|a| account::get_str(a, "id").as_deref() == Some(id.as_str())));
+    if collides {
+        appended["id"] = json!(uuid::Uuid::new_v4().to_string());
+    }
     account::sync_credentials_encrypted(&mut appended);
     let encrypted = appended["credentials_encrypted"] == true;
     accounts.push(appended);
@@ -405,6 +412,22 @@ mod tests {
             replaced[0].get("desktop_credentials").is_none(),
             "changing the API pair must not carry the backup snapshot along"
         );
+    }
+
+    #[test]
+    fn appended_import_with_colliding_id_gets_a_new_id() {
+        let mut accounts = vec![json!({
+            "id": "same-id", "uid": "collide-u1", "edition": "domestic", "access_token": "a1",
+        })];
+        let text = json!([{
+            "id": "same-id", "uid": "collide-u2", "edition": "domestic", "access_token": "a2",
+        }])
+        .to_string();
+        let result = merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(result.imported, 1);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["id"], "same-id");
+        assert_ne!(accounts[1]["id"], "same-id", "追加账号必须换一个不与本机冲突的 id");
     }
 
     #[test]
