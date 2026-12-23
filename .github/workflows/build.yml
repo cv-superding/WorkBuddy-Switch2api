@@ -176,6 +176,14 @@ jobs:
           npm test
           npm run build
 
+      # issue #22 端到端回归：真实 switch 链路 + WB_SWITCH_HOME_OVERRIDE 沙箱。
+      # 只在 macOS 执行：Linux 的 is_workbuddy_running 用 `pgrep -f workbuddy`，
+      # 会命中仓库路径（workbuddy-switch）而自我跳过。
+      - name: Core switch credential regression (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cargo test -p wb-switch-core --test issue22_switch_credentials
+
       # CLI 二进制
       - name: Build server binary
         shell: bash
