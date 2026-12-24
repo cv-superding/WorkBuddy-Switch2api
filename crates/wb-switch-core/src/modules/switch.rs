@@ -70,12 +70,18 @@ fn reconcile_client_credentials(selected: &Value, official: &Value) -> Option<Va
 
     let access_token = account::secret_value(official, "access_token")?;
     let refresh_token = account::secret_value(official, "refresh_token");
-    let current = account::desktop_credentials_for_switch(selected)
-        .unwrap_or_else(|| selected.clone());
+    let bound_desktop = account::desktop_credentials_for_switch(selected);
+    let snapshot_bound = bound_desktop.is_some();
+    let current = bound_desktop.unwrap_or_else(|| selected.clone());
     let credentials_changed = account::secret_value(&current, "access_token").as_ref()
         != Some(&access_token)
         || account::secret_value(&current, "refresh_token").as_ref() != refresh_token.as_ref();
-    if !credentials_changed || !official_client_credentials_are_newer(&current, official) {
+    // 快照仍绑定当前 API 对时，刚关闭的客户端文件就是这个账号最新一代桌面凭据：
+    // 时间戳相等（客户端没有刷新、只换了加密表示）也必须回存，否则切回来会写入
+    // 上一代的旧信封，客户端随即要求重新登录。
+    if !credentials_changed
+        || !(snapshot_bound || official_client_credentials_are_newer(&current, official))
+    {
         return None;
     }
 
@@ -604,6 +610,35 @@ mod tests {
         let error = validate_switch_access(&json!({ "uid": "u1", "edition": "domestic" }))
             .expect_err("the selected account has no access token");
         assert!(error.contains("没有可用凭据"));
+    }
+
+    /// 快照仍绑定 API 对时，客户端文件就是最新一代；时间戳相等也必须回存，
+    /// 否则切回来写的是上一代旧信封，客户端会要求重新登录。
+    #[test]
+    fn bound_snapshot_capture_accepts_equal_timestamps() {
+        let old = json!({"$wbEncrypted":1,"envelope":"generation-1"});
+        let new = json!({"$wbEncrypted":1,"envelope":"generation-2"});
+        let stored = json!({
+            "id":"tie-capture", "uid":"tie-capture-user", "edition":"domestic",
+            "access_token":"api-a", "refresh_token":"api-r",
+            "refreshedAt": 1000, "expiresAt": 2000,
+            "desktop_credentials": {
+                "uid":"tie-capture-user", "edition":"domestic",
+                "access_token": old, "refresh_token": old,
+                "refreshedAt": 1000, "expiresAt": 2000,
+                "api_access_token":"api-a", "api_refresh_token":"api-r"
+            }
+        });
+        let official = json!({
+            "uid":"tie-capture-user", "edition":"domestic",
+            "access_token": new, "refresh_token": new,
+            "refreshedAt": 1000, "expiresAt": 2000,
+        });
+        let reconciled = reconcile_client_credentials(&stored, &official)
+            .expect("绑定的快照必须捕获客户端当前一代，即使时间戳相同");
+        assert_eq!(reconciled["desktop_credentials"]["access_token"], new);
+        assert_eq!(reconciled["access_token"], "api-a");
+        assert_eq!(reconciled["refresh_token"], "api-r");
     }
 
     #[test]

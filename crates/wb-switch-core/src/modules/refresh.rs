@@ -672,11 +672,29 @@ fn refresh_headers(
     headers
 }
 
-fn desktop_snapshot_blocks_refresh(account: &Value) -> bool {
-    desktop_credentials_for_switch(account).is_some_and(|desktop| {
-        is_envelope(&desktop, "access_token") || is_envelope(&desktop, "refresh_token")
-            || secret_value(&desktop, "refresh_token") != secret_value(account, "refresh_token")
-    })
+/// 桌面快照是否已经推进到比 API 明文更新的一代。
+///
+/// 只有拿到「桌面侧刷新时间/有效期晚于 API 明文」这类证据才判定已被客户端接管；
+/// 没有证据时不阻断 API 刷新 —— 否则只要切过一次号，账号的明文 AT 就永远不再刷新，
+/// 到期后签到/积分一律 401「请重新登录」。
+fn desktop_generation_advanced(account: &Value) -> bool {
+    let Some(desktop) = desktop_credentials_for_switch(account) else {
+        return false;
+    };
+    // 桌面侧是明文 RT 时可直接比较：不同即说明桌面已经轮换过。
+    if !is_envelope(&desktop, "refresh_token")
+        && secret_value(&desktop, "refresh_token") != secret_value(account, "refresh_token")
+    {
+        return true;
+    }
+    for key in ["refreshedAt", "expiresAt", "refreshExpiresAt"] {
+        if let (Some(api), Some(desktop_ts)) = (norm_ts(account.get(key)), norm_ts(desktop.get(key))) {
+            if desktop_ts > api {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Sync, Reconcile, Defer>(
@@ -747,7 +765,7 @@ where
                     account["desktop_credentials"] = snapshot.clone();
                 }
             }
-            if desktop_snapshot_blocks_refresh(&disk) {
+            if desktop_generation_advanced(&disk) {
                 return disk;
             }
             let disk_rt = disk
@@ -797,7 +815,7 @@ where
     }
 
     account = restore_plaintext_from(&account, &load());
-    if desktop_snapshot_blocks_refresh(&account) {
+    if desktop_generation_advanced(&account) {
         return account;
     }
     // 等锁期间可能已切入客户端；以最新凭据重新检查归属，不轮换客户端正在使用的 RT。
@@ -961,6 +979,17 @@ where
         };
         clear_refresh_backoff(&account);
         let kind = explicit_revocation(&resp).unwrap_or("explicit credential refusal");
+        // 桌面快照仍绑定时，invalid_grant 多半只是客户端已轮换同一 family：
+        // API 明文只是落后，不代表账号要重新登录（切号与客户端仍可用）。
+        // 不打红标，避免用户看到「切换后就需要重新登录」的假象。
+        if matches!(failure, RefreshAuthFailure::InvalidGrant)
+            && desktop_credentials_for_switch(&account).is_some()
+        {
+            eprintln!(
+                "[refresh] invalid_grant with a bound desktop snapshot; keeping account without relogin flag account={uid} code={code}"
+            );
+            return account;
+        }
         account["needs_relogin"] = json!(true);
         match failure {
             RefreshAuthFailure::Revoked => {
@@ -1239,11 +1268,11 @@ mod tests {
             (json!("desktop-a"), json!("rotated-desktop-r")),
             (json!("desktop-a"), json!({"$wbEncrypted":1,"envelope":"synthetic"})),
         ] {
-            let stale = json!({"uid":"bound-snapshot-user", "edition":"international", "access_token":"api-a", "refresh_token":"api-r"});
+            let stale = json!({"uid":"bound-snapshot-user", "edition":"international", "access_token":"api-a", "refresh_token":"api-r", "refreshedAt":1000});
             let mut disk = stale.clone();
             disk["desktop_credentials"] = json!({
                 "uid":"bound-snapshot-user", "edition":"international",
-                "access_token":desktop_at, "refresh_token":desktop_rt,
+                "access_token":desktop_at, "refresh_token":desktop_rt, "refreshedAt":2000,
                 "api_access_token":"api-a", "api_refresh_token":"api-r"
             });
             let result = refresh_account_token_with_reconcile(
@@ -1257,6 +1286,83 @@ mod tests {
             assert_eq!(result, disk);
             assert_eq!(get_str(&result, "access_token").as_deref(), Some("api-a"));
         }
+    }
+
+    /// 快照只是同一代的加密表示时，必须继续刷新 API 明文：
+    /// 否则切过一次号的账号 AT 到期后再也刷不新，签到/积分一直 401「请重新登录」。
+    #[tokio::test]
+    async fn same_generation_desktop_snapshot_does_not_block_api_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let account = json!({
+            "uid": "same-gen-user", "edition": "international",
+            "access_token": "api-a", "refresh_token": "api-r",
+            "refreshedAt": 1000, "expiresAt": 1500,
+        });
+        let mut disk = account.clone();
+        disk["desktop_credentials"] = json!({
+            "uid": "same-gen-user", "edition": "international",
+            "access_token": {"$wbEncrypted":1,"envelope":"synthetic"},
+            "refresh_token": {"$wbEncrypted":1,"envelope":"synthetic"},
+            "refreshedAt": 1000, "expiresAt": 1500,
+            "api_access_token": "api-a", "api_refresh_token": "api-r",
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_request = Arc::clone(&calls);
+        let result = refresh_account_token_with_reconcile(
+            account,
+            || vec![disk.clone()],
+            |_: &Value| {},
+            move |_: String, _: HashMap<String, String>| {
+                calls_for_request.fetch_add(1, Ordering::SeqCst);
+                async {
+                    json!({"code":0,"data":{"accessToken":"new-api-a","refreshToken":"new-api-r","expiresIn":3600}})
+                }
+            },
+            |_: &Value, _: Option<&str>| {},
+            |_: &Value| None,
+            |_: &Value| false,
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "同一代桌面快照不能阻断 API 明文刷新"
+        );
+        assert_eq!(get_str(&result, "access_token").as_deref(), Some("new-api-a"));
+    }
+
+    /// 桌面仍绑定快照时，invalid_grant 不代表「账号要重新登录」：不打红标。
+    #[tokio::test]
+    async fn invalid_grant_with_bound_snapshot_does_not_flag_relogin() {
+        let account = json!({
+            "uid": "bound-invalid-grant-user", "edition": "international",
+            "access_token": "api-a", "refresh_token": "api-r", "refreshedAt": 1000,
+        });
+        let mut disk = account.clone();
+        disk["desktop_credentials"] = json!({
+            "uid": "bound-invalid-grant-user", "edition": "international",
+            "access_token": {"$wbEncrypted":1,"envelope":"synthetic"},
+            "refresh_token": {"$wbEncrypted":1,"envelope":"synthetic"},
+            "api_access_token": "api-a", "api_refresh_token": "api-r",
+        });
+        let result = refresh_account_token_with_reconcile(
+            account,
+            || vec![disk.clone()],
+            |_: &Value| {},
+            |_: String, _: HashMap<String, String>| async {
+                json!({"code": 400, "error": "invalid_grant", "error_description": "refresh token is invalid"})
+            },
+            |_: &Value, _: Option<&str>| {},
+            |_: &Value| None,
+            |_: &Value| false,
+        )
+        .await;
+        assert_ne!(
+            result.get("needs_relogin").and_then(Value::as_bool),
+            Some(true),
+            "桌面接管时的 invalid_grant 不应把账号标成需重新登录"
+        );
+        assert_eq!(get_str(&result, "access_token").as_deref(), Some("api-a"));
     }
 
     #[tokio::test]
