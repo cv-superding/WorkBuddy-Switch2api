@@ -87,6 +87,7 @@ export const UI_EN: Record<string, string> = {
   "—— 不用先手工清空，也不会覆盖掉里面的东西。": "— No need to clear it manually; existing contents won't be overwritten.",
   "⚠️ 环境变量对": "⚠️ Env var pair",
   "⚠️ 重装或升级 WorkBuddy 之后，请回这一页重新看一眼 —— 重装会覆盖": "⚠️ After reinstalling or upgrading WorkBuddy, check this page again — reinstall overwrites",
+  "要更新 WorkBuddy 时：先关掉下方的开关，更新并重启客户端后，再回这一页重新打开。": "To update WorkBuddy: turn the switch below off, update and restart the client, then come back and turn it on again.",
   "✓ 授权成功，可以重新切换了": "✓ Authorized — you can switch again",
   "「启动静默更新」": "\"Start silent update\"",
   "「已是联接」": "\"Already a junction\"",

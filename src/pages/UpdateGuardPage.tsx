@@ -225,6 +225,9 @@ export default function UpdateGuardPage() {
         它<span className="font-medium text-foreground">{t("不看更新源地址")}</span>
         {t("，所以光设环境变量挡不住，必须一起关掉。")}
       </p>
+      <p className="mt-2 text-sm leading-6 text-muted-foreground">
+        {t("要更新 WorkBuddy 时：先关掉下方的开关，更新并重启客户端后，再回这一页重新打开。")}
+      </p>
     </header>
   );
 
