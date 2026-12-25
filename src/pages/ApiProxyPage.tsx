@@ -437,22 +437,35 @@ function FreeModelBadge() {
   );
 }
 
-/** 使用时折后实际倍率：免费显示「免费」，有折扣显示折后倍率，无折扣显示基础倍率。 */
+/** 使用时折后实际倍率：免费显示「免费」，官方数值折扣显示折后倍率，纯文案活动显示官方原价并附说明。 */
 function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fallbackFree?: boolean }) {
   const effective = meta?.effective_credits;
   if (effective && effective !== "x0.00") {
     const discounted = Boolean(meta?.credits && meta.credits !== effective);
+    const prefix = meta?.promotion_label ? `${meta.promotion_label}：` : "";
+    const hint = meta?.promotion_hint ? `${prefix}${meta.promotion_hint}` : "";
+    if (discounted) {
+      return (
+        <span
+          title={[`原价 ${meta?.credits} → 折后 ${effective}`, hint].filter(Boolean).join(" · ")}
+          className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-emerald-600 dark:text-emerald-400"
+        >
+          {effective}
+        </span>
+      );
+    }
+    const copyOnly = Boolean(meta?.promotion_hint && meta.promotion_numeric === false);
     return (
       <span
-        title={discounted ? `${t("原价")} ${meta?.credits} → ${t("折后")} ${effective}` : effective}
-        className={cn(
-          "shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none tabular-nums",
-          discounted
-            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-            : "border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400",
-        )}
+        title={
+          copyOnly
+            ? `官方原价 ${effective} · ${hint}（官方未提供数值折扣，实际扣费以官方为准）`
+            : effective
+        }
+        className="shrink-0 rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-blue-600 dark:text-blue-400"
       >
         {effective}
+        {copyOnly ? <span className="ml-1 text-[9px] opacity-80">活动</span> : null}
       </span>
     );
   }
@@ -489,7 +502,7 @@ export default function ApiProxyPage({
   // 「获取模型ID」：拉一次模型列表，弹窗展示 + 一键复制
   const [models, setModels] = useState<ProxyModels | null>(null);
   /** 当前选中的页签：配置 / 客户端连接 / 用量 */
-  const [tab, setTab] = useState<"settings" | "client" | "usage">("settings");
+  const [tab, setTab] = useState<"settings" | "client" | "usage">("usage");
   const [modelsOpen, setModelsOpen] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
@@ -745,9 +758,9 @@ export default function ApiProxyPage({
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as "settings" | "client" | "usage")} className="gap-4">
         <TabsList>
+          <TabsTrigger value="usage">{t("用量")}</TabsTrigger>
           <TabsTrigger value="settings">{t("配置")}</TabsTrigger>
           <TabsTrigger value="client">{t("客户端连接")}</TabsTrigger>
-          <TabsTrigger value="usage">{t("用量")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="settings">

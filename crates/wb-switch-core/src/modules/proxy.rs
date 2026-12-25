@@ -3337,11 +3337,14 @@ struct ModelMeta {
     non_chat: bool,
 }
 
-/// 一条带数值折扣的促销规则；只保留算折后倍率真正需要的字段。
+/// 一条促销规则：数值折扣可选；没有数值时只透出官方徽标/文案，绝不自行折算。
 #[derive(Clone, Debug, Default)]
 struct ModelPromotion {
-    factor: f64,
+    /// 仅当官方下发 `discount.factor` 时为 Some；纯文案活动为 None。
+    factor: Option<f64>,
     priority: i64,
+    label: Option<String>,
+    hint: Option<String>,
     /// RFC3339 起止时间（如 `2026-12-01T00:00:00+08:00`）。
     valid_from: Option<String>,
     valid_until: Option<String>,
@@ -3349,8 +3352,8 @@ struct ModelPromotion {
     daily: Vec<(u32, u32)>,
 }
 
-/// 从 `/v3/config` 顶层的 `modelPromotions` 解析出每个模型对应的数值折扣。
-/// 只收 `enabled=true` 且带 `discount.factor` 的条目；纯徽标文案（无 factor）不参与计算。
+/// 从 `/v3/config` 顶层的 `modelPromotions` 解析出每个模型的促销。
+/// 只有带 `discount.factor` 的条目参与折后倍率计算；纯文案活动仅透出官方说明，不猜折扣。
 fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
     let mut out: HashMap<String, Vec<ModelPromotion>> = HashMap::new();
     let Some(promos) = v.pointer("/data/modelPromotions").and_then(Value::as_array) else {
@@ -3360,13 +3363,10 @@ fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
         if p.get("enabled").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        let Some(factor) = p
+        let factor = p
             .pointer("/discount/factor")
             .and_then(Value::as_f64)
-            .filter(|f| *f >= 0.0 && *f <= 1.0)
-        else {
-            continue;
-        };
+            .filter(|f| *f >= 0.0 && *f <= 1.0);
         let schedule = p.get("schedule");
         let parse_hhmm = |s: &str| -> Option<u32> {
             let mut parts = s.split(':');
@@ -3394,6 +3394,14 @@ fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
         let promo = ModelPromotion {
             factor,
             priority: p.get("priority").and_then(Value::as_i64).unwrap_or(0),
+            label: p
+                .pointer("/badge/label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            hint: p
+                .pointer("/hover/textZh")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             valid_from: schedule
                 .and_then(|s| s.get("validFrom"))
                 .and_then(Value::as_str)
@@ -3451,13 +3459,25 @@ fn promotion_active_at(p: &ModelPromotion, now: &chrono::DateTime<chrono::FixedO
     true
 }
 
-/// 当前时刻生效的最高优先级折扣系数；没有则为 1.0。
-fn active_promotion_factor(promotions: &[ModelPromotion], now: &chrono::DateTime<chrono::FixedOffset>) -> f64 {
+/// 当前时刻生效的最高优先级促销（含纯文案活动，仅用于展示官方说明）。
+fn active_promotion<'a>(
+    promotions: &'a [ModelPromotion],
+    now: &chrono::DateTime<chrono::FixedOffset>,
+) -> Option<&'a ModelPromotion> {
     promotions
         .iter()
         .filter(|p| promotion_active_at(p, now))
         .max_by_key(|p| p.priority)
-        .map(|p| p.factor)
+}
+
+/// 当前时刻生效的最高优先级数值折扣系数；纯文案活动不参与，没有则为 1.0。
+fn active_promotion_factor(promotions: &[ModelPromotion], now: &chrono::DateTime<chrono::FixedOffset>) -> f64 {
+    promotions
+        .iter()
+        .filter(|p| promotion_active_at(p, now))
+        .filter(|p| p.factor.is_some())
+        .max_by_key(|p| p.priority)
+        .and_then(|p| p.factor)
         .unwrap_or(1.0)
 }
 
@@ -3789,9 +3809,23 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
         }
         if let Some(credits) = &m.credits {
             item["credits"] = json!(credits);
-            let factor = active_promotion_factor(&m.promotions, &china_now());
+            let now = china_now();
+            let factor = active_promotion_factor(&m.promotions, &now);
             if let Some(effective) = apply_credits_factor(credits, factor) {
                 item["effective_credits"] = json!(effective);
+                if factor < 1.0 && effective != credits.as_str() {
+                    item["effective_source"] = json!("official");
+                }
+            }
+            // 当前生效促销的官方说明：纯文案活动只透出原文案，不推算折后价。
+            if let Some(promo) = active_promotion(&m.promotions, &now) {
+                if let Some(label) = &promo.label {
+                    item["promotion_label"] = json!(label);
+                }
+                if let Some(hint) = &promo.hint {
+                    item["promotion_hint"] = json!(hint);
+                }
+                item["promotion_numeric"] = json!(promo.factor.is_some());
             }
         }
         let is_free_credits = m
@@ -8430,6 +8464,53 @@ mod tests {
         assert_eq!(apply_credits_factor("x0.79", 0.5).as_deref(), Some("x0.40"));
         assert_eq!(apply_credits_factor("x0.79", 1.0).as_deref(), Some("x0.79"));
         assert_eq!(apply_credits_factor("x0.00", 0.0).as_deref(), Some("x0.00"));
+    }
+
+    /// 纯文案促销（无 discount.factor）不猜测折后价，只透出官方说明；带 factor 的才折算。
+    #[test]
+    fn model_json_promotion_copy_only_does_not_guess_discount() {
+        let config = json!({
+            "data": {
+                "models": [
+                    {"id": "some-model", "credits": "x0.11"},
+                    {"id": "glm-5.2", "credits": "x0.79"}
+                ],
+                "modelPromotions": [
+                    {
+                        "id": "any-copy-only-promo", "enabled": true, "priority": 50,
+                        "badge": {"label": "夜间折扣"},
+                        "modelIds": ["some-model"],
+                        "hover": {"textZh": "周一至周五 09:00–12:00、14:00–18:00 属高峰原价，非高峰期积分5折"},
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "0:00", "end": "23:59"}]}
+                    },
+                    {
+                        "id": "glm-52-night-discount-202607", "enabled": true, "priority": 100,
+                        "discount": {"factor": 0.5, "discountedCredits": "0.50x"},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "23:00", "end": "7:50"}]}
+                    }
+                ]
+            }
+        });
+        let (_, meta) = parse_v3_config_models(&config);
+        let cn = |h, min| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-12-25T{h:02}:{min:02}:00+08:00"))
+                .unwrap()
+        };
+        let copy = &meta["some-model"];
+        assert_eq!(active_promotion_factor(&copy.promotions, &cn(12, 30)), 1.0);
+        let item = model_json("some-model", Edition::Domestic, Some(copy));
+        assert_eq!(item["credits"], "x0.11");
+        assert_eq!(item["effective_credits"], "x0.11");
+        assert!(item.get("effective_source").is_none());
+        assert_eq!(item["promotion_label"], "夜间折扣");
+        assert_eq!(item["promotion_numeric"], false);
+        assert!(item["promotion_hint"].as_str().unwrap().contains("非高峰期积分5折"));
+        // 官方数值折扣按 schedule 生效（model_json 内部读真实时钟，这里直接测时段判定）
+        let glm = &meta["glm-5.2"];
+        assert_eq!(active_promotion_factor(&glm.promotions, &cn(23, 30)), 0.5);
+        assert_eq!(active_promotion_factor(&glm.promotions, &cn(12, 0)), 1.0);
+        assert_eq!(apply_credits_factor("x0.79", 0.5).as_deref(), Some("x0.40"));
     }
 
     /// 别名是精确匹配：大小写不同、没配、空目标都原样透传，避免把客户端模型名悄悄改掉。
