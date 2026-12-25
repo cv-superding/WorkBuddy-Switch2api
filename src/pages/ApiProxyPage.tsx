@@ -437,7 +437,7 @@ function FreeModelBadge() {
   );
 }
 
-/** 使用时折后实际倍率：免费显示「免费」，官方数值折扣显示折后倍率，纯文案活动显示官方原价并附说明。 */
+/** 模型倍率标签：免费显示「免费」，官方系数估算倍率绿底，纯文案活动显示官方基础倍率并附说明。 */
 function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fallbackFree?: boolean }) {
   const effective = meta?.effective_credits;
   if (effective && effective !== "x0.00") {
@@ -447,7 +447,7 @@ function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fall
     if (discounted) {
       return (
         <span
-          title={[`原价 ${meta?.credits} → 折后 ${effective}`, hint].filter(Boolean).join(" · ")}
+          title={[`官方倍率 ${meta?.credits} → 按系数估算 ${effective}`, hint].filter(Boolean).join(" · ")}
           className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-emerald-600 dark:text-emerald-400"
         >
           {effective}
@@ -459,7 +459,7 @@ function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fall
       <span
         title={
           copyOnly
-            ? `官方原价 ${effective} · ${hint}（官方未提供数值折扣，实际扣费以官方为准）`
+            ? `官方基础倍率 ${effective} · ${hint}（官方未提供数值折扣，实际扣费以官方为准）`
             : effective
         }
         className="shrink-0 rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-blue-600 dark:text-blue-400"
@@ -512,7 +512,7 @@ export default function ApiProxyPage({
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
     setLoadErrors({}); setClearOpen(false);
     void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
-    // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示折后倍率。
+    // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示估算倍率。
     void (async () => {
       const life = lifecycle.current;
       try {
