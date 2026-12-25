@@ -16,15 +16,24 @@ static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 const NOTE_MAX_CHARS: usize = 32;
 const PHONE_NOTE_MAX_CHARS: usize = 32;
 
-fn load_accounts_from_path(path: &Path) -> Vec<Value> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
-            // 手工编辑过的账号库可能混入非对象元素；放行会让后续所有
-            // `acc["field"]` 取值直接 panic，整条保活/签到循环跟着挂掉。
-            return accounts.into_iter().filter(Value::is_object).collect();
-        }
+fn read_account_rows(path: &Path) -> Result<Vec<Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取账号库失败：{error}")),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(accounts)) => Ok(accounts),
+        Ok(_) => Err("账号库应为 JSON 数组".to_string()),
+        Err(error) => Err(format!("账号库 JSON 解析失败：{error}")),
     }
-    vec![]
+}
+
+// 展示可跳过非对象条目，但不能把过滤后的列表用于事务写回。
+fn load_accounts_from_path(path: &Path) -> Vec<Value> {
+    let mut accounts = read_account_rows(path).unwrap_or_default();
+    accounts.retain(Value::is_object);
+    accounts
 }
 
 fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
@@ -37,7 +46,10 @@ fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()>
 
 fn update_accounts_at_path<T>(path: &Path, update: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
     let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut accounts = load_accounts_from_path(path);
+    let mut accounts = read_account_rows(path)?;
+    if let Some(index) = accounts.iter().position(|row| !row.is_object()) {
+        return Err(format!("账号库第 {} 项不是账号对象，已取消更新", index + 1));
+    }
     let result = update(&mut accounts)?;
     save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
     Ok(result)
@@ -1035,6 +1047,54 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0]["id"], "ok");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_update_rejects_store(original: &[u8]) {
+        let path = std::env::temp_dir().join(format!("wb-accounts-invalid-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, original).unwrap();
+        let mut called = false;
+        let result = update_accounts_at_path(&path, |_| {
+            called = true;
+            Ok(())
+        });
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(after, original, "更新失败时必须保留账号库原始字节");
+        assert!(result.is_err());
+        assert!(!called, "不能将不完整的账号库交给更新闭包");
+    }
+
+    #[test]
+    fn update_rejects_truncated_json() {
+        assert_update_rejects_store(br#"[{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_non_array_store() {
+        assert_update_rejects_store(br#"{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_invalid_utf8_read_error() {
+        assert_update_rejects_store(b"[\xff]");
+    }
+
+    #[test]
+    fn update_rejects_non_object_rows_without_dropping_them() {
+        assert_update_rejects_store(br#"[{"id":"ok"},null,{"id":"also-ok"}]"#);
+    }
+
+    #[test]
+    fn update_creates_missing_store() {
+        let root = std::env::temp_dir().join(format!("wb-accounts-new-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        update_accounts_at_path(&path, |accounts| {
+            accounts.push(json!({"id":"first"}));
+            Ok(())
+        }).unwrap();
+        let saved = load_accounts_from_path(&path);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(saved, vec![json!({"id":"first"})]);
     }
 
     #[test]

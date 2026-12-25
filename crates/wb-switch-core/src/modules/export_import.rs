@@ -4,6 +4,7 @@
 //! 不依赖文件系统，便于无 UI 环境单测；`export_accounts` / `import_accounts`
 //! 负责读写账号库（`~/.wb-switch/accounts.json`）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -80,6 +81,14 @@ enum MergeOutcome {
     Skipped,
 }
 
+// 没有本地 id 可沿用时，只接受未被占用的备份 id，避免按 id 操作串号。
+fn ensure_unclaimed_import_id(accounts: &[Value], item: &mut Value) {
+    let id = account::ensure_account_id(item);
+    if accounts.iter().any(|a| account::get_str(a, "id").as_deref() == Some(id.as_str())) {
+        item["id"] = json!(uuid::Uuid::new_v4().to_string());
+    }
+}
+
 /// 纯函数：把一条导入记录合并进账号列表。
 ///
 /// 按 UID 与版本去重；同身份的密文不能覆盖已有明文，无法匹配则追加。
@@ -100,11 +109,12 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         return MergeOutcome::Skipped;
     }
     if let Some(uid) = account::get_str(&item, "uid").as_deref() {
-        if let Some(existing) = accounts
-            .iter_mut()
-            .find(|a| account::get_str(a, "uid").as_deref() == Some(uid)
+        if let Some(index) = accounts
+            .iter()
+            .position(|a| account::get_str(a, "uid").as_deref() == Some(uid)
                 && crate::modules::edition::edition_of(a) == crate::modules::edition::edition_of(&item))
         {
+            let existing = &accounts[index];
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
             // 相同 API 代次不能被旧备份抹掉本机已观察到的桌面轮换记录。
@@ -128,29 +138,21 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
                     }
                 }
             }
-            // 导入记录缺 id 时保留本地 id：账号库不允许出现无 id 记录
-            //（删除按 id、列表 key、导出选择都依赖 id）。
-            if account::get_str(&replaced, "id").is_none() {
-                if let Some(id) = existing.get("id").cloned() {
-                    replaced["id"] = id;
-                }
+            // 删除、列表和导出选择都引用本地 id，不能随备份改变。
+            if account::get_str(existing, "id").is_some() {
+                replaced["id"] = existing["id"].clone();
+            } else {
+                ensure_unclaimed_import_id(accounts, &mut replaced);
             }
             account::sync_credentials_encrypted(&mut replaced);
             let encrypted = replaced["credentials_encrypted"] == true;
-            *existing = replaced;
+            accounts[index] = replaced;
             return MergeOutcome::Overwritten(encrypted);
         }
     }
     // 追加分支也必须带 id：否则下一次刷新回写会再追加一条（issue #111）。
     let mut appended = item.clone();
-    account::ensure_account_id(&mut appended);
-    // 备份里的 id 可能和本机已有账号撞车（不同机器各自生成的 UUID 不会撞，
-    // 但手工改过的备份会）；撞了就换新 id，避免按 id 删除/列表 key 串号。
-    let collides = account::get_str(&appended, "id")
-        .is_some_and(|id| accounts.iter().any(|a| account::get_str(a, "id").as_deref() == Some(id.as_str())));
-    if collides {
-        appended["id"] = json!(uuid::Uuid::new_v4().to_string());
-    }
+    ensure_unclaimed_import_id(accounts, &mut appended);
     account::sync_credentials_encrypted(&mut appended);
     let encrypted = appended["credentials_encrypted"] == true;
     accounts.push(appended);
@@ -159,7 +161,7 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
 
 /// 纯函数：解析文件文本并按选中索引把记录合并进账号列表，返回计数。
 ///
-/// 不做文件读写，便于单测。索引越界视为跳过。
+/// 不做文件读写，便于单测。按首次选择顺序处理，每个索引只计一次，越界视为跳过。
 pub fn merge_import_records(
     accounts: &mut Vec<Value>,
     text: &str,
@@ -167,7 +169,11 @@ pub fn merge_import_records(
 ) -> Result<ImportResult, String> {
     let array = parse_accounts_json(text)?;
     let mut result = ImportResult::default();
+    let mut seen = HashSet::new();
     for &index in indexes {
+        if !seen.insert(index) {
+            continue;
+        }
         match array.get(index) {
             None => result.skipped += 1,
             Some(item) => {
@@ -537,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_overwrites_same_uid_preserving_imported_record() {
+    fn merge_overwrites_same_uid_preserving_local_id() {
         let mut accounts = vec![record("local", Some("u1"), "旧名称", None, true)];
         let text = r#"[{ "id": "imported", "uid": "u1", "nickname": "新名称", "access_token": "tok-new" }]"#;
         let result = merge_import_records(&mut accounts, text, &[0]).unwrap();
@@ -545,9 +551,38 @@ mod tests {
         assert_eq!(result.overwritten, 1);
         assert_eq!(result.skipped, 0);
         assert_eq!(accounts.len(), 1, "同 uid 应覆盖而不是新增");
-        assert_eq!(accounts[0]["id"], "imported", "覆盖保留导入记录原样");
+        assert_eq!(accounts[0]["id"], "local", "覆盖不能改变本地账号引用");
         assert_eq!(accounts[0]["nickname"], "新名称");
         assert_eq!(accounts[0]["access_token"], "tok-new");
+    }
+
+    #[test]
+    fn merge_keeps_local_id_when_backup_id_belongs_to_another_edition() {
+        let other = json!({"id":"other", "uid":"u", "edition":"international"});
+        let mut accounts = vec![other.clone(), json!({"id":"local", "uid":"u", "edition":"domestic"})];
+        let text = r#"[{"id":"other", "uid":"u", "edition":"domestic", "nickname":"new", "access_token":"t"}]"#;
+        let result = merge_import_records(&mut accounts, text, &[0]).unwrap();
+        assert_eq!(result.overwritten, 1);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0], other);
+        assert_eq!(accounts[1]["id"], "local");
+        assert_eq!(accounts[1]["nickname"], "new");
+    }
+
+    #[test]
+    fn merge_repairs_missing_local_ids_without_reusing_another_accounts_id() {
+        let mut accounts = vec![json!({"id":"taken", "uid":"other"}), json!({"uid":"u1"}), json!({"uid":"u2"})];
+        let text = r#"[
+            {"id":"taken", "uid":"u1", "access_token":"t1"},
+            {"uid":"u2", "access_token":"t2"}
+        ]"#;
+        let result = merge_import_records(&mut accounts, text, &[0, 1]).unwrap();
+        assert_eq!(result.overwritten, 2);
+        let first = account::get_str(&accounts[1], "id").unwrap();
+        let second = account::get_str(&accounts[2], "id").unwrap();
+        assert_ne!(first, "taken");
+        assert_ne!(second, "taken");
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -596,6 +631,21 @@ mod tests {
     }
 
     #[test]
+    fn merge_processes_each_selected_index_once_in_first_seen_order() {
+        let mut accounts = vec![];
+        let text = r#"[
+            {"id":"first", "uid":"u", "access_token":{"$wbEncrypted":1}},
+            {"id":"second", "access_token":"t"},
+            {"id":"missing-token"}
+        ]"#;
+        let result = merge_import_records(&mut accounts, text, &[1, 0, 1, 2, 0, 9, 2, 9]).unwrap();
+        assert_eq!(result, ImportResult { imported: 2, skipped: 2, overwritten: 0, encrypted: 1 });
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["id"], "second");
+        assert_eq!(accounts[1]["id"], "first");
+    }
+
+    #[test]
     fn merge_deduplicates_within_file() {
         let mut accounts: Vec<Value> = vec![];
         let text = r#"[
@@ -606,7 +656,8 @@ mod tests {
         assert_eq!(result.imported, 2);
         assert_eq!(result.overwritten, 1);
         assert_eq!(accounts.len(), 1, "文件内重复 uid 也不得产生重复账号");
-        assert_eq!(accounts[0]["id"], "f2");
+        assert_eq!(accounts[0]["id"], "f1", "首次插入后 id 应稳定");
+        assert_eq!(accounts[0]["access_token"], "t2", "不同索引仍按选择顺序覆盖内容");
     }
 
     #[test]
