@@ -3353,7 +3353,7 @@ struct ModelPromotion {
 }
 
 /// 从 `/v3/config` 顶层的 `modelPromotions` 解析出每个模型的促销。
-/// 只有带 `discount.factor` 的条目参与折后倍率计算；纯文案活动仅透出官方说明，不猜折扣。
+/// 只有带 `discount.factor` 的条目参与估算倍率计算；纯文案活动仅透出官方说明，不猜折扣。
 fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
     let mut out: HashMap<String, Vec<ModelPromotion>> = HashMap::new();
     let Some(promos) = v.pointer("/data/modelPromotions").and_then(Value::as_array) else {
@@ -3481,7 +3481,7 @@ fn active_promotion_factor(promotions: &[ModelPromotion], now: &chrono::DateTime
         .unwrap_or(1.0)
 }
 
-/// 把基础倍率字符串（如 `"x0.79"`）乘上生效系数，格式化成同风格的 `"x0.40"`。
+/// 把基础倍率字符串（如 `"x0.79"`）乘上官方折扣系数，格式化成同风格的展示估算倍率（如 `"x0.40"`）。
 fn apply_credits_factor(credits: &str, factor: f64) -> Option<String> {
     let s = credits.trim().trim_start_matches('x').trim_start_matches('X');
     let base: f64 = s.parse().ok()?;
@@ -3817,7 +3817,7 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
                     item["effective_source"] = json!("official");
                 }
             }
-            // 当前生效促销的官方说明：纯文案活动只透出原文案，不推算折后价。
+            // 当前生效促销的官方说明：纯文案活动只透出原文案，不给出估算倍率。
             if let Some(promo) = active_promotion(&m.promotions, &now) {
                 if let Some(label) = &promo.label {
                     item["promotion_label"] = json!(label);
@@ -8466,7 +8466,7 @@ mod tests {
         assert_eq!(apply_credits_factor("x0.00", 0.0).as_deref(), Some("x0.00"));
     }
 
-    /// 纯文案促销（无 discount.factor）不猜测折后价，只透出官方说明；带 factor 的才折算。
+    /// 纯文案促销（无 discount.factor）不猜测估算倍率，只透出官方说明；带 factor 的才折算。
     #[test]
     fn model_json_promotion_copy_only_does_not_guess_discount() {
         let config = json!({

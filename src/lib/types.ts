@@ -306,14 +306,14 @@ export interface ProxyModelMeta {
   alias_of?: string;
   /** 上游 /v3/config 的权威计费字段，例如 "x0.00" / "x0.03"。 */
   credits?: string;
-  /** 按当前时刻生效折扣算出的实际倍率（如 "x0.40"）；无折扣时与 credits 相同。 */
+  /** 按官方折扣系数估算的展示倍率（如 "x0.40"），仅供展示、非实际扣费价；无数值折扣时与 credits 相同。 */
   effective_credits?: string;
-  /** 有官方数值折扣生效时为 "official"；纯文案活动不设此值。 */
+  /** 存在官方数值折扣、可给出估算倍率时为 "official"；纯文案活动不设此值。 */
   effective_source?: "official";
   /** 当前生效促销的官方徽标与文案（仅供悬停说明，不参与折算）。 */
   promotion_label?: string;
   promotion_hint?: string;
-  /** 当前生效促销是否自带数值折扣；false 表示只有文案、折后以实际扣费为准。 */
+  /** 当前生效促销是否自带数值折扣；false 表示只有文案、无法估算，实际扣费以官方为准。 */
   promotion_numeric?: boolean;
   /** credits == "x0.00" 时为 true；仅作展示标记，不影响转发与计费。 */
   free?: boolean;
