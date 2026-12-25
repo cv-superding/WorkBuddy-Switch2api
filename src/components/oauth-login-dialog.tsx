@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
+import { displayName } from "@/lib/account-display";
 import { editionLabel, type AccountMeta } from "@/lib/types";
 import { useAccountsStore } from "@/stores/accounts";
 
@@ -171,7 +172,7 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
         {result && (
           <Alert>
             <AlertDescription>
-              已采集账号：{result.nickname || result.email || result.id}
+              已采集账号：{displayName(result)}
             </AlertDescription>
           </Alert>
         )}

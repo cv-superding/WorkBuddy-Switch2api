@@ -357,7 +357,7 @@ export default function AccountsPage() {
       // 按当前标签页导入，避免在国际版页签下导入国内版登录态造成困惑
       const acc = await importLocal(editionTab);
       toast.success(t("{p0}账号已导入", { p0: (editionLabel(editionTab)) }), {
-        description: acc.nickname || acc.email || acc.id,
+        description: displayName(acc),
       });
     } catch (e) {
       toast.error(t("{p0}导入失败", { p0: (editionLabel(editionTab)) }), { description: api.asError(e) });
@@ -451,7 +451,7 @@ export default function AccountsPage() {
       await api.setAccountGroup(a.id, group);
       setAccountGroupLocal(a.id, group);
       toast.success(t("分组已更新"), {
-        description: `${a.nickname || a.email || a.id} → ${accountGroupLabel(group)}`,
+        description: `${displayName(a)} → ${accountGroupLabel(group)}`,
       });
     } catch (e) {
       toast.error(t("分组设置失败"), { description: api.asError(e) });
@@ -469,7 +469,7 @@ export default function AccountsPage() {
             : res.result === "inactive"
               ? t("签到活动未开放")
               : t("签到失败");
-      const description = `${a.nickname || a.email || a.id}${res.error ? `：${res.error}` : ""}`;
+      const description = `${displayName(a)}${res.error ? `：${res.error}` : ""}`;
       if (res.result === "error") toast.error(label, { description });
       else if (res.result === "inactive") toast.info(label, { description });
       else toast.success(label, { description });
@@ -491,7 +491,7 @@ export default function AccountsPage() {
   async function onRefresh(a: AccountMeta) {
     try {
       const res = await api.refreshAccountToken(a.id);
-      const label = a.nickname || a.email || a.id;
+      const label = displayName(a);
       if (res.needsRelogin) {
         toast.error(t("Token 刷新失败"), { description: t("{p0}：需重新登录{p1}", { p0: (label), p1: (res.needsReloginReason ? `（${res.needsReloginReason}）` : "") }) });
       } else {
@@ -552,14 +552,14 @@ export default function AccountsPage() {
     if (codebuddyCliSwitchingId !== null) return;
     setCodebuddyCliSwitchingId(account.id);
     const toastId = toast.loading(t("正在切换 CodeBuddy CLI…"), {
-      description: t("正在将默认账号设为 {p0}", { p0: (account.nickname || account.email || account.id) }),
+      description: t("正在将默认账号设为 {p0}", { p0: displayName(account) }),
     });
     try {
       const result = await api.switchCodebuddyCliAccount(account.id);
       await refreshCodebuddyCliStatus();
       toast.success(t("CodeBuddy CLI 默认账号已更新"), {
         id: toastId,
-        description: `${account.nickname || account.email || account.id}：${result.message || t("配置已更新")}`,
+        description: `${displayName(account)}：${result.message || t("配置已更新")}`,
       });
     } catch (error) {
       toast.error(t("CodeBuddy CLI 切换失败"), {

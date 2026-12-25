@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +19,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import {
   accountGroupLabel,
@@ -27,6 +29,7 @@ import {
   type ProxyConfig,
   type ProxyEndpoint,
   type ProxyEndpointStatus,
+  type ProxyModelMeta,
   type ProxyModels,
   type ProxyStatus,
   type ProxyUsage,
@@ -408,18 +411,53 @@ function StatCard({ label, value, hint }: { label: string; value: string; hint?:
   );
 }
 
-function bucketRow(name: string, b: UsageBucket) {
+/** 用量列表统一列网格：名称（自适应）| 请求数 | 输入 tokens | 输出 tokens，表头与行共用。 */
+const USAGE_GRID = "grid grid-cols-[minmax(0,1fr)_68px_minmax(88px,116px)_minmax(88px,116px)] items-center gap-3";
+
+function bucketRow(key: string, name: string, b: UsageBucket, badge?: ReactNode) {
   return (
-    <div key={name} className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]">
-      <span className="min-w-0 flex-1 truncate">{name}</span>
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {num(b.requests)} 次
+    <div key={key} className={`${USAGE_GRID} px-3 py-2 text-[13px]`}>
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 truncate">{name}</span>
+        {badge}
       </span>
-      <span className="w-28 shrink-0 text-right tabular-nums leading-tight text-muted-foreground">
-        {num(b.promptTokens)} / {num(b.completionTokens)}
-      </span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.requests)}</span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.promptTokens)}</span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.completionTokens)}</span>
     </div>
   );
+}
+
+/** 免费模型小标：仅基于上游 /v3/config 的 credits == "x0.00"，不改变任何复制/请求行为。 */
+function FreeModelBadge() {
+  return (
+    <span className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none text-emerald-600 dark:text-emerald-400">
+      免费
+    </span>
+  );
+}
+
+/** 使用时折后实际倍率：免费显示「免费」，有折扣显示折后倍率，无折扣显示基础倍率。 */
+function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fallbackFree?: boolean }) {
+  const effective = meta?.effective_credits;
+  if (effective && effective !== "x0.00") {
+    const discounted = Boolean(meta?.credits && meta.credits !== effective);
+    return (
+      <span
+        title={discounted ? `${t("原价")} ${meta?.credits} → ${t("折后")} ${effective}` : effective}
+        className={cn(
+          "shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none tabular-nums",
+          discounted
+            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+            : "border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400",
+        )}
+      >
+        {effective}
+      </span>
+    );
+  }
+  if (effective === "x0.00" || fallbackFree) return <FreeModelBadge />;
+  return null;
 }
 
 export default function ApiProxyPage({
@@ -450,6 +488,8 @@ export default function ApiProxyPage({
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   // 「获取模型ID」：拉一次模型列表，弹窗展示 + 一键复制
   const [models, setModels] = useState<ProxyModels | null>(null);
+  /** 当前选中的页签：配置 / 客户端连接 / 用量 */
+  const [tab, setTab] = useState<"settings" | "client" | "usage">("settings");
   const [modelsOpen, setModelsOpen] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
@@ -459,6 +499,14 @@ export default function ApiProxyPage({
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
     setLoadErrors({}); setClearOpen(false);
     void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
+    // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示折后倍率。
+    void (async () => {
+      const life = lifecycle.current;
+      try {
+        const res = await api.getProxyModels(edition);
+        if (life === lifecycle.current) setModels(res);
+      } catch { /* 静默忽略，不打扰现有流程 */ }
+    })();
     // 截图/演示用：?models=1 直接展开模型列表（和迁移页的 ?tab=import 一个路子）
     if (params.get("models") === "1") void fetchModels();
     // 🔴 依赖 `edition`，不能是空数组。
@@ -473,6 +521,39 @@ export default function ApiProxyPage({
 
   function loadError(area: keyof typeof loadErrors, error?: unknown) {
     setLoadErrors((prev) => ({ ...prev, [area]: error === undefined ? undefined : api.asError(error) }));
+  }
+  /** 用量记录只有 uid/nickname：从本页已加载的账号元数据补上备注+脱敏手机号，找不到则原样回退。 */
+  function usageAccountLabel(uid: string, nickname?: string) {
+    const acc = accounts.find((a) => (a.uid && a.uid === uid) || a.id === uid);
+    return acc ? displayName(acc) : nickname || uid.slice(0, 8);
+  }
+  const modelMetaById = useMemo(() => {
+    const map: Record<string, ProxyModelMeta> = {};
+    for (const g of models?.editions ?? []) {
+      Object.assign(map, g.modelsMeta ?? {});
+    }
+    return map;
+  }, [models]);
+  /** 上游 credits == "x0.00" 的免费模型 ID；历史用量里还出现过旧名，一并兼容。 */
+  const freeModelIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of models?.editions ?? []) {
+      for (const [id, meta] of Object.entries(g.modelsMeta ?? {})) {
+        if (meta.free) set.add(id);
+        if (meta.alias_of) set.add(meta.alias_of);
+      }
+    }
+    // 未点「获取模型ID」时也能标出当前与历史零扣费模型（仅展示，不参与转发/计费）。
+    for (const id of [
+      "hy4flash-free", "hy4.1-flash", "hy4.1-flash-free", "hy4-flash-free",
+      "quick-answer", "wb-lite",
+    ]) {
+      set.add(id);
+    }
+    return set;
+  }, [models]);
+  function isFreeModel(id: string) {
+    return freeModelIds.has(id);
   }
   async function loadConfig() {
     const run = ++configEpoch.current, life = lifecycle.current;
@@ -662,6 +743,14 @@ export default function ApiProxyPage({
         </Alert>
       ) : null)}
 
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "settings" | "client" | "usage")} className="gap-4">
+        <TabsList>
+          <TabsTrigger value="settings">{t("配置")}</TabsTrigger>
+          <TabsTrigger value="client">{t("客户端连接")}</TabsTrigger>
+          <TabsTrigger value="usage">{t("用量")}</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="settings">
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardContent className="space-y-0 p-0">
           {cfg ? (
@@ -757,7 +846,7 @@ export default function ApiProxyPage({
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate text-[13px] leading-4">
-                                    {a.nickname || a.email || uid}
+                                    {displayName(a)}
                                   </span>
                                   {!g.byEdition ? (
                                     <Badge
@@ -839,8 +928,10 @@ export default function ApiProxyPage({
           ) : null}
         </CardContent>
       </Card>
+        </TabsContent>
 
-      <section className="mt-4" aria-labelledby={`proxy-client-settings-${edition}`}>
+        <TabsContent value="client">
+      <section aria-labelledby={`proxy-client-settings-${edition}`}>
         <Card className="min-w-0 rounded-xl shadow-none">
           <CardContent className="p-4 sm:p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -889,8 +980,10 @@ export default function ApiProxyPage({
           </CardContent>
         </Card>
       </section>
+        </TabsContent>
 
-      <section className="mt-8" aria-labelledby="proxy-usage-title">
+        <TabsContent value="usage">
+      <section aria-labelledby="proxy-usage-title">
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <h2 id="proxy-usage-title" className="text-base font-semibold tracking-tight">{t("反代用量")}</h2>
@@ -936,13 +1029,15 @@ export default function ApiProxyPage({
 
             {Object.keys(usage.byAccount ?? {}).length > 0 ? (
               <div className="mt-4 overflow-hidden rounded-xl border border-border">
-                <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
                   <span>{t("按账号")}</span>
-                  <span>{t("请求数 · 输入/输出 tokens")}</span>
+                  <span className="text-right">{t("请求数")}</span>
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {Object.entries(usage.byAccount).map(([uid, b]) =>
-                    bucketRow(b.nickname || uid.slice(0, 8), b),
+                    bucketRow(uid, usageAccountLabel(uid, b.nickname), b),
                   )}
                 </div>
               </div>
@@ -950,27 +1045,36 @@ export default function ApiProxyPage({
 
             {Object.keys(usage.byModel ?? {}).length > 0 ? (
               <div className="mt-3 overflow-hidden rounded-xl border border-border">
-                <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
                   <span>{t("按模型")}</span>
-                  <span>{t("请求数 · 输入/输出 tokens")}</span>
+                  <span className="text-right">{t("请求数")}</span>
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
-                  {Object.entries(usage.byModel).map(([m, b]) => bucketRow(m, b))}
+                  {Object.entries(usage.byModel).map(([m, b]) =>
+                    bucketRow(m, m, b, <CreditTag meta={modelMetaById[m]} fallbackFree={isFreeModel(m)} />),
+                  )}
                 </div>
               </div>
             ) : null}
 
             {(usage.recent ?? []).length > 0 ? (
               <div className="mt-3 overflow-hidden rounded-xl border border-border">
-                <div className="border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
-                  最近 {Math.min((usage.recent ?? []).length, 8)} 条
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
+                  <span>{t("最近 {p0} 条", { p0: Math.min((usage.recent ?? []).length, 8) })}</span>
+                  <span />
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {(usage.recent ?? []).slice(0, 8).map((r, i) => (
-                    <div key={`${r.ts}-${i}`} className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]">
-                      <div className="min-w-0 flex-1">
+                    <div key={`${r.ts}-${i}`} className={`${USAGE_GRID} px-3 py-2 text-[13px]`}>
+                      <div className="min-w-0">
                         <div className="truncate">
-                          {r.nickname || r.uid.slice(0, 8)} · {r.model}
+                          {usageAccountLabel(r.uid, r.nickname)} · {r.model}
+                          {" "}
+                          <CreditTag meta={modelMetaById[r.model]} fallbackFree={isFreeModel(r.model)} />
                           {r.stream ? t(" · 流式") : ""}
                           {r.ok ? "" : t(" · 失败")}
                         </div>
@@ -978,9 +1082,9 @@ export default function ApiProxyPage({
                           {new Date(r.ts).toLocaleString("zh-CN")}
                         </div>
                       </div>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {num(r.promptTokens)} / {num(r.completionTokens)}
-                      </span>
+                      <span />
+                      <span className="text-right tabular-nums text-muted-foreground">{num(r.promptTokens)}</span>
+                      <span className="text-right tabular-nums text-muted-foreground">{num(r.completionTokens)}</span>
                     </div>
                   ))}
                 </div>
@@ -993,6 +1097,8 @@ export default function ApiProxyPage({
           </div>
         )}
       </section>
+        </TabsContent>
+      </Tabs>
 
       <p className="mt-6 px-1 text-xs leading-5 text-muted-foreground/70">
         {t("提示：如果开了梯子（系统代理），客户端连 127.0.0.1 失败时先设置")} <code className="rounded bg-muted px-1">no_proxy=127.0.0.1,localhost</code>。
@@ -1055,7 +1161,10 @@ export default function ApiProxyPage({
                   <div className="divide-y divide-border/40">
                     {g.models.map((id) => (
                       <div key={`${g.edition}-${id}`} className="flex items-center justify-between gap-3 px-3 py-2">
-                        <code className="min-w-0 flex-1 truncate text-[13px]">{id}</code>
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <code className="min-w-0 truncate text-[13px]">{id}</code>
+                          <CreditTag meta={g.modelsMeta?.[id]} fallbackFree={isFreeModel(id)} />
+                        </span>
                         <Button
                           variant="ghost"
                           size="sm"

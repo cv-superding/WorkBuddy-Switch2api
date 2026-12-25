@@ -28,7 +28,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
+use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone, Timelike};
 
 use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
@@ -3329,8 +3329,153 @@ struct ModelMeta {
     supports_images: Option<bool>,
     supports_tool_call: Option<bool>,
     supports_reasoning: Option<bool>,
+    /// 上游模型目录给出的计费标签，如 `"x0.00"` / `"x0.03"`；仅用于展示，不参与扣费。
+    credits: Option<String>,
+    /// 当前模型命中的促销折扣（来自 `/v3/config` 的 `modelPromotions`，按时段动态生效）。
+    promotions: Vec<ModelPromotion>,
     /// 上游条目自己声明「这不是对话模型」（补全 / 生图 / 短输出）。
     non_chat: bool,
+}
+
+/// 一条带数值折扣的促销规则；只保留算折后倍率真正需要的字段。
+#[derive(Clone, Debug, Default)]
+struct ModelPromotion {
+    factor: f64,
+    priority: i64,
+    /// RFC3339 起止时间（如 `2026-12-01T00:00:00+08:00`）。
+    valid_from: Option<String>,
+    valid_until: Option<String>,
+    /// 每日生效时段（分钟数，支持跨午夜，如 23:00→7:50）。
+    daily: Vec<(u32, u32)>,
+}
+
+/// 从 `/v3/config` 顶层的 `modelPromotions` 解析出每个模型对应的数值折扣。
+/// 只收 `enabled=true` 且带 `discount.factor` 的条目；纯徽标文案（无 factor）不参与计算。
+fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
+    let mut out: HashMap<String, Vec<ModelPromotion>> = HashMap::new();
+    let Some(promos) = v.pointer("/data/modelPromotions").and_then(Value::as_array) else {
+        return out;
+    };
+    for p in promos {
+        if p.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(factor) = p
+            .pointer("/discount/factor")
+            .and_then(Value::as_f64)
+            .filter(|f| *f >= 0.0 && *f <= 1.0)
+        else {
+            continue;
+        };
+        let schedule = p.get("schedule");
+        let parse_hhmm = |s: &str| -> Option<u32> {
+            let mut parts = s.split(':');
+            let h: u32 = parts.next()?.parse().ok()?;
+            let m: u32 = parts.next()?.parse().ok()?;
+            if h < 24 && m < 60 {
+                Some(h * 60 + m)
+            } else {
+                None
+            }
+        };
+        let daily = schedule
+            .and_then(|s| s.get("daily"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| {
+                        let start = parse_hhmm(d.get("start")?.as_str()?)?;
+                        let end = parse_hhmm(d.get("end")?.as_str()?)?;
+                        Some((start, end))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let promo = ModelPromotion {
+            factor,
+            priority: p.get("priority").and_then(Value::as_i64).unwrap_or(0),
+            valid_from: schedule
+                .and_then(|s| s.get("validFrom"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            valid_until: schedule
+                .and_then(|s| s.get("validUntil"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            daily,
+        };
+        let Some(ids) = p.get("modelIds").and_then(Value::as_array) else {
+            continue;
+        };
+        for id in ids {
+            if let Some(id) = id.as_str().filter(|s| !s.trim().is_empty()) {
+                out.entry(id.trim().to_string())
+                    .or_default()
+                    .push(promo.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 判断一条促销在给定时刻（已换算为 Asia/Shanghai）是否生效。
+/// 上游所有 `schedule.timezone` 均为 `Asia/Shanghai`（UTC+8，无夏令时）。
+fn promotion_active_at(p: &ModelPromotion, now: &chrono::DateTime<chrono::FixedOffset>) -> bool {
+    if let Some(from) = &p.valid_from {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(from) {
+            if now < &dt {
+                return false;
+            }
+        }
+    }
+    if let Some(until) = &p.valid_until {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(until) {
+            if now >= &dt {
+                return false;
+            }
+        }
+    }
+    if !p.daily.is_empty() {
+        let mins = now.hour() * 60 + now.minute();
+        let in_window = p.daily.iter().any(|(start, end)| {
+            if start <= end {
+                *start <= mins && mins < *end
+            } else {
+                mins >= *start || mins < *end
+            }
+        });
+        if !in_window {
+            return false;
+        }
+    }
+    true
+}
+
+/// 当前时刻生效的最高优先级折扣系数；没有则为 1.0。
+fn active_promotion_factor(promotions: &[ModelPromotion], now: &chrono::DateTime<chrono::FixedOffset>) -> f64 {
+    promotions
+        .iter()
+        .filter(|p| promotion_active_at(p, now))
+        .max_by_key(|p| p.priority)
+        .map(|p| p.factor)
+        .unwrap_or(1.0)
+}
+
+/// 把基础倍率字符串（如 `"x0.79"`）乘上生效系数，格式化成同风格的 `"x0.40"`。
+fn apply_credits_factor(credits: &str, factor: f64) -> Option<String> {
+    let s = credits.trim().trim_start_matches('x').trim_start_matches('X');
+    let base: f64 = s.parse().ok()?;
+    if !base.is_finite() || !factor.is_finite() {
+        return None;
+    }
+    let value = (base * factor * 100.0).round() / 100.0;
+    Some(format!("x{value:.2}"))
+}
+
+/// 当前时刻（Asia/Shanghai）的本地时间。
+fn china_now() -> chrono::DateTime<chrono::FixedOffset> {
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap_or_else(|| *chrono::Local::now().offset());
+    chrono::Utc::now().with_timezone(&offset)
 }
 
 fn model_entry_meta(m: &Value) -> ModelMeta {
@@ -3360,6 +3505,21 @@ fn model_entry_meta(m: &Value) -> ModelMeta {
                 .filter(|a| !a.is_empty())
                 .map(|_| true)
         });
+    let credits = m
+        .get("credits")
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            // 上游偶尔把计费信息包在对象里，如 {"amount": "x0.00"}。
+            Value::Object(o) => o
+                .get("credits")
+                .or_else(|| o.get("amount"))
+                .or_else(|| o.get("value"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
     let non_chat = m
         .get("maxOutputTokens")
         .and_then(Value::as_u64)
@@ -3383,6 +3543,8 @@ fn model_entry_meta(m: &Value) -> ModelMeta {
         supports_images,
         supports_tool_call,
         supports_reasoning,
+        credits,
+        promotions: Vec::new(),
         non_chat,
     }
 }
@@ -3448,6 +3610,7 @@ fn parse_model_ids_raw(v: &Value) -> Vec<String> {
 fn parse_v3_config_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>) {
     let mut meta: HashMap<String, ModelMeta> = HashMap::new();
     let mut catalog: Vec<String> = Vec::new();
+    let promotions = parse_model_promotions(v);
     if let Some(models) = v.pointer("/data/models").and_then(Value::as_array) {
         for m in models {
             let id = model_entry_id(m);
@@ -3456,6 +3619,7 @@ fn parse_v3_config_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>
             }
             let disabled = m.get("disabled").and_then(Value::as_bool) == Some(true);
             let mut entry = model_entry_meta(m);
+            entry.promotions = promotions.get(&id).cloned().unwrap_or_default();
             let non_chat = is_non_chat_model(&id) || entry.non_chat || disabled;
             if disabled {
                 entry.non_chat = true;
@@ -3623,8 +3787,42 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
         if let Some(v) = m.supports_reasoning {
             item["supports_reasoning"] = json!(v);
         }
+        if let Some(credits) = &m.credits {
+            item["credits"] = json!(credits);
+            let factor = active_promotion_factor(&m.promotions, &china_now());
+            if let Some(effective) = apply_credits_factor(credits, factor) {
+                item["effective_credits"] = json!(effective);
+            }
+        }
+        let is_free_credits = m
+            .credits
+            .as_deref()
+            .map(|s| {
+                let s = s.trim().trim_start_matches('x').trim_start_matches('X');
+                s == "0" || s == "0.0" || s == "0.00"
+            })
+            .unwrap_or(false);
+        if is_free_credits {
+            item["free"] = json!(true);
+        }
+    }
+    if is_known_free_model_id(id) {
+        item["free"] = json!(true);
     }
     item
+}
+
+/// 历史上官方用量里出现过、但当前 `/v3/config` 目录未列出的零扣费模型 ID。
+/// 只用于给前端用量区补「免费」标，绝不影响转发、选号或计费口径。
+fn is_known_free_model_id(id: &str) -> bool {
+    matches!(
+        id.trim(),
+        "hy4-flash-free"
+            | "hy4.1-flash-free"
+            | "hy4flash-free"
+            | "quick-answer"
+            | "wb-lite"
+    )
 }
 
 async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -8163,6 +8361,75 @@ mod tests {
         assert_eq!(rich["supports_tool_call"], false);
         assert_eq!(rich["owned_by"], "workbuddy-intl");
         assert!(rich.get("max_output_tokens").is_none());
+        assert!(rich.get("credits").is_none());
+        assert!(rich.get("free").is_none());
+    }
+
+    /// 免费标只来自上游 credits == "x0.00" 与已知零扣费历史 ID；收费模型不误标。
+    #[test]
+    fn model_json_marks_free_models_without_changing_existing_fields() {
+        let free_meta = model_entry_meta(&json!({
+            "name": "Hy4.1 Flash Free",
+            "credits": "x0.00",
+            "maxInputTokens": 128000
+        }));
+        assert_eq!(free_meta.credits.as_deref(), Some("x0.00"));
+        let free = model_json("hy4.1-flash", Edition::Domestic, Some(&free_meta));
+        assert_eq!(free["credits"], "x0.00");
+        assert_eq!(free["free"], true);
+        assert_eq!(free["name"], "Hy4.1 Flash Free");
+        assert_eq!(free["context_length"], 128000);
+        assert_eq!(free["owned_by"], "workbuddy-cn");
+
+        let paid_meta = model_entry_meta(&json!({"credits": "x0.03"}));
+        let paid = model_json("hy4.1-flash-paid", Edition::Domestic, Some(&paid_meta));
+        assert_eq!(paid["credits"], "x0.03");
+        assert!(paid.get("free").is_none());
+
+        // 历史零扣费 ID 即使目录没给 credits，也只补 free 标记，不伪造 credits。
+        let legacy = model_json("hy4-flash-free", Edition::Domestic, None);
+        assert_eq!(legacy["free"], true);
+        assert!(legacy.get("credits").is_none());
+    }
+
+    /// 折扣倍率按 Asia/Shanghai 当前时刻生效，跨午夜时段与过期活动都不误算。
+    #[test]
+    fn model_json_effective_credits_respects_schedule() {
+        let config = json!({
+            "data": {
+                "models": [{"id": "glm-5.2", "credits": "x0.79"}],
+                "modelPromotions": [
+                    {
+                        "id": "night", "enabled": true, "priority": 100,
+                        "discount": {"factor": 0.5, "discountedCredits": "0.50x"},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "23:00", "end": "7:50"}]}
+                    },
+                    {
+                        "id": "expired", "enabled": true, "priority": 200,
+                        "discount": {"factor": 0.2},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {
+                            "timezone": "Asia/Shanghai",
+                            "validFrom": "2026-10-02T00:00:00+08:00",
+                            "validUntil": "2026-10-08T00:00:00+08:00"
+                        }
+                    }
+                ]
+            }
+        });
+        let (_, meta) = parse_v3_config_models(&config);
+        let m = &meta["glm-5.2"];
+        let cn = |h, min| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-12-25T{h:02}:{min:02}:00+08:00"))
+                .unwrap()
+        };
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(23, 30)), 0.5);
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(2, 0)), 0.5);
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(12, 0)), 1.0);
+        assert_eq!(apply_credits_factor("x0.79", 0.5).as_deref(), Some("x0.40"));
+        assert_eq!(apply_credits_factor("x0.79", 1.0).as_deref(), Some("x0.79"));
+        assert_eq!(apply_credits_factor("x0.00", 0.0).as_deref(), Some("x0.00"));
     }
 
     /// 别名是精确匹配：大小写不同、没配、空目标都原样透传，避免把客户端模型名悄悄改掉。

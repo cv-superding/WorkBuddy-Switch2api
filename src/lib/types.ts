@@ -294,11 +294,30 @@ export interface ProxyStatus {
 
 /** 「获取模型ID」的结果：客户端 model 字段该填什么。 */
 /** 一档（国内版 / 国际版）的模型列表。两版的模型不一样，所以分开看。 */
+export interface ProxyModelMeta {
+  id?: string;
+  name?: string;
+  alias_of?: string;
+  /** 上游 /v3/config 的权威计费字段，例如 "x0.00" / "x0.03"。 */
+  credits?: string;
+  /** 按当前时刻生效折扣算出的实际倍率（如 "x0.40"）；无折扣时与 credits 相同。 */
+  effective_credits?: string;
+  /** credits == "x0.00" 时为 true；仅作展示标记，不影响转发与计费。 */
+  free?: boolean;
+  context_length?: number;
+  max_output_tokens?: number;
+  supports_images?: boolean;
+  supports_tool_call?: boolean;
+  supports_reasoning?: boolean;
+}
+
 export interface ProxyModelsEdition {
   /** "domestic" | "international" */
   edition: string;
   label: string;
   models: string[];
+  /** 模型能力/计费元数据（可选，老后端不返回时按空处理）。 */
+  modelsMeta?: Record<string, ProxyModelMeta>;
   source: string;
   sourceUrl: string;
   /** 这一档没拉到时的原因；拉到则为 null。 */
