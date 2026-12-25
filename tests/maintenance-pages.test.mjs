@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { backup, button, cachePlan, cacheVerify, checkinConfig, deferred, githubConfig, guardStatus, input, loadMaintenance, rotateConfig, settle, switchFor, text, walk } from "./helpers/maintenance-page-fixture.mjs";
+import { backup, button, cachePlan, cacheVerify, checkinConfig, deferred, githubConfig, guardInstall, guardResult, guardStatus, input, loadMaintenance, rotateConfig, settle, switchFor, text, walk } from "./helpers/maintenance-page-fixture.mjs";
 
 const ready = async (driver) => { driver.render(); await settle(); return driver.render(); };
 const click = async (tree, label) => { button(tree, label).props.onClick(); await settle(); };
@@ -284,10 +284,203 @@ test("WebUI does not offer unsupported local update cache folder opening", async
   assert.match(text(tree), /桌面端|桌面版/);
 });
 
-test("update guard never advertises full protection while an active update package remains", async (t) => {
-  const f = await loadMaintenance(t, { api: { updateGuardStatus: async () => guardStatus({ disabled: true, cacheActive: true, cacheFrozen: true }) } });
+const protectedGuard = (patch = {}) => guardStatus({ disabled: true, envValue: "http://127.0.0.1:1", cacheFrozen: true, installs: [guardInstall(false)], ...patch });
+const restoredGuard = (patch = {}) => guardStatus({ installs: [guardInstall(true)], installsNeedingPatch: 1, ...patch });
+const guardSwitch = (tree) => switchFor(tree, undefined).props;
+const confirmGuard = (driver) => {
+  guardSwitch(driver.render()).onCheckedChange(true);
+  const dialog = walk(driver.render(), (node) => node.type?.name === "Dialog" && node.props.open)[0];
+  return button(dialog, "启用防护");
+};
+
+test("update guard confirms before enabling, restores without quarantine and explains the Windows update order", async (t) => {
+  const calls = [];
+  const f = await loadMaintenance(t, { api: {
+    updateGuardStatus: async () => restoredGuard(),
+    updateGuardSet: async (...args) => { calls.push(args); return guardResult(args[0] ? protectedGuard() : restoredGuard()); },
+  } });
+  const driver = f.mount(f.UpdateGuardPage);
+  const initial = await ready(driver);
+  assert.equal(button(initial, "恢复自动更新"), undefined);
+  const confirm = confirmGuard(driver);
+  assert.deepEqual(calls, []);
+  confirm.props.onClick();
+  await settle();
+  const tree = driver.render();
+  assert.equal(guardSwitch(tree).checked, true);
+  assert.equal(button(tree, "恢复自动更新"), undefined);
+  guardSwitch(tree).onCheckedChange(false);
+  await settle();
+  assert.deepEqual(calls, [[true, true], [false, false]]);
+  assert.equal(guardSwitch(driver.render()).checked, false);
+  assert.equal(f.toasts.success.length, 2);
+  assert.equal(f.toasts.warning.length, 0);
+  assert.match(text(tree), /Windows/);
+  assert.match(text(tree), /国内版.*国际版.*共[用享].*缓存/);
+  assert.match(text(tree), /关[闭掉].*防护.*完全退出.*重启.*更新.*重新开[启打]/);
+  assert.doesNotMatch(text(tree) + errorText(f.toasts.success), /重启两个应用|同时启动两个/);
+});
+
+test("update guard offers direct recovery for each residual layer even with the switch off", async (t) => {
+  const calls = [];
+  const f = await loadMaintenance(t, { api: { updateGuardSet: async (...args) => { calls.push(args); return guardResult(restoredGuard()); } } });
+  for (const residual of [
+    { envValue: " http://127.0.0.1:1 " }, { cacheFrozen: true },
+    { installs: [guardInstall(true), { ...guardInstall(false), dir: "D:/WorkBuddyAI" }] },
+  ]) {
+    f.api.updateGuardStatus = async () => restoredGuard(residual);
+    const driver = f.mount(f.UpdateGuardPage);
+    const tree = await ready(driver);
+    assert.equal(guardSwitch(tree).checked, false);
+    assert.match(text(tree), /部分防护|防护不完整/);
+    assert.equal(button(tree, "恢复自动更新").props.disabled, false);
+    await click(tree, "恢复自动更新");
+    assert.deepEqual(calls.splice(0), [[false, false]]);
+    assert.equal(button(driver.render(), "恢复自动更新"), undefined);
+  }
+});
+
+test("update guard never advertises full protection for incomplete snapshots, even with disabled=true", async (t) => {
+  const f = await loadMaintenance(t);
+  for (const missing of [
+    { cacheActive: true }, { cacheFrozen: false }, { envValue: null }, { installs: [] }, { disabled: false },
+    { installsNeedingPatch: 1 }, { installs: [guardInstall(true)] }, { installs: [guardInstall(null)] },
+    { installs: [{ ...guardInstall(false), userFlag: true }] },
+  ]) {
+    f.api.updateGuardStatus = async () => restoredGuard();
+    f.api.updateGuardSet = async () => guardResult(protectedGuard(missing));
+    const driver = f.mount(f.UpdateGuardPage);
+    await ready(driver);
+    confirmGuard(driver).props.onClick();
+    await settle();
+    const tree = driver.render();
+    assert.equal(guardSwitch(tree).checked, false, JSON.stringify(missing));
+    assert.doesNotMatch(text(tree), /已启用防护|防护已完全生效/);
+    assert.ok(button(tree, "恢复自动更新"));
+    if (missing.installs?.length === 0) assert.match(text(tree), /未检测到.*安装|未发现.*安装/);
+    if (missing.cacheActive) {
+      assert.match(text(tree), /有待处理的包/);
+      assert.doesNotMatch(text(tree), /暂存目录是干净的|无待处理的包/);
+      assert.equal(button(tree, "隔离已下载").props.disabled, false);
+    }
+    assert.equal(f.toasts.success.length, 0);
+    assert.equal(f.toasts.warning.splice(0).length, 1);
+  }
+});
+
+test("update guard reports patch errors and incomplete restoration instead of also announcing success", async (t) => {
+  const f = await loadMaintenance(t);
+  for (const [enabling, result] of [
+    [true, guardResult(protectedGuard(), { patchErrors: ["config locked", "freeze failed"] })],
+    [false, guardResult(restoredGuard(), { patchErrors: ["restore failed"] })],
+    [false, guardResult(restoredGuard({ cacheFrozen: true }))],
+    [false, guardResult(restoredGuard({ envValue: "http://127.0.0.1:1" }))],
+    [false, guardResult(restoredGuard({ installs: [guardInstall(false)], installsNeedingPatch: 0 }))],
+    [false, guardResult(restoredGuard({ installs: [guardInstall(null)] }))],
+    [false, guardResult(restoredGuard(), { ok: false })],
+  ]) {
+    f.api.updateGuardStatus = async () => enabling ? restoredGuard() : protectedGuard();
+    f.api.updateGuardSet = async () => result;
+    const driver = f.mount(f.UpdateGuardPage);
+    const tree = await ready(driver);
+    if (enabling) confirmGuard(driver).props.onClick();
+    else guardSwitch(tree).onCheckedChange(false);
+    await settle();
+    assert.equal(f.toasts.success.length, 0);
+    const warnings = f.toasts.warning.splice(0);
+    assert.equal(warnings.length, 1);
+    for (const reason of result.patchErrors) assert.ok(errorText(warnings).includes(reason));
+  }
+});
+
+test("update guard checks each cache action against its returned state and disables redundant isolation", async (t) => {
+  const active = restoredGuard({ cacheActive: true, cacheFiles: [{ dir: "C:/cache", name: "update.zip" }] });
+  const f = await loadMaintenance(t, { api: {
+    updateGuardStatus: async () => active,
+    updateGuardClearCache: async () => guardResult(active, { quarantined: ["first.exe"] }),
+    updateGuardSetFrozen: async () => ({ ok: true, status: active }),
+  } });
+  const driver = f.mount(f.UpdateGuardPage);
+  await click(await ready(driver), "隔离已下载");
+  await click(driver.render(), "冻结目录");
+  assert.equal(f.toasts.success.length, 0);
+  assert.equal(f.toasts.warning.length, 2);
+  const isolated = restoredGuard({ cacheFiles: [{ dir: "C:/cache", name: "update.zip.disabled-1" }] });
+  f.api.updateGuardClearCache = async () => guardResult(isolated, { quarantined: ["update.zip"] });
+  await click(driver.render(), "隔离已下载");
+  assert.equal(button(driver.render(), "隔离已下载").props.disabled, true);
+  assert.equal(f.toasts.success.length, 1);
+  assert.doesNotMatch(errorText(f.toasts.success), /释放/);
+});
+
+test("update guard ignores late reads and blocks repeated writes before React commits", async (t) => {
+  const stale = deferred(), latest = deferred(), write = deferred();
+  let reads = 0, writes = 0;
+  const f = await loadMaintenance(t, { api: {
+    updateGuardStatus: () => ++reads === 1 ? stale.promise : latest.promise,
+    updateGuardSet: () => { writes++; return write.promise; },
+  } });
+  const driver = f.mount(f.UpdateGuardPage);
+  driver.render();
+  driver.replayEffects();
+  latest.resolve(protectedGuard());
+  await settle();
+  const toggle = guardSwitch(driver.render());
+  assert.equal(toggle.checked, true);
+  toggle.onCheckedChange(false);
+  toggle.onCheckedChange(false);
+  assert.equal(writes, 1);
+  assert.equal(guardSwitch(driver.render()).disabled, true);
+  write.resolve(guardResult(restoredGuard()));
+  await settle();
+  stale.resolve(protectedGuard());
+  await settle();
+  assert.equal(guardSwitch(driver.render()).checked, false);
+});
+
+test("update guard refresh locks every write and replaces stale protection after an error", async (t) => {
+  const refresh = deferred();
+  let reads = 0, writes = 0;
+  const f = await loadMaintenance(t, { api: {
+    updateGuardStatus: () => ++reads === 1 ? protectedGuard({ cacheActive: true, disabled: false }) : refresh.promise,
+    updateGuardSet: () => { writes++; },
+  } });
   const driver = f.mount(f.UpdateGuardPage);
   const tree = await ready(driver);
-  assert.doesNotMatch(text(tree), /三道防护均已生效/);
-  assert.equal(switchFor(tree, undefined).props.checked, false);
+  await click(tree, "刷新");
+  const pending = driver.render();
+  assert.equal(guardSwitch(pending).disabled, true);
+  for (const label of ["恢复自动更新", "隔离已下载", "解冻"]) assert.equal(button(pending, label).props.disabled, true);
+  button(tree, "恢复自动更新").props.onClick();
+  assert.equal(writes, 0);
+  refresh.reject(new Error("status offline"));
+  await settle();
+  const failed = driver.render();
+  assert.match(text(failed), /status offline/);
+  assert.equal(guardSwitch(failed).disabled, true);
+  assert.equal(button(failed, "恢复自动更新"), undefined);
+  f.api.updateGuardStatus = async () => restoredGuard();
+  await click(failed, "重试读取");
+  assert.equal(guardSwitch(driver.render()).disabled, false);
+});
+
+test("update guard does not unblock changes or show a stale error while a newer read is pending", async (t) => {
+  const stale = deferred(), latest = deferred();
+  let reads = 0;
+  const f = await loadMaintenance(t, { api: { updateGuardStatus: () => ++reads === 1 ? stale.promise : latest.promise } });
+  const driver = f.mount(f.UpdateGuardPage);
+  driver.render();
+  driver.replayEffects();
+  stale.reject(new Error("obsolete failure"));
+  await settle();
+  const tree = driver.render();
+  assert.doesNotMatch(text(tree), /obsolete failure/);
+  assert.match(text(tree), /正在读取/);
+  latest.resolve(protectedGuard({ supported: false, platformNote: "not Windows" }));
+  await settle();
+  const unsupported = driver.render();
+  assert.equal(guardSwitch(unsupported).disabled, true);
+  assert.equal(guardSwitch(unsupported).checked, false);
+  assert.equal(button(unsupported, "恢复自动更新"), undefined);
+  assert.doesNotMatch(text(unsupported), /临时更新|完全退出/);
 });
