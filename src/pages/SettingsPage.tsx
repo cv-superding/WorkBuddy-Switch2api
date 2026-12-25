@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import { getThemePreference, setThemePreference, subscribeTheme } from "@/lib/theme";
 import type {
@@ -300,7 +301,7 @@ function AutoCheckinCard() {
                 <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
                   {checkinAccounts.map((a) => {
                     const excluded = (cfg.excluded_account_ids ?? []).includes(a.id);
-                    const label = a.nickname || a.email || a.uid || a.id;
+                    const label = displayName(a);
                     return (
                       <label key={a.id} className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs">
                         <span className="min-w-0 truncate" title={label}>{label} · {t(a.edition === "international" ? "国际版" : "国内版")}</span>

@@ -16,7 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import * as api from "@/lib/api";
-import { accountIdentity } from "@/lib/account-display";
+import { accountIdentity, displayName } from "@/lib/account-display";
 import { avatarTone } from "@/lib/avatar-tone";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -67,8 +67,8 @@ export function AccountInfoDialog({ open, onOpenChange, account, onSaved }: Prop
 
   // 闭包内收窄：函数参数在闭包里不被 TS 收窄，先取到局部常量。
   const accountId = current.id;
-  // 头部身份区展示官方字段（昵称 / 手机号 / 邮箱），不随本地显示偏好变化。
-  const name = current.nickname ?? current.uid ?? current.id ?? t("未命名账号");
+  // 头部身份区展示「备注 + 完整手机号」（本弹窗是私密编辑场景，不脱敏）。
+  const name = displayName(current, { maskPhone: false });
   const subtitle = current.phoneNumber ?? accountIdentity(current);
   const uid = current.uid;
 
