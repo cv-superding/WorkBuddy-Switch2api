@@ -1,5 +1,6 @@
 import { t } from "@/lib/i18n";
 import { creditFailureMessage } from "@/lib/credit-error";
+import { accountAccessNotice } from "@/lib/account-access";
 import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Gauge, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useState } from "react";
@@ -275,6 +276,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
   const name = displayName(account, { maskPhone: true });
   const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
+  const notice = accountAccessNotice(account);
+  const creditError = credit && !credit.ok ? creditFailureMessage(credit.error, account) : notice?.message;
   const avatarClass = avatarTone(name);
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
@@ -306,26 +309,15 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("签到活动未开放")}</Badge>
       )}
       {travelChip(travelStatus)}
-      {account.credentialsEncrypted ? (
+      {notice ? (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("客户端密文 · 仅可切换")}</Badge>
-          </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-80 whitespace-normal">
-            {t("该账号的凭据由 WorkBuddy 客户端加密存储；本工具不会也无法解密。它仍可原样写回用于切换，但查积分、签到、刷新和反代需要明文 token。若要恢复这些功能，请在本应用的账号管理页使用 OAuth 扫码添加重新授权；在官方客户端里重新登录仍可能只得到密文。")}
-          </TooltipContent>
-        </Tooltip>
-      ) : account.needsRelogin ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Badge variant="warning" className={chipClass}>
-              {account.sessionRevoked ? t("会话已被上游吊销") : t("需重新登录")}
+            <Badge variant={notice.kind === "encrypted" ? "secondary" : "warning"} className={chipClass} tabIndex={0}>
+              {notice.label}
             </Badge>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-72">
-            {account.sessionRevoked
-              ? t("上游已明确吊销该会话的 refresh token（12153 revoked），不是本地自然过期。重新扫码登录即可恢复；重登后请使用最新版本。")
-              : account.needsReloginReason || t("登录态已失效，需要重新扫码登录。")}
+          <TooltipContent side="top" className="max-w-80 whitespace-normal">
+            {notice.message}
           </TooltipContent>
         </Tooltip>
       ) : expired && <Badge variant="warning" className={chipClass}>{t("Token 已过期")}</Badge>}
@@ -389,11 +381,11 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                     <DropdownMenuSeparator />
                   </>
                 )}
-                <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
+                <DropdownMenuItem disabled={featuresDisabled || !onRefresh || !!notice} onSelect={() => onRefresh?.(account)}>
                   <RefreshCw />{t("刷新 Token")}
                 </DropdownMenuItem>
                 {checkinSupported && todayCheckedIn === false && (
-                  <DropdownMenuItem disabled={featuresDisabled || !onCheckin} onSelect={() => onCheckin?.(account)}>
+                  <DropdownMenuItem disabled={featuresDisabled || !onCheckin || account.credentialsEncrypted || account.sessionRevoked} onSelect={() => onCheckin?.(account)}>
                     <CircleCheck />{t("手动签到")}
                   </DropdownMenuItem>
                 )}
@@ -567,12 +559,12 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
       <section className={cn("flex min-w-0 flex-1 flex-col", compact ? "px-3.5 pb-3 pt-3" : "px-5 pb-4 pt-4")}>
         {creditLoading ? (
           <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t("积分查询中…")}</div>
-        ) : !credit ? (
+        ) : !credit && !notice ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
-        ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={creditFailureMessage(credit.error, account.needsRelogin || account.sessionRevoked)}>
+        ) : !credit?.ok || account.credentialsEncrypted ? (
+          <div className={cn("flex min-w-0 items-center gap-2 py-3 text-sm", notice?.kind === "encrypted" ? "text-muted-foreground" : "text-destructive")} title={creditError}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{creditFailureMessage(credit.error, account.needsRelogin || account.sessionRevoked)}</span>
+            <span className="min-w-0 truncate">{creditError}</span>
           </div>
         ) : (
           <>

@@ -41,6 +41,7 @@ import { SwitchAccountDialog } from "@/components/switch-account-dialog";
 import * as api from "@/lib/api";
 import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
 import { displayName } from "@/lib/account-display";
+import { refreshNotice } from "@/lib/account-access";
 import { currentAccountLabel, isWorkbuddyCurrent } from "@/lib/current-account";
 import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
@@ -499,11 +500,10 @@ export default function AccountsPage() {
     try {
       const res = await api.refreshAccountToken(a.id);
       const label = displayName(a);
-      if (res.needsRelogin) {
-        toast.error(t("Token 刷新失败"), { description: t("{p0}：需重新登录{p1}", { p0: (label), p1: (res.needsReloginReason ? `（${res.needsReloginReason}）` : "") }) });
-      } else {
-        toast.success(t("Token 已刷新"), { description: label });
-      }
+      const notice = refreshNotice(res);
+      toast[notice.level](notice.title, {
+        description: notice.message ? `${label} · ${notice.message}` : label,
+      });
       void fetchAll();
     } catch (e) {
       toast.error(t("Token 刷新失败"), { description: api.asError(e) });

@@ -244,6 +244,15 @@ fn num_or_null(v: Option<&Value>) -> Value {
     }
 }
 
+/// API 的刷新凭据被拒绝，但已绑定的桌面快照仍可用于切换。
+pub(crate) const API_INVALID_GRANT: &str = "api_invalid_grant";
+
+pub(crate) fn refresh_blocked(acc: &Value) -> bool {
+    acc["needs_relogin"] == true
+        || acc["session_revoked"] == true
+        || acc["refresh_failure"] == API_INVALID_GRANT
+}
+
 /// 账号的展示元数据（不泄露 token）。对照 server.py `account_meta`。
 ///
 /// ⚠️ 所有字段都必须经过 `str_or_null` / `num_or_null` 收敛，**不要**直接
@@ -273,6 +282,7 @@ pub fn account_meta(acc: &Value) -> Value {
         // 上游已明确吊销会话（12153 `refresh token revoked` / externalRevocation）——
         // 与「本地自然过期」区分开，前端据此给出不同的徽标与处理建议。
         "sessionRevoked": acc.get("session_revoked").and_then(|v| v.as_bool()) == Some(true),
+        "apiRefreshRejected": acc["refresh_failure"] == API_INVALID_GRANT,
         // 凭据为加密信封（只能切换客户端）。前端据此显示中性徽标，
         // 不与「需重新登录」混用 —— 前者是能力边界，后者才是故障。
         "credentialsEncrypted": (is_envelope(acc, "access_token") || is_envelope(acc, "refresh_token"))
@@ -433,10 +443,19 @@ pub(crate) fn retain_plaintext_credentials(account: &mut Value, saved: &Value) {
                 account[expiry] = saved.get(expiry).cloned().unwrap_or(Value::Null);
                 if token == "access_token" {
                     account["refreshedAt"] = saved.get("refreshedAt").cloned().unwrap_or(Value::Null);
-                } else if saved.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
-                    account["needs_relogin"] = json!(true);
-                    account["needs_relogin_reason"] = saved.get("needs_relogin_reason").cloned().unwrap_or(Value::Null);
                 }
+            }
+        }
+    }
+    // 采集密文或后台保存同一代凭据不能清除上游的拒绝。新授权的 RT 不继承旧结论。
+    if refresh_blocked(saved)
+        && !refresh_blocked(account)
+        && get_str(saved, "refresh_token").is_some()
+        && get_str(account, "refresh_token") == get_str(saved, "refresh_token")
+    {
+        for key in ["needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure"] {
+            if let Some(value) = saved.get(key) {
+                account[key] = value.clone();
             }
         }
     }
@@ -1304,6 +1323,7 @@ mod tests {
         let mut accounts = vec![json!({
             "id":"a","uid":"u","access_token":"old-a","refresh_token":"revoked-r",
             "needs_relogin":true,"needs_relogin_reason":"刷新失败(code=12153)",
+            "session_revoked":true,"refresh_failure":"revoked",
         })];
         let saved = upsert_collected_account(&mut accounts, json!({
             "uid":"u","access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1},
@@ -1311,6 +1331,33 @@ mod tests {
         assert_eq!(saved["refresh_token"], "revoked-r");
         assert_eq!(saved["needs_relogin"], true);
         assert_eq!(saved["needs_relogin_reason"], "刷新失败(code=12153)");
+        assert_eq!(account_meta(&saved)["sessionRevoked"], true);
+        assert_eq!(saved["refresh_failure"], "revoked");
+    }
+
+    #[test]
+    fn only_a_different_refresh_token_clears_a_known_refusal_on_collection() {
+        for failure in ["revoked", "api_invalid_grant"] {
+            let mut accounts = vec![json!({
+                "id":"a", "uid":"u", "access_token":"old-a", "refresh_token":"old-r",
+                "needs_relogin":failure == "revoked", "session_revoked":failure == "revoked",
+                "refresh_failure":failure,
+            })];
+            let incoming = json!({"uid":"u", "access_token":"a", "refresh_token":"old-r"});
+            let same = upsert_collected_account(&mut accounts, incoming.clone());
+            assert_eq!(same["refresh_failure"], failure);
+            assert_eq!(account_meta(&same)["apiRefreshRejected"], failure == "api_invalid_grant");
+            upsert_account_in(&mut accounts, &incoming);
+            assert_eq!(accounts[0]["refresh_failure"], failure);
+
+            let new = upsert_collected_account(&mut accounts, json!({
+                "uid":"u", "access_token":"new-a", "refresh_token":"new-r",
+            }));
+            assert!(new.get("refresh_failure").is_none());
+            for key in ["sessionRevoked", "needsRelogin", "apiRefreshRejected"] {
+                assert_eq!(account_meta(&new)[key], false);
+            }
+        }
     }
 
     #[test]

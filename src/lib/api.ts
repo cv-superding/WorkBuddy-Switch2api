@@ -2,6 +2,7 @@ import { t } from "@/lib/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountMeta,
+  AccountRefreshResult,
   AccountRecord,
   AppStatus,
   AutoRotateConfig,
@@ -849,7 +850,7 @@ export function getRotateLogs(): Promise<{ logs: RotateLog[] }> {
   return call("get_rotate_logs");
 }
 
-export function refreshAccountToken(accountId: string): Promise<AccountMeta> {
+export function refreshAccountToken(accountId: string): Promise<AccountRefreshResult> {
   return call("refresh_account_token", { accountId });
 }
 

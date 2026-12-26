@@ -110,6 +110,7 @@ function creditContextChanged(before: AccountMeta, after: AccountMeta) {
     before.createdAt !== after.createdAt || before.refreshedAt !== after.refreshedAt ||
     before.expiresAt !== after.expiresAt || before.refreshExpiresAt !== after.refreshExpiresAt ||
     !!before.credentialsEncrypted !== !!after.credentialsEncrypted ||
+    !!before.apiRefreshRejected !== !!after.apiRefreshRejected ||
     !!before.needsRelogin !== !!after.needsRelogin || !!before.sessionRevoked !== !!after.sessionRevoked;
 }
 

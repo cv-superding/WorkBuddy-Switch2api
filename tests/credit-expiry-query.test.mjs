@@ -169,6 +169,29 @@ test("401/未授权错误在 needsRelogin 时给出重新扫码提示，不展�
   assert.doesNotMatch(network.message, /https:/);
 });
 
+test("区分密文、API 拒绝和明确吊销，并保留仍然可用的积分结果", async () => {
+  const mod = await load();
+  const entries = [
+    { id: "encrypted", credentialsEncrypted: true },
+    { id: "revoked", credentialsEncrypted: true, needsRelogin: true, sessionRevoked: true },
+    { id: "api", apiRefreshRejected: true },
+    { id: "valid", apiRefreshRejected: true },
+  ];
+  const rows = mod.queryExpiringCredits(entries, {
+    encrypted: credit([resource()]),
+    revoked: { ok: false, error: "401 unauthorized" },
+    api: { ok: false, error: "401 unauthorized" },
+    valid: credit([resource()]),
+  }, cutoffFor(mod, "2026-12-26"));
+  const byId = Object.fromEntries(rows.map(row => [row.accountId, row]));
+  assert.match(byId.encrypted.message, /客户端密文/);
+  assert.equal(byId.encrypted.total, 0);
+  assert.match(byId.revoked.message, /吊销/);
+  assert.match(byId.api.message, /API.*桌面快照/);
+  assert.doesNotMatch(byId.api.message, /登录已失效|吊销/);
+  assert.equal(byId.valid.total, 57.28);
+});
+
 test("formatCreditAmount 保留小数，formatExpiryDateTime 非法值回退占位", async () => {
   const mod = await load();
   assert.equal(mod.formatCreditAmount(0.1), "0.1");

@@ -1,17 +1,12 @@
 import { t } from "@/lib/i18n";
 import { displayName, type DisplayableAccount } from "./account-display";
+import { accountAccessNotice, type AccountAccess } from "./account-access";
 import { creditFailureMessage } from "./credit-error";
 import { creditResourceName } from "./credit-package-names";
 import type { CreditExpiry } from "./types";
 
 /** 查询所需的账号最小字段；AccountMeta 可直接传入。 */
-export type CreditQueryAccount = DisplayableAccount & {
-  id: string;
-  /** 账号仅保存了客户端加密凭据（上游「单一凭据体系」下无工具侧明文）。 */
-  credentialsEncrypted?: boolean;
-  /** 客户端登录态已失效，需重新登录。 */
-  needsRelogin?: boolean;
-};
+export type CreditQueryAccount = DisplayableAccount & AccountAccess & { id: string };
 
 export interface ExpiringCreditPackage {
   key: string;
@@ -92,21 +87,16 @@ export function queryExpiringCredits(
     if (creditLoadingMap[id]) {
       return { ...base, status: "loading", message: t("正在查询积分…") };
     }
-    if (account.credentialsEncrypted) {
-      return {
-        ...base,
-        status: "error",
-        message: account.needsRelogin
-          ? t("登录已失效，请在本工具重新扫码登录")
-          : t("该账号仅保存客户端密文，无法查询积分；请在工具内扫码登录重新授权"),
-      };
+    const notice = accountAccessNotice(account);
+    if (notice && (account.credentialsEncrypted || !credit)) {
+      return { ...base, status: "error", message: notice.message };
     }
     if (!credit) return base;
     if (!credit.ok) {
       return {
         ...base,
         status: "error",
-        message: creditFailureMessage(credit.error, account.needsRelogin),
+        message: creditFailureMessage(credit.error, account),
       };
     }
     if (credit.unlimited) {

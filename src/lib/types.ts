@@ -28,6 +28,8 @@ export interface AccountMeta {
   needsReloginReason: string | null;
   /** 上游已明确吊销会话（12153 refresh token revoked），不是本地自然过期。 */
   sessionRevoked?: boolean;
+  /** API 刷新凭据已被拒绝，桌面快照仍独立保留。 */
+  apiRefreshRejected?: boolean;
   /** 凭据为加密信封（只能切换客户端）—— 中性能力边界，不是故障。 */
   credentialsEncrypted?: boolean;
   /** 账号分组："desktop"=桌面端 / "proxy"=反代API / 缺失=未分组 */
@@ -35,6 +37,11 @@ export interface AccountMeta {
   /** 客户端版本："domestic"=国内版（缺失时视为国内版）/ "international"=国际版 */
   edition?: string | null;
 }
+
+export type AccountRefreshResult = AccountMeta & {
+  /** 旧版宿主没有此字段，不能按成功处理。 */
+  refreshUpdated?: boolean;
+};
 
 /** 客户端版本的展示文案与进程名。 */
 export const EDITIONS = [

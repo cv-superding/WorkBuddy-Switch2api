@@ -8,7 +8,11 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use crate::modules::account::{build_auth_headers, desktop_credentials_for_switch, get_str, is_envelope, load_accounts, retain_plaintext_credentials, secret_value, sync_credentials_encrypted, upsert_account};
+use crate::modules::account::{
+    account_meta, build_auth_headers, desktop_credentials_for_switch, get_str, is_envelope,
+    load_accounts, refresh_blocked, retain_plaintext_credentials, secret_value,
+    sync_credentials_encrypted, upsert_account, API_INVALID_GRANT,
+};
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
@@ -217,16 +221,25 @@ enum RefreshAuthFailure {
 }
 
 fn classify_refresh_auth_failure(resp: &Value) -> Option<RefreshAuthFailure> {
-    let text = serde_json::to_string(resp)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if text.contains("refresh token revoked") || text.contains("externalrevocation") {
-        Some(RefreshAuthFailure::Revoked)
-    } else if text.contains("invalid_grant") {
-        Some(RefreshAuthFailure::InvalidGrant)
-    } else {
-        None
+    // 只检查错误字段，避免把 externalRevocation: false 或日志元数据当作吊销。
+    if resp["externalRevocation"] == true || resp["data"]["externalRevocation"] == true {
+        return Some(RefreshAuthFailure::Revoked);
     }
+    let mut failure = None;
+    for path in [
+        "/msg", "/message", "/error", "/error_description", "/error/message", "/error/msg",
+        "/error/code", "/data/msg", "/data/message", "/data/error", "/data/error_description",
+    ] {
+        let Some(text) = resp.pointer(path).and_then(Value::as_str) else { continue };
+        let text = text.to_ascii_lowercase();
+        if text.contains("refresh token revoked") || text.contains("externalrevocation") {
+            return Some(RefreshAuthFailure::Revoked);
+        }
+        if text.contains("invalid_grant") {
+            failure = Some(RefreshAuthFailure::InvalidGrant);
+        }
+    }
+    failure
 }
 
 /// 刷新响应是否**明确**说明 refresh token 已被上游吊销或拒绝。
@@ -241,7 +254,7 @@ fn explicit_revocation(resp: &Value) -> Option<&'static str> {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if text.contains("refresh token revoked") {
-                Some("12153 invalid_grant: refresh token revoked")
+                Some("refresh token revoked")
             } else {
                 Some("externalRevocation（会话被上游作废）")
             }
@@ -314,9 +327,7 @@ pub(crate) fn restore_stored_credentials(account: &Value) -> Value {
 }
 
 fn needs_refresh(account: &Value, cfg: &Value) -> bool {
-    if get_str(account, "refresh_token").is_none()
-        || account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
-    {
+    if get_str(account, "refresh_token").is_none() || refresh_blocked(account) {
         return false;
     }
     // 密文或缺失的 AT 不能因客户端给了未来 expiresAt 而跳过刷新。
@@ -366,10 +377,30 @@ fn is_active_client_account(account: &Value) -> bool {
     is_active_client_account_with(account, active.as_deref())
 }
 
+// 客户端接管、临时错误和退避都可能原样返回账号。只有确认更新才能报告成功。
+fn refresh_updated(before: &Value, after: &Value) -> bool {
+    !refresh_blocked(after)
+        && get_str(after, "access_token").is_some()
+        && (before["access_token"] != after["access_token"]
+            || before["refresh_token"] != after["refresh_token"]
+            || epoch_ms(after.get("refreshedAt")) > epoch_ms(before.get("refreshedAt")))
+}
+
+/// 桌面端和 WebUI 共用的手动刷新结果，只返回账号展示信息与本次更新标记。
+pub async fn refresh_account_meta(account: Value) -> Value {
+    let fresh = refresh_account_token(account.clone()).await;
+    let mut meta = account_meta(&fresh);
+    meta["refreshUpdated"] = json!(refresh_updated(&account, &fresh));
+    meta
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
+    if refresh_blocked(&account) {
+        return account;
+    }
     if is_active_client_account(&account) {
         eprintln!(
             "[refresh] 跳过 WorkBuddy 客户端当前登录的账号 uid={}（避免两边轮换同一个 refresh token）",
@@ -548,6 +579,7 @@ fn adopt_newer_client_credential(account: &Value, candidate: &ClientCredential) 
     map.insert("refreshedAt".to_string(), json!(now_ms()));
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
+    map.remove("refresh_failure");
     map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut updated);
     Some(updated)
@@ -776,9 +808,7 @@ where
                 .get("refresh_token")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !disk_rt.is_empty() && disk_rt == mine
-                && disk.get("needs_relogin").and_then(Value::as_bool) == Some(true)
-            {
+            if refresh_blocked(&disk) {
                 return disk;
             }
             let disk_at = get_str(&disk, "access_token");
@@ -822,7 +852,7 @@ where
     if defer(&account) {
         return account;
     }
-    if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+    if refresh_blocked(&account) {
         return account;
     }
     if let Some(reconciled) = reconcile(&account) {
@@ -939,17 +969,6 @@ where
         // A bare HTTP status (including 401) is not an explicit credential refusal.
         // Keep the existing account and back off unless the response body explicitly
         // identifies a revoked refresh token or invalid_grant.
-        if resp
-            .get("http_status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| {
-                (400..=499).contains(&status) && status != 401 && code == status as i64
-            })
-        {
-            note_transient_failure(&account, &rt, now_ms());
-            return account;
-        }
-
         // 先排除「我们手里的 RT 已经被别的链路换掉」这种情况：上游对重复提交的 RT
         // 会回 `revoked`，但新 RT 可能已经落盘了。此时判红标等于把好号写死。
         if !uid.is_empty() {
@@ -979,15 +998,12 @@ where
         };
         clear_refresh_backoff(&account);
         let kind = explicit_revocation(&resp).unwrap_or("explicit credential refusal");
-        // 桌面快照仍绑定时，invalid_grant 多半只是客户端已轮换同一 family：
-        // API 明文只是落后，不代表账号要重新登录（切号与客户端仍可用）。
-        // 不打红标，避免用户看到「切换后就需要重新登录」的假象。
+        // 只停用被拒绝的 API 刷新凭据，不根据 invalid_grant 推断桌面会话已吊销。
         if matches!(failure, RefreshAuthFailure::InvalidGrant)
             && desktop_credentials_for_switch(&account).is_some()
         {
-            eprintln!(
-                "[refresh] invalid_grant with a bound desktop snapshot; keeping account without relogin flag account={uid} code={code}"
-            );
+            account["refresh_failure"] = json!(API_INVALID_GRANT);
+            save(&account);
             return account;
         }
         account["needs_relogin"] = json!(true);
@@ -1066,6 +1082,7 @@ where
     let map = account.as_object_mut().unwrap();
     map.remove("needs_relogin");
     map.remove("needs_relogin_reason");
+    map.remove("refresh_failure");
     map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut account);
     remember_recent_refresh(&account, &rt, refreshed_at);
@@ -1090,7 +1107,7 @@ pub fn should_run_keepalive_on_day(last_day: &str, today: &str) -> bool {
 }
 
 fn should_keepalive(account: &Value, now: i64, keep_days: i64) -> bool {
-    if recently_refreshed(account, now) {
+    if refresh_blocked(account) || recently_refreshed(account, now) {
         return false;
     }
     let imported_at = account.get("importedAt").and_then(Value::as_i64);
@@ -1184,11 +1201,11 @@ pub async fn run_keepalive_cycle() -> Value {
             }));
             continue;
         }
-        let fresh = refresh_account_token(acc).await;
-        let failed = fresh.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true);
+        let fresh = refresh_account_token(acc.clone()).await;
+        let failed = refresh_blocked(&fresh);
         results.push(json!({
             "email": crate::modules::account::account_display_name(&fresh),
-            "status": if failed { "failed" } else { "ok" },
+            "status": if failed { "failed" } else if refresh_updated(&acc, &fresh) { "ok" } else { "unchanged" },
             "error": if failed {
                 fresh.get("needs_relogin_reason").and_then(|v| v.as_str()).map(|s| s.to_string())
             } else {
@@ -1345,12 +1362,13 @@ mod tests {
             "refresh_token": {"$wbEncrypted":1,"envelope":"synthetic"},
             "api_access_token": "api-a", "api_refresh_token": "api-r",
         });
+        let saved = std::cell::RefCell::new(None);
         let result = refresh_account_token_with_reconcile(
-            account,
+            account.clone(),
             || vec![disk.clone()],
-            |_: &Value| {},
+            |updated: &Value| *saved.borrow_mut() = Some(updated.clone()),
             |_: String, _: HashMap<String, String>| async {
-                json!({"code": 400, "error": "invalid_grant", "error_description": "refresh token is invalid"})
+                json!({"http_status": 400, "code": 400, "error": "invalid_grant", "error_description": "refresh token is invalid"})
             },
             |_: &Value, _: Option<&str>| {},
             |_: &Value| None,
@@ -1363,6 +1381,21 @@ mod tests {
             "桌面接管时的 invalid_grant 不应把账号标成需重新登录"
         );
         assert_eq!(get_str(&result, "access_token").as_deref(), Some("api-a"));
+        assert_eq!(result["refresh_failure"], "api_invalid_grant");
+        assert_eq!(result["desktop_credentials"], disk["desktop_credentials"]);
+        assert_eq!(saved.into_inner().as_ref(), Some(&result));
+        assert!(!needs_refresh(&result, &json!({})));
+        assert!(!should_keepalive(&result, now_ms(), 0));
+
+        // A caller queued before the refusal must consult the saved decision under the lock.
+        let waiting = refresh_account_token_with(
+            account,
+            || vec![result.clone()],
+            |_| panic!("a rejected generation must not be rewritten"),
+            |_, _| async { panic!("a rejected generation must not be submitted again") },
+            |_, _| panic!("must not sync"),
+        ).await;
+        assert_eq!(waiting, result);
     }
 
     #[tokio::test]
@@ -1937,6 +1970,15 @@ mod tests {
 
     #[test]
     fn explicit_auth_failures_distinguish_revocation_from_invalid_grant() {
+        assert_eq!(classify_refresh_auth_failure(&json!({
+            "externalRevocation": false, "requestId": "invalid_grant", "code": 12153
+        })), None);
+        assert_eq!(classify_refresh_auth_failure(&json!({
+            "externalRevocation": true, "error": "invalid_grant"
+        })), Some(RefreshAuthFailure::Revoked));
+        assert_eq!(classify_refresh_auth_failure(&json!({
+            "error": {"message": "refresh token revoked"}
+        })), Some(RefreshAuthFailure::Revoked));
         assert_eq!(
             classify_refresh_auth_failure(&json!({"msg": "refresh token revoked"})),
             Some(RefreshAuthFailure::Revoked)
@@ -1949,6 +1991,24 @@ mod tests {
             classify_refresh_auth_failure(&json!({"code": 12153, "msg": "Session doesn't have required client"})),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_reports_changes_without_returning_credentials() {
+        let initial = json!({
+            "access_token": "test-access", "refresh_token": "test-refresh", "refreshedAt": 123,
+        });
+        assert!(!refresh_updated(&initial, &initial));
+        let mut updated = initial.clone();
+        updated["refreshedAt"] = json!(124);
+        assert!(refresh_updated(&initial, &updated));
+        updated["refresh_failure"] = json!(API_INVALID_GRANT);
+        updated["desktop_credentials"] = json!({"access_token": "test-desktop"});
+        assert!(!refresh_updated(&initial, &updated));
+        let meta = refresh_account_meta(updated).await;
+        assert_eq!(meta["refreshUpdated"], false);
+        assert_eq!(meta["apiRefreshRejected"], true);
+        assert!(!meta.to_string().contains("test-"));
     }
 
     #[tokio::test]

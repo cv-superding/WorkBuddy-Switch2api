@@ -8,7 +8,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::modules::account::{account_display_name, build_auth_headers, get_str, is_envelope};
+use crate::modules::account::{account_display_name, build_auth_headers, get_str, is_envelope, refresh_blocked};
 use crate::modules::config::{http_request, load_checkin_config, now_ms, WORKBUDDY_API_ENDPOINT};
 use crate::modules::credit_usage;
 use crate::modules::refresh::{ensure_fresh_token, refresh_account_token, restore_stored_credentials};
@@ -332,8 +332,8 @@ fn is_success(response: &Value) -> bool {
 
 fn is_unauthorized(response: &Value) -> bool {
     let code = response_code(response).unwrap_or(-1);
-    // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
-    if code == 10085 {
+    // 对明确的策略拒绝不刷新、不重发，即使消息提到 token。
+    if matches!(code, 10085 | 11128 | 11140) {
         return false;
     }
     if code == 401 || code == 403 {
@@ -360,6 +360,17 @@ fn is_transport_error(response: &Value) -> bool {
             .is_some_and(|message| !message.trim().is_empty())
 }
 
+fn can_refresh(account: &Value) -> bool {
+    !refresh_blocked(account) && get_str(account, "refresh_token").is_some()
+}
+
+// 仅当实际换到可用的新访问凭据时才重发，跳过刷新或遭拒后不重复同一个请求。
+fn can_retry_with(before: &Value, after: &Value) -> bool {
+    !refresh_blocked(after)
+        && get_str(after, "access_token").is_some()
+        && get_str(after, "access_token") != get_str(before, "access_token")
+}
+
 /// 发起需要账号身份的 JSON POST 请求。
 ///
 /// 资源查询和官方用量查询必须共用这条链路：先按现有惰性策略保证 token
@@ -367,19 +378,14 @@ fn is_transport_error(response: &Value) -> bool {
 /// 不会把认证字段拼进返回值。
 pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
     let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
-    if is_unauthorized(&response)
-        && working_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !working_account
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = post_with_account(&working_account, url, body).await;
+    if is_unauthorized(&response) && can_refresh(&working_account) {
+        let refreshed = refresh_account_token(working_account.clone()).await;
+        if can_retry_with(&working_account, &refreshed) {
+            response = post_with_account(&refreshed, url, body).await;
+        }
     }
 
     response
@@ -535,11 +541,7 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
         };
     }
 
-    let can_refresh = working_account
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.trim().is_empty());
-    if !can_refresh || working_account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+    if !can_refresh(&working_account) {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -548,7 +550,12 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
             refresh_attempted: false,
         };
     }
-    let refreshed = refresh_account_token(working_account).await;
+    let refreshed = refresh_account_token(working_account.clone()).await;
+    if !can_retry_with(&working_account, &refreshed) {
+        return NewResourceResponses {
+            account: refreshed, summary, paid, free, refresh_attempted: true,
+        };
+    }
     let (summary, paid, free) = tokio::join!(
         retry_new_response_if_unauthorized(&refreshed, summary, &summary_url, summary_body),
         retry_new_response_if_unauthorized(&refreshed, paid, &paid_url, paid_body),
@@ -623,18 +630,13 @@ async fn get_with_account(account: &Value, url: &str) -> Value {
 
 async fn authenticated_get(account: &Value, url: &str) -> Value {
     let config = load_checkin_config();
-    let mut working = ensure_fresh_token(account.clone(), &config).await;
+    let working = ensure_fresh_token(account.clone(), &config).await;
     let mut response = get_with_account(&working, url).await;
-    if is_unauthorized(&response)
-        && working.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !working
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-    {
-        working = refresh_account_token(working).await;
-        response = get_with_account(&working, url).await;
+    if is_unauthorized(&response) && can_refresh(&working) {
+        let refreshed = refresh_account_token(working.clone()).await;
+        if can_retry_with(&working, &refreshed) {
+            response = get_with_account(&refreshed, url).await;
+        }
     }
     response
 }
@@ -953,21 +955,18 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 
     // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
     // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
-    let mut fallback_account = responses.account;
+    let fallback_account = responses.account;
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
     if is_unauthorized(&response)
         && !responses.refresh_attempted
-        && fallback_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !fallback_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
+        && can_refresh(&fallback_account)
     {
         // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
         // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
-        fallback_account = refresh_account_token(fallback_account).await;
-        response = fetch_legacy_user_resource(&fallback_account).await;
+        let refreshed = refresh_account_token(fallback_account.clone()).await;
+        if can_retry_with(&fallback_account, &refreshed) {
+            response = fetch_legacy_user_resource(&refreshed).await;
+        }
     }
     if is_success(&response) && has_resource_accounts(&response) {
         let resources = resource_accounts(&response)
@@ -987,6 +986,22 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_or_unchanged_credentials_never_retry_credit_queries() {
+        let previous = json!({"access_token":"old", "refresh_token":"rt"});
+        assert!(can_refresh(&previous));
+        assert!(!can_retry_with(&previous, &previous));
+        assert!(!can_retry_with(&previous, &json!({"access_token":null})));
+        let mut current = json!({"access_token":"new", "refresh_token":"rt"});
+        assert!(can_retry_with(&previous, &current));
+        current["refresh_failure"] = json!(crate::modules::account::API_INVALID_GRANT);
+        assert!(!can_refresh(&current));
+        assert!(!can_retry_with(&previous, &current));
+        for code in [11128, 11140] {
+            assert!(!is_unauthorized(&json!({"code":code, "msg":"token 401"})));
+        }
+    }
 
     #[test]
     fn parses_enterprise_usage_with_limit_and_unlimited() {
