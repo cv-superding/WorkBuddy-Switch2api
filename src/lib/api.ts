@@ -425,8 +425,8 @@ export function getStatus(): Promise<AppStatus> {
   return call("get_status");
 }
 
-export function getAccounts(): Promise<{ accounts: AccountMeta[] }> {
-  return call("get_accounts");
+export function getAccounts(fresh = false): Promise<{ accounts: AccountMeta[] }> {
+  return call("get_accounts", undefined, fresh);
 }
 
 export function getCodebuddyCliStatus(): Promise<CodeBuddyCliStatus> {

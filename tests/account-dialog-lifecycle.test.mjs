@@ -105,6 +105,22 @@ async function oauthSetup(t) {
   return { ...fixture, view, start, starts, polls, changes, reconciles: () => reconciles };
 }
 
+test("completed OAuth stops waiting and reports a failed account list reload", async (t) => {
+  const f = await oauthSetup(t);
+  const reloaded = [];
+  f.store.setState({ reconcileAccounts: async (ids) => { reloaded.push(ids); throw new Error("offline"); } });
+  const opening = f.start();
+  f.starts[0].resolve({ loginId: "login", verificationUri: "https://mock.invalid/login" }); await opening;
+  f.view.render();
+  f.polls[0].resolve({ done: true, result: account("renewed") }); await settle();
+  const message = text(f.view.render());
+  assert.doesNotMatch(message, /正在等待扫码/);
+  assert.match(message, /renewed/);
+  assert.match(message, /账号列表/);
+  assert.deepEqual(reloaded, [["renewed"]]);
+  assert.equal(f.timers.size, 0);
+});
+
 test("a closed domestic OAuth start cannot replace a reopened international session", async (t) => {
   const f = await oauthSetup(t);
   const old = f.start();

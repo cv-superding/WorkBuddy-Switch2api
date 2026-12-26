@@ -1,6 +1,7 @@
 import { t } from "@/lib/i18n";
 import { create } from "zustand";
 import * as api from "@/lib/api";
+import { isCreditAuthError } from "@/lib/credit-error";
 import type {
   AccountMeta,
   AppStatus,
@@ -86,7 +87,7 @@ interface AccountsState {
    * - 传 `edition`：只导该档位（账号页的「导入本机账号」按钮按当前标签页传）。
    */
   importLocal: (edition?: string) => Promise<AccountMeta>;
-  reconcileAccounts: () => Promise<void>;
+  reconcileAccounts: (renewedIds?: string[]) => Promise<void>;
 }
 
 function invalidateCredits(state: AccountsState, ids: string[]) {
@@ -201,19 +202,20 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     if (!imported.length) {
       throw new Error(t("未读到本机任一版本的登录信息（国内版 / 国际版都未登录或未安装）"));
     }
-    // 导入已写入，即使元数据相同或后续回读失败，也不能再复用旧积分。
-    const ids = imported.map((a) => a.id);
-    for (const id of ids) removedAccountIds.delete(id);
-    set(invalidateCredits(get(), ids));
-    await get().reconcileAccounts();
+    await get().reconcileAccounts(imported.map((a) => a.id));
     return imported[0];
   },
 
-  async reconcileAccounts() {
+  async reconcileAccounts(renewedIds = []) {
     const version = ++accountsLoadVersion;
     try {
       // OAuth 轮询是实时读，不会自动清除授权期间缓存的账号列表。
       api.invalidateApiCache?.();
+      // 本机导入或扫码已写入，元数据相同或列表回读失败时也不能复用旧积分。
+      if (renewedIds.length) {
+        for (const id of renewedIds) removedAccountIds.delete(id);
+        set(invalidateCredits(get(), renewedIds));
+      }
       const { accounts } = await api.getAccounts();
       if (version === accountsLoadVersion) set(accountSnapshot(get(), accounts));
     } catch (e) {
@@ -224,18 +226,46 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   },
 }));
 
+/** 惰性刷新可能刚写入拒绝标记。每批只回读一次，不根据 401 推断吊销或重发积分请求。 */
+async function syncCreditFailures(failed: Map<string, CreditExpiry>) {
+  const version = accountsLoadVersion;
+  const current = (s: AccountsState, a: AccountMeta) =>
+    failed.has(a.id) && failed.get(a.id) === s.creditMap[a.id] && !creditInflight.has(a.id) &&
+    !a.sessionRevoked && !a.needsRelogin && !a.credentialsEncrypted && !a.apiRefreshRejected;
+  const state = useAccountsStore.getState();
+  if (!state.accounts.some((a) => current(state, a))) return;
+  const result = await api.getAccounts(true).catch(() => null);
+  if (!Array.isArray(result?.accounts) || version !== accountsLoadVersion) return;
+  const byId = new Map(result.accounts.map((a) => [a.id, a]));
+  useAccountsStore.setState((s) => {
+    let changed = false;
+    const accounts = s.accounts.map((a) => {
+      const next = byId.get(a.id);
+      if (!next || !current(s, a) || a.uid !== next.uid ||
+          (a.edition ?? "domestic") !== (next.edition ?? "domestic")) return a;
+      const { sessionRevoked, needsRelogin, needsReloginReason, apiRefreshRejected } = next;
+      if (!sessionRevoked && !needsRelogin && !apiRefreshRejected) return a;
+      changed = true;
+      return { ...a, sessionRevoked, needsRelogin, needsReloginReason, apiRefreshRejected };
+    });
+    return changed ? { accounts } : s;
+  });
+}
+
 async function loadCredits(accountIds: string[], force: boolean, silent: boolean) {
   const ids = [...new Set(accountIds.filter((id) => id && !removedAccountIds.has(id)))];
   const state = useAccountsStore.getState();
   const needed = force ? ids : ids.filter((id) => state.creditMap[id] === undefined || creditInflight.has(id));
   if (needed.length === 0) return;
 
+  const failed = new Map<string, CreditExpiry>();
   const requests = needed.map((id) => {
     if (force && !silent) visibleCreditRefreshes.add(id);
     const existing = creditInflight.get(id);
     if (existing) return existing;
     const pending = fetchCreditExpiry(id).then((result) => {
       if (creditInflight.get(id) !== pending) return;
+      if (!result.ok && isCreditAuthError(result.error)) failed.set(id, result);
       // 先释放锁再通知订阅者，允许在收到失败结果时立即重试。
       creditInflight.delete(id);
       visibleCreditRefreshes.delete(id);
@@ -264,4 +294,5 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
     });
   }
   await Promise.all(requests);
+  if (failed.size) await syncCreditFailures(failed);
 }

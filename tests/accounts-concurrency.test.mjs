@@ -50,6 +50,48 @@ test("a credit result preserves newer metadata/status committed by reconcile", a
   assert.equal(f.store.getState().creditMap.a.total_used, 30);
 });
 
+test("credit auth failures recheck stored account flags once per batch without retrying credits", async (t) => {
+  const f = await setup(t);
+  const accounts = [account("a"), account("b"), account("c")];
+  f.store.setState({ accounts });
+  const pending = f.store.getState().ensureCredits(["a", "b", "c"]);
+  const joined = f.store.getState().ensureCredits(["a", "b"]);
+  f.credits[0].resolve({ ok: false, error: "HTTP 401" });
+  f.credits[1].resolve({ ok: false, error: "invalid_grant" });
+  f.credits[2].resolve({ ok: false, error: "network" });
+  await settle();
+  assert.equal(f.accounts.length, 1);
+  f.accounts[0].resolve({ accounts: [
+    { ...account("a", "old"), apiRefreshRejected: true },
+    { ...account("b"), needsRelogin: true, sessionRevoked: true },
+    { ...account("c"), apiRefreshRejected: true },
+  ] });
+  await Promise.all([pending, joined]);
+  const state = f.store.getState();
+  assert.equal(state.accounts[0].nickname, "a");
+  assert.equal(state.accounts[0].apiRefreshRejected, true);
+  assert.equal(state.accounts[1].sessionRevoked, true);
+  assert.equal(state.accounts[2].apiRefreshRejected, undefined);
+  await state.ensureCredits(["a", "b", "c"]);
+  assert.equal(f.credits.length, 3);
+  assert.equal(f.accounts.length, 1);
+});
+
+test("account status recheck cannot roll back a later authorization or invalidate its credits", async (t) => {
+  const f = await setup(t);
+  f.store.setState(snapshot("a"));
+  const pending = f.store.getState().refreshCredits(["a"]);
+  f.credits[0].resolve({ ok: false, error: "HTTP 401" }); await settle();
+  assert.equal(f.accounts.length, 1);
+  const renewed = f.store.getState().reconcileAccounts(["a"]);
+  f.accounts[1].resolve(snapshot("a", "renewed")); await renewed;
+  const current = f.store.getState().ensureCredits(["a"]);
+  f.credits[1].resolve(credit(5)); await current;
+  f.accounts[0].resolve({ accounts: [{ ...account("a"), apiRefreshRejected: true }] }); await pending;
+  assert.deepEqual(f.store.getState().accounts, snapshot("a", "renewed").accounts);
+  assert.deepEqual(f.store.getState().creditMap.a, credit(5));
+});
+
 test("overlapping forced credit refreshes share one per-account request", async (t) => {
   const f = await setup(t);
   const first = f.store.getState().refreshCredits(["a"]);
@@ -167,6 +209,18 @@ test("a full list invalidates only changed identities or credentials, not displa
     { ...account("d", "renamed"), note: "updated", group: "desktop" }] });
   await reload;
   assert.deepEqual(f.store.getState().creditMap, { d: credit() });
+});
+
+test("renewing an unchanged account drops only its old credits, even if reading the list fails", async (t) => {
+  const f = await setup(t);
+  f.store.setState({ accounts: [account("a"), account("b")], creditMap: { a: credit(8), b: credit(7) } });
+  const pending = f.store.getState().refreshCredits(["a"]);
+  const reloaded = f.store.getState().reconcileAccounts(["a"]);
+  f.accounts[0].reject(new Error("offline"));
+  await assert.rejects(reloaded, /offline/);
+  f.credits[0].resolve(credit(99)); await pending;
+  assertCreditCleared(f.store, "a");
+  assert.deepEqual(f.store.getState().creditMap, { b: credit(7) });
 });
 
 test("explicit same-id import invalidates pending credits even when metadata is unchanged", async (t) => {

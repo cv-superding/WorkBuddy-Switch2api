@@ -163,6 +163,20 @@ test("reconcile reads past an account list cached during authorization", async (
   assert.equal(store.getState().creditMap.a, undefined);
 });
 
+test("a 401 checks the latest stored rejection without returning the cached account list", async (t) => {
+  let reads = 0;
+  const store = await loadWithApi(t, async (command) => {
+    if (command === "get_status") return { running: false };
+    if (command === "get_accounts") return { accounts: [{ id: "a", apiRefreshRejected: ++reads > 1 }] };
+    if (command === "get_credit_expiry") return { ok: false, error: "HTTP 401" };
+    assert.fail(`unexpected command: ${command}`);
+  });
+  await store.getState().fetchAll();
+  await store.getState().ensureCredits(["a"]);
+  assert.equal(store.getState().accounts[0].apiRefreshRejected, true);
+  assert.equal(reads, 2);
+});
+
 test("an unserializable rejection cannot strand list or credit loading flags", async (t) => {
   const failure = {};
   failure.detail = failure;
