@@ -6,6 +6,7 @@
 //! - 客户端每次刷新后把当前账号的 token 写成信封；
 //! - 多轮切换 + 一次从认证文件采集；
 //! - 断言 A/B 顶层始终是明文，信封只存在于 `desktop_credentials`。
+//! - 桌面采集保留同一 API 凭据的拒绝状态，重新授权仅清除对应账号的旧状态。
 //!
 //! 若本机 WorkBuddy 正在运行，`switch` 会按设计拒绝执行；此时跳过而不是误报失败。
 
@@ -222,6 +223,41 @@ fn switching_out_never_overwrites_api_plaintext_with_client_envelope() {
     let a = find_by_uid(&accounts, A_UID);
     assert_plaintext(a, "stored Account A after collection");
     assert_snapshot_bound_to_api_pair(a, "stored Account A after collection");
+
+    // 模拟 A 的 API 刷新被拒绝，B 收到明确吊销。采集桌面信封不能抹掉任一结论。
+    account::update_accounts(|accounts| {
+        for row in accounts {
+            if row["id"] == A_ID {
+                row["refresh_failure"] = json!("api_invalid_grant");
+            } else if row["id"] == B_ID {
+                row["refresh_failure"] = json!("revoked");
+                row["needs_relogin"] = json!(true);
+                row["session_revoked"] = json!(true);
+            }
+        }
+        Ok(())
+    }).unwrap();
+    for (uid, name) in [(A_UID, "Account A"), (B_UID, "Account B")] {
+        write_json(&auth_path, &client_auth(uid, name, generation + 1, now));
+        let imported = auth_file::import_from_auth_file_for(Edition::Domestic).unwrap();
+        let saved = account::save_collected_account(imported).unwrap();
+        assert_snapshot_bound_to_api_pair(&saved, name);
+        let meta = account::account_meta(&saved);
+        assert_eq!(meta["apiRefreshRejected"], uid == A_UID);
+        assert_eq!(meta["needsRelogin"], uid == B_UID);
+        assert_eq!(meta["sessionRevoked"], uid == B_UID);
+        assert_eq!(meta["credentialsEncrypted"], false);
+    }
+
+    let mut reauthorized = plain_account(A_ID, A_UID, "Account A", now, now + 3_600_000);
+    reauthorized["access_token"] = json!("synthetic-reauthorized-access");
+    reauthorized["refresh_token"] = json!("synthetic-reauthorized-refresh");
+    account::save_collected_account(reauthorized).unwrap();
+    let stored = account::load_accounts();
+    let a = find_by_uid(&stored, A_UID);
+    assert_eq!(account::account_meta(a)["apiRefreshRejected"], false);
+    assert!(a.get("desktop_credentials").is_none());
+    assert_eq!(account::account_meta(find_by_uid(&stored, B_UID))["sessionRevoked"], true);
 
     std::env::remove_var("WB_SWITCH_HOME_OVERRIDE");
     let _ = fs::remove_dir_all(&home);
