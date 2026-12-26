@@ -408,6 +408,10 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         if let Some(created_at) = existing.get("createdAt").cloned() {
             collected["createdAt"] = created_at;
         }
+        // 去重时，拒绝记录可能与用于补齐明文的那一行不同。
+        for &index in &matching_indexes {
+            retain_refresh_refusal(&mut collected, &accounts[index]);
+        }
         retain_bound_desktop_credentials(&mut collected, existing);
         // 命中身份后补齐 id：老库里缺 id 的记录在这一步被收敛，
         // 之后每轮刷新都按 id 命中，不再新增副本。
@@ -447,19 +451,24 @@ pub(crate) fn retain_plaintext_credentials(account: &mut Value, saved: &Value) {
             }
         }
     }
-    // 采集密文或后台保存同一代凭据不能清除上游的拒绝。新授权的 RT 不继承旧结论。
-    if refresh_blocked(saved)
-        && !refresh_blocked(account)
-        && get_str(saved, "refresh_token").is_some()
-        && get_str(account, "refresh_token") == get_str(saved, "refresh_token")
+    retain_refresh_refusal(account, saved);
+    sync_credentials_encrypted(account);
+}
+
+// 只在已匹配的记录之间保留同一代 RT 的拒绝。明确吊销优先于普通拒绝。
+fn retain_refresh_refusal(account: &mut Value, saved: &Value) {
+    if !refresh_blocked(saved)
+        || (refresh_blocked(account) && saved["session_revoked"] != true)
+        || secret_value(saved, "refresh_token").is_none()
+        || secret_value(account, "refresh_token") != secret_value(saved, "refresh_token")
     {
-        for key in ["needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure"] {
-            if let Some(value) = saved.get(key) {
-                account[key] = value.clone();
-            }
+        return;
+    }
+    for key in ["needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure"] {
+        if let Some(value) = saved.get(key) {
+            account[key] = value.clone();
         }
     }
-    sync_credentials_encrypted(account);
 }
 
 /// 此标记表示只有密文、无法直接查询或刷新，不把仍有明文 RT 的记录标成“仅可切换”。
@@ -601,8 +610,19 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
 
     match id_index.or(uid_index) {
         Some(index) => {
+            // 后台旧请求晚于重新授权落盘时，不能用上一代的拒绝覆盖新 RT；
+            // 反过来，旧副本也不能冲掉新 RT 的拒绝。重新授权走 upsert_collected_account。
+            let saved = &accounts[index];
+            if (refresh_blocked(updated) || refresh_blocked(saved))
+                && secret_value(updated, "refresh_token") != secret_value(saved, "refresh_token")
+            {
+                return;
+            }
             let mut next = updated.clone();
-            retain_plaintext_credentials(&mut next, &accounts[index]);
+            retain_plaintext_credentials(&mut next, saved);
+            if get_str(&next, "uid").is_none() || get_str(saved, "uid").is_none() {
+                retain_refresh_refusal(&mut next, saved);
+            }
             retain_bound_desktop_credentials(&mut next, &accounts[index]);
             // 后台请求持有旧副本。保留本地最新编辑、分组清空操作和切换时间。
             if let Some(obj) = next.as_object_mut() {
@@ -1356,6 +1376,55 @@ mod tests {
             assert!(new.get("refresh_failure").is_none());
             for key in ["sessionRevoked", "needsRelogin", "apiRefreshRejected"] {
                 assert_eq!(account_meta(&new)[key], false);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_background_refusal_cannot_replace_new_authorization() {
+        let updated = json!({
+            "id":"local", "uid":"u", "access_token":"new-a", "refresh_token":"new-r",
+        });
+        let rejected = json!({
+            "id":"local", "uid":"u", "access_token":"old-a", "refresh_token":"old-r",
+            "refresh_failure":"api_invalid_grant",
+        });
+        let mut rows = vec![updated.clone()];
+        upsert_account_in(&mut rows, &rejected);
+        assert_eq!(rows[0], updated);
+        let mut rows = vec![rejected.clone()];
+        upsert_account_in(&mut rows, &updated);
+        assert_eq!(rows[0], rejected);
+    }
+
+    #[test]
+    fn recollection_does_not_lose_refusal_on_an_opaque_or_duplicate_record() {
+        for token in [json!({"$wbEncrypted":1,"envelope":"test"}), json!("rt")] {
+            let mut rows = vec![
+                json!({"id":"a", "uid":"u", "refresh_token":token, "session_revoked":true}),
+                json!({"id":"b", "uid":"u", "refresh_token":token, "refreshedAt":42}),
+            ];
+            let saved = upsert_collected_account(&mut rows, json!({"uid":"u", "refresh_token":token}));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(saved["session_revoked"], true);
+            assert!(refresh_blocked(&rows[0]));
+        }
+    }
+
+    #[test]
+    fn known_revocation_survives_a_weaker_verdict_and_uidless_background_save() {
+        for uid in [json!("u"), Value::Null] {
+            let mut rows = vec![json!({
+                "id":"local", "uid":uid, "refresh_token":"same-r", "session_revoked":true,
+                "needs_relogin":true, "needs_relogin_reason":"revoked", "refresh_failure":"revoked",
+            })];
+            for failure in [json!("api_invalid_grant"), Value::Null] {
+                let stale = json!({
+                    "id":"local", "uid":uid, "refresh_token":"same-r", "refresh_failure":failure,
+                });
+                upsert_account_in(&mut rows, &stale);
+                assert_eq!(rows[0]["session_revoked"], true);
+                assert_eq!(rows[0]["refresh_failure"], "revoked");
             }
         }
     }

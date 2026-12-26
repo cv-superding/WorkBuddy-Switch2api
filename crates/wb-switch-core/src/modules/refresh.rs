@@ -65,11 +65,10 @@ fn transient_backoff_ms(failures: u32) -> i64 {
 }
 
 fn refresh_identity(account: &Value) -> Option<String> {
-    let uid = get_str(account, "uid")?;
-    if uid.is_empty() {
-        return None;
-    }
-    Some(format!("{}:{uid}", edition_of(account).key()))
+    let edition = edition_of(account).key();
+    get_str(account, "uid")
+        .map(|uid| format!("{edition}:uid:{uid}"))
+        .or_else(|| get_str(account, "id").map(|id| format!("{edition}:id:{id}")))
 }
 
 fn refresh_backoff_active(account: &Value, refresh_token: &str, now: i64) -> bool {
@@ -208,7 +207,7 @@ fn is_edge_gateway_html_401(resp: &Value) -> bool {
     let text = serde_json::to_string(resp)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    (text.contains("<html") || text.contains("authorization required"))
+    text.contains("<html")
         && (text.contains("openresty")
             || text.contains("apisix")
             || text.contains("authorization required"))
@@ -775,19 +774,16 @@ where
 
     // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
     // 拿旧 RT 再提交一次正好命中上游的重用检测 —— 所以这里直接换成磁盘上的最新值。
+    let edition = edition_of(&account);
+    let stored_account = || {
+        load().into_iter().find(|row| {
+            edition_of(row) == edition
+                && get_str(row, if uid.is_empty() { "id" } else { "uid" }).as_deref()
+                    == Some(lock_identity.as_str())
+        })
+    };
     if !lock_identity.is_empty() {
-        let account_id = account.get("id").and_then(|v| v.as_str()).map(str::to_string);
-        if let Some(disk) = load()
-            .into_iter()
-            .find(|a| {
-                edition_of(a) == edition_of(&account)
-                    && if !uid.is_empty() {
-                        a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
-                    } else {
-                        account_id.is_some() && a.get("id").and_then(Value::as_str) == account_id.as_deref()
-                    }
-            })
-        {
+        if let Some(disk) = stored_account() {
             // A same-pair desktop rotation can arrive without changing the API pair.
             // Observe it under the credential lock before reconciliation or any request.
             if secret_value(&disk, "access_token") == secret_value(&account, "access_token")
@@ -964,28 +960,20 @@ where
         return account;
     }
 
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code != 0 && code != 200 {
-        // A bare HTTP status (including 401) is not an explicit credential refusal.
-        // Keep the existing account and back off unless the response body explicitly
-        // identifies a revoked refresh token or invalid_grant.
-        // 先排除「我们手里的 RT 已经被别的链路换掉」这种情况：上游对重复提交的 RT
-        // 会回 `revoked`，但新 RT 可能已经落盘了。此时判红标等于把好号写死。
-        if !uid.is_empty() {
-            if let Some(disk) = load()
-                .into_iter()
-                .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
-                && edition_of(a) == edition_of(&account))
+    // 扫码授权不依赖刷新锁。等待响应时，账号可能已换成新凭据，包括仅有本地 id 的账号。
+    if !lock_identity.is_empty() {
+        if let Some(disk) = stored_account() {
+            if refresh_blocked(&disk)
+                || secret_value(&disk, "refresh_token") != secret_value(&account, "refresh_token")
             {
-                let disk_rt = disk
-                    .get("refresh_token")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !disk_rt.is_empty() && disk_rt != rt {
-                    return disk;
-                }
+                return disk;
             }
         }
+    }
+    let status = resp.get("http_status").and_then(Value::as_i64);
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if status.is_some_and(|s| !(200..300).contains(&s)) || (code != 0 && code != 200) {
+        let code = if matches!(code, -1 | 0 | 200) { status.unwrap_or(code) } else { code };
         // Only an explicit credential refusal is terminal. Other business codes
         // are unknown outcomes and must not discard a still-usable access token or
         // turn a gateway/application error into a relogin verdict.
@@ -1695,6 +1683,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_http_status_cannot_commit_a_success_shaped_payload() {
+        for status in [400, 401] {
+            let account = json!({
+                "id": format!("http-error-{status}"), "edition":"international",
+                "access_token":"old", "refresh_token":"r",
+            });
+            let response = json!({
+                "http_status":status, "code":0, "data":{"accessToken":"not-accepted"},
+            });
+            let result = refresh_account_token_with(
+                account.clone(), Vec::new, |_| panic!("unexpected credential write"),
+                |_, _| std::future::ready(response.clone()), |_, _| panic!("unexpected sync"),
+            ).await;
+            assert_eq!(result["access_token"], "old");
+            assert!(!refresh_blocked(&result));
+            assert!(refresh_backoff_active(&result, "r", now_ms()));
+        }
+    }
+
+    #[tokio::test]
+    async fn uidless_account_reauthorized_while_request_is_in_flight_keeps_new_generation() {
+        let old = json!({"id":"reauth-id", "edition":"international", "refresh_token":"old"});
+        let new = json!({"id":"reauth-id", "edition":"international", "refresh_token":"new"});
+        let store = std::cell::RefCell::new(old.clone());
+        let result = refresh_account_token_with(
+            old, || vec![store.borrow().clone()], |_| panic!("must not replace reauthorization"),
+            |_, _| {
+                *store.borrow_mut() = new.clone();
+                std::future::ready(json!({"http_status":400, "error":"invalid_grant"}))
+            },
+            |_, _| panic!("unexpected sync"),
+        ).await;
+        assert_eq!(result, new);
+    }
+
+    #[tokio::test]
     async fn explicit_revocation_marks_session_revoked_with_clear_reason() {
         let account = json!({
             "id": "revoked",
@@ -1707,6 +1731,7 @@ mod tests {
             json!({
                 "code": 12153,
                 "http_status": 401,
+                "message": "Authorization required",
                 "msg": "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
             })
         };
