@@ -49,6 +49,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
     ["maintenance:utils", "export const cn = (...values) => values.filter(Boolean).join(' '); export const formatDate = (v) => String(v); export const formatDateTime = (v) => String(v);"],
     ["maintenance:i18n", `const labels = { 'settings.saved': '已保存', 'settings.checkin.saveConfig': '保存', 'settings.checkin.checkAll': '立即签到', 'settings.rotate.checkNow': '立即检查并切换', 'settings.update.saveProxy': '保存' }; export const t = (text, values = {}) => (labels[text] ?? text).replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all)); export const useLang = () => 'zh'; export const setLang = () => {}; export const LANGS = [];`],
     ["maintenance:theme", "export const getThemePreference = () => 'system'; export const setThemePreference = () => {}; export const subscribeTheme = () => () => {};"],
+    ["maintenance:display", "export const displayName = (a) => a.note || a.email || a.nickname || a.uid || a.id || ''; export const accountIdentity = (a) => a.email || a.uid || a.id || '';"],
     ["maintenance:update", "export const GITHUB_RELEASE_URL = 'https://example.test/releases'; export const GITHUB_REPOSITORY_URL = 'https://example.test'; export const openReleaseUrl = () => {};"],
     ["maintenance:store", `export const accountStore = { accounts: [], demoMode: false, switching: false, fetchAllCalls: 0, async fetchAll() { this.fetchAllCalls++; } }; export const useAccountsStore = Object.assign((selector) => selector(accountStore), { getState: () => accountStore });`],
   ]);
@@ -64,7 +65,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
         if (!/\/src\/pages\/(SettingsPage|CacheMovePage|UpdateGuardPage)\.tsx$/.test(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
-        const boundaries = { react: "react", sonner: "toast", "react-router-dom": "router", "@tauri-apps/api/event": "events", "@/lib/api": "api", "@/lib/utils": "utils", "@/lib/i18n": "i18n", "@/lib/theme": "theme", "@/lib/update": "update", "@/stores/accounts": "store" };
+        const boundaries = { react: "react", sonner: "toast", "react-router-dom": "router", "@tauri-apps/api/event": "events", "@/lib/api": "api", "@/lib/utils": "utils", "@/lib/i18n": "i18n", "@/lib/theme": "theme", "@/lib/update": "update", "@/lib/account-display": "display", "@/stores/accounts": "store" };
         for (const node of parsed.statements) {
           if (!ts.isImportDeclaration(node) || node.importClause?.isTypeOnly) continue;
           const specifier = node.moduleSpecifier.text;

@@ -36,17 +36,15 @@ fn events_path() -> std::path::PathBuf {
 
 fn parse_reset(text: &str) -> Option<i64> {
     let seg = text.trim_start();
-    if seg.len() < 19 {
+    // 先按字节检查 19 个 ASCII 位置再切片，避免非 ASCII 恢复时间落在多字节字符中间导致 panic。
+    let head = seg.as_bytes().get(..19)?;
+    if head[4] != b'-' || head[7] != b'-' || head[10] != b' ' || head[13] != b':' || head[16] != b':' {
         return None;
     }
-    let seg = &seg[..19];
-    let b = seg.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+    if !head.iter().all(|c| c.is_ascii_digit() || *c == b'-' || *c == b' ' || *c == b':') {
         return None;
     }
-    if !b.iter().all(|c| c.is_ascii_digit() || *c == b'-' || *c == b' ' || *c == b':') {
-        return None;
-    }
+    let seg = std::str::from_utf8(head).ok()?;
     let naive = NaiveDateTime::parse_from_str(seg, "%Y-%m-%d %H:%M:%S").ok()?;
     let tz = FixedOffset::east_opt(8 * 3600)?;
     tz.from_local_datetime(&naive).single().map(|dt| dt.timestamp_millis())
@@ -75,12 +73,15 @@ pub fn active_limits() -> Vec<RateLimitEntry> {
         .ok()
         .and_then(|s| serde_json::from_str::<State>(&s).ok())
         .unwrap_or_default();
+    // 状态被前端定期轮询；没有变化就不重写，避免每次轮询都落盘。
+    let mut dirty = false;
 
     if let Ok(meta) = std::fs::metadata(events_path()) {
         let len = meta.len();
         if len < state.offset {
             state.offset = 0;
             state.events.clear();
+            dirty = true;
         }
         if len > state.offset {
             if let Ok(file) = std::fs::File::open(events_path()) {
@@ -97,20 +98,57 @@ pub fn active_limits() -> Vec<RateLimitEntry> {
                                     state.events.retain(|e| e.model != entry.model);
                                     state.events.push(entry);
                                     state.last_event_at = now;
+                                    dirty = true;
                                 }
                             }
                             Err(_) => break,
                         }
                     }
-                    state.offset = reader.stream_position().unwrap_or(state.offset);
+                    let new_offset = reader.stream_position().unwrap_or(state.offset);
+                    if new_offset != state.offset {
+                        state.offset = new_offset;
+                        dirty = true;
+                    }
                 }
             }
         }
     }
 
+    let before = state.events.len();
     state.events.retain(|e| e.reset_at > now);
-    if let Ok(text) = serde_json::to_string_pretty(&state) {
-        let _ = std::fs::write(state_path(), text);
+    if state.events.len() != before {
+        dirty = true;
+    }
+    if dirty {
+        if let Ok(text) = serde_json::to_string_pretty(&state) {
+            let _ = config::atomic_write(&state_path(), &text);
+        }
     }
     state.events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_429_event_with_china_reset_time() {
+        let line = r#"{"model":"hy4-pro","last_assistant_message":"429 模型 hy4-pro 超出频率限制，将在 2026-12-26 10:30:00 重置，请稍后重试"}"#;
+        let entry = parse_line(line).expect("should parse the reset time");
+        assert_eq!(entry.model, "hy4-pro");
+        assert_eq!(entry.reset_at, 1_798_252_200_000i64);
+    }
+
+    #[test]
+    fn ignores_unrelated_or_malformed_events_without_panicking() {
+        for line in [
+            r#"{"model":"hy4-pro","last_assistant_message":"401 登录已失效"}"#,
+            r#"{"model":"hy4-pro","last_assistant_message":"429 模型 hy4-pro 超出频率限制，将在 未知时刻 重置"}"#,
+            r#"{"model":"hy4-pro","last_assistant_message":"429 模型 hy4-pro 超出频率限制，将在 二〇二六年十二月二十六日 重置"}"#,
+            r#"{"last_assistant_message":"429 模型 hy4-pro 超出频率限制，将在 2026-12-26 10:30:00 重置"}"#,
+            "not json",
+        ] {
+            assert!(parse_line(line).is_none(), "line: {line}");
+        }
+    }
 }
