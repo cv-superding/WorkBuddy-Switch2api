@@ -2475,6 +2475,13 @@ fn strip_env_injection(text: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+fn upstream_error_code(value: &Value) -> Option<&Value> {
+    ["/error/code", "/code", "/error/errorCode"]
+        .into_iter()
+        .filter_map(|path| value.pointer(path))
+        .find(|code| code.is_number() || code.is_string())
+}
+
 /// Convert provider-shaped error bodies into the OpenAI `error` envelope.
 /// WorkBuddy uses `code` + `msg` / `displayMsg`; compatible gateways may use
 /// `error.message` or `message`. Provider-only details are retained verbatim.
@@ -2519,13 +2526,7 @@ fn normalize_upstream_error(text: &str) -> Value {
         "type": "upstream_error",
         "provider_error": text,
     });
-    let code = parsed.as_ref().and_then(|value| {
-        value
-            .pointer("/error/code")
-            .or_else(|| value.get("code"))
-            .or_else(|| value.pointer("/error/errorCode"))
-    });
-    if let Some(code) = code.filter(|code| code.is_string() || code.is_number()) {
+    if let Some(code) = parsed.as_ref().and_then(upstream_error_code) {
         error["code"] = code.clone();
     }
     json!({ "error": error })
@@ -2535,13 +2536,14 @@ fn normalized_upstream_error_response(status: StatusCode, text: &str) -> Respons
     (status, Json(normalize_upstream_error(text))).into_response()
 }
 
-/// 上游失败体里是否带某个业务码（形如 `"code":11133` 或 `"code": 11133`）。
-///
-/// 🔴 不要直接 `text.contains("11128")`：`requestId` 是 32 位十六进制，
-/// 天然可能撞出 `11128` / `11133` 这样的子串 —— 那样会把正常失败误判成特定错误码。
-/// 锚在 `"code":` 上才可靠。
+/// 兼容字符串和数字业务码，避免把 requestId 或更长的数字前缀当成错误码。
 fn has_upstream_code(text: &str, code: &str) -> bool {
-    text.contains(&format!("\"code\":{code}")) || text.contains(&format!("\"code\": {code}"))
+    let Ok(body) = serde_json::from_str::<Value>(text) else { return false };
+    match upstream_error_code(&body) {
+        Some(Value::Number(n)) => n.as_u64().is_some_and(|n| Some(n) == code.parse().ok()),
+        Some(Value::String(s)) => s.trim() == code,
+        _ => false,
+    }
 }
 
 /// 上游「模型侧瞬时故障」——官方文档把 `11133` / `11134` / `14003` 都归为
@@ -2593,7 +2595,7 @@ fn upstream_request_id(text: &str) -> Option<String> {
 /// （国内版在同一条网络下 200 正常）——是**这个账号的对话能力被限制**。
 ///
 /// 🔴 与 `11128 request illegal` 的区别：两者 `msg` 相同，**只能靠 `code` 分辨**。
-/// 11128 改负载还有救；11140 改什么都没用，只能等或申诉。
+/// 两类拒绝都不自动重试。
 fn is_account_restricted(text: &str) -> bool {
     has_upstream_code(text, "11140")
 }
@@ -2633,11 +2635,11 @@ fn upstream_retry_disabled(incoming: &Value) -> bool {
 fn should_retry_account_error(
     status: StatusCode,
     retries_disabled: bool,
-    channel_block: bool,
+    policy_denied: bool,
     retry_count: usize,
 ) -> bool {
     !retries_disabled
-        && !channel_block
+        && !policy_denied
         && retry_count < MAX_ACCOUNT_RETRY
         && (status.as_u16() == 429 || status.is_server_error())
 }
@@ -2657,9 +2659,7 @@ fn channel_block_error_message(edition_label: &str, status: u16, retries_disable
 
 /// 上游 APISIX / openresty 边缘网关返回的 **HTML 401**。
 ///
-/// 与业务 JSON 401 不同：这是网关在会话被风控吊销后直接吐的
-/// `401 Authorization Required` 页面（`Server: APISIX` / `Powered by openresty`），
-/// 常常同时带 `WWW-Authenticate: ... Session has been revoked`。
+/// 网关 HTML 页面没有业务码，不能单凭它判断是否吊销。
 ///
 /// 处置原则（issue #11）：
 /// - **不把它当「token 过期」立刻判死** —— 页面里没有业务码，可能只是边缘节点抖动；
@@ -5376,13 +5376,15 @@ async fn chat_completions(
         let raw_status = r.status();
         let text = r.text().await.unwrap_or_default();
         let channel_block = is_channel_block(&text);
+        let restricted = is_account_restricted(&text);
+        let policy_denied = channel_block || restricted;
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         let is_rate = raw_status.as_u16() == 429;
-        if should_retry_account_error(raw_status, retries_disabled, channel_block, account_retry) {
+        if should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry) {
             account_retry += 1;
             if is_rate {
                 let cool = st.pool.mark_rate_limited(&uid, lease_edition);
@@ -5429,7 +5431,7 @@ async fn chat_completions(
         }
         // 🔴 模型侧瞬时故障（11133/11134/14003）：官方归类「模型侧状态」，
         // 重发即可能成功。**绝不能冷却账号** —— 见 is_transient_model_error。
-        if !channel_block
+        if !policy_denied
             && !retries_disabled
             && is_transient_model_error(&text)
             && model_retry < MAX_MODEL_RETRY
@@ -5464,7 +5466,7 @@ async fn chat_completions(
         // 替代之前那坨双层转义的原始 JSON。
         // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
         // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = if channel_block {
+        let rate_limited_until = if policy_denied {
             None
         } else {
             rate_limit_reset_ms(&text).or_else(|| {
@@ -5510,7 +5512,7 @@ async fn chat_completions(
         // 本次实际生效的风控冷却时长，声明在分支外供下面的错误文案复用
         // （递增序列 3h/6h/12h/24h，每次不同）。
         let mut restricted_cool = Duration::from_secs(0);
-        if raw_status.is_client_error() {
+        if raw_status.is_client_error() || restricted {
             // 🔴 11128 渠道校验**不能冷却账号**。
             //
             // 2026-10-17 实测（国际版 5 个号 + 国内版 3 个号，同 token 同 payload）：
@@ -5523,9 +5525,7 @@ async fn chat_completions(
             //   冻号不会让它变好，只会把本来能读接口的号也从池里摘掉：
             //   以前一次坏请求就能把 5 个国际版号全冻 120 秒，
             //   客户端随即收到「国际版的账号当前都不可用」，而这 5 个号其实一个都没坏。
-            let blocked = is_channel_block(&text);
             let transient = is_transient_model_error(&text);
-            let restricted = is_account_restricted(&text);
             let edge_401 = is_edge_gateway_html_401(raw_status, &text);
             if restricted {
                 // 🔴 风控限制：递增冷却 + 不再重试。用 120 秒冷却去等它，
@@ -5545,7 +5545,7 @@ async fn chat_completions(
                      **不冷却账号、不刷新 token**，交由后续请求/刷新判定 \
                      (model={model}, uid={uid})"
                 );
-            } else if blocked {
+            } else if channel_block {
                 eprintln!(
                     "[反代] 上游 chat 端点拒绝该请求（11128 渠道校验），**不冷却账号** \
                      —— 这是端点级策略拦截，账号本身有效 (model={model}, uid={uid})"
@@ -5571,22 +5571,12 @@ async fn chat_completions(
         // 渠道拒绝优先分类：它不是账号频率限制，即使上游状态码异常也不能冷却账号。
         let message = if channel_block {
             channel_block_error_message(edition_label, raw_status.as_u16(), retries_disabled)
-        } else if raw_status.as_u16() == 429 {
+        } else if raw_status.as_u16() == 429 && !restricted {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
             )
-        } else if is_edge_gateway_html_401(raw_status, &text) {
-            // 不要把这页 HTML 原样回给客户端：用户只会看到一坨 openresty 标签，
-            // 误以为是自己参数/账号的问题。把「是什么、怎么办」说清楚。
-            format!(
-                "上游网关拒绝了该会话（HTTP 401，APISIX/openresty 边缘页）。\n\
-                 这不是本地 token 过期，也不是参数写错 —— 通常是上游风控认为\
-                 「请求形态不像官方桌面端」，在首条请求放行后吊销了整个会话\
-                 （随后刷新会返回 12153 `refresh token revoked`）。\n\
-                 本版本已按官方桌面端形态出站（国内版 chat 走 www.workbuddy.cn + 精简头族），\
-                 请先直接重发一次；仍失败再到账号页重新扫码登录。\n\
-                 若重登后「只成功一条就 401」再次出现，请把本段连同上游 requestId 反馈给作者。"
-            )
+        } else if !restricted && is_edge_gateway_html_401(raw_status, &text) {
+            "上游网关返回 HTTP 401，暂时无法确认会话是否失效。请暂停自动请求，先在官方客户端核对登录状态。若账号页明确显示会话已吊销，请重新扫码授权。".to_string()
         } else if is_transient_model_error(&text) {
             // 官方文档对 11133/11134/14003 的处置建议就是「新开会话或切换模型重试」。
             // 我们已经退避重试过 {model_retry} 次，仍未恢复。
@@ -5597,40 +5587,22 @@ async fn chat_completions(
                  建议：① 换个模型再发（最有效）；② 新开一个会话；③ 稍等十几秒重试。\
                  当前会话若已连续失败，换模型往往立刻恢复。"
             )
-        } else if is_account_restricted(&text) {
-            // 结论要说得直白：这是账号被限制，不是我们发得不对，重发也没用。
-            // 恢复窗口与申诉渠道取自腾讯云开发者社区对 11140 的官方口径。
+        } else if restricted {
             let trace = upstream_request_id(&text)
-                .map(|id| format!("\nTrace ID：{id}   ← 申诉时务必附上，客服靠它定位具体请求"))
+                .map(|id| format!(" 提交工单时请附上 Trace ID {id}。"))
                 .unwrap_or_default();
             format!(
-                "账号「{account_name}」被{edition_label}上游**风控限制**了\
-                 （HTTP 403 / code 11140，上游原文：Your account has been restricted \
-                 due to unusual activity）。{trace}\n\
-                 判定依据：同一个 token 读模型清单仍返回 200（说明登录态有效、账号没被注销），\
-                 只有对话接口被拦——这是账号级的使用限制，不是网络、不是参数、也不是频率超限。\n\
-                 已把该账号冷却 {cooldown_h} 小时不再自动选用，到期会再试一次。\n\
-                 实证补充（2026-10-29 本机）：换出口 IP 仍然 403，说明限制绑的是**账号、不是 IP**；\
-                 且已有账号等待 **2 天** 仍未恢复 —— 所以别指望「等几小时就好」。\n\
-                 能做的只有申诉：客户端「设置 → 帮助与反馈」提交工单，或发邮件到 \
-                 workbuddy_ai@tencent.com，**标题和正文都要写上上面的 Trace ID**。\n\
-                 期间建议先用国内版入口（国内版账号目前正常）。",
+                "{edition_label}上游限制了账号「{account_name}」的访问（HTTP {status_code}，code 11140）。\
+                 已停止重试并暂停选用该账号 {cooldown_h} 小时。请通过官方客户端的帮助与反馈确认限制原因。{trace}",
+                status_code = raw_status.as_u16(),
                 cooldown_h = restricted_cool.as_secs() / 3600,
             )
         } else {
             return normalized_upstream_error_response(status, &text);
         };
-        return (
-            status,
-            Json(json!({
-                "error": {
-                    "message": message,
-                    "type": "upstream_error",
-                    "provider_error": text,
-                }
-            })),
-        )
-            .into_response();
+        let mut error = normalize_upstream_error(&text);
+        error["error"]["message"] = json!(message);
+        return (status, Json(error)).into_response();
     };
 
     if want_stream {
@@ -7360,6 +7332,13 @@ mod tests {
 
         // 只带码、或只带 msg 的变体也要认。
         assert!(is_channel_block(r#"{"code":11128}"#));
+        for body in [r#"{"code" : "11128"}"#, r#"{"error":{"code":  11128}}"#] {
+            assert!(is_channel_block(body));
+            assert!(!should_retry_account_error(StatusCode::BAD_GATEWAY, false, is_channel_block(body), 0));
+            assert_ne!(normalize_upstream_error(body)["error"]["code"], Value::Null);
+        }
+        assert!(!is_channel_block(r#"{"code":111280}"#));
+        assert!(!is_channel_block(r#"{"code":"11140","msg":"request illegal"}"#));
         assert!(is_channel_block("Illegal API invocation from an unapproved channel"));
 
         // 🔴 不能误伤：别的错误码（含恰好包含 11128 之外的数字串）都算普通失败。
