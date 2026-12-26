@@ -226,7 +226,7 @@ export default function AccountsPage() {
     void fetchAll();
   }, [fetchAll]);
 
-  // 定期刷新限流状态（模型频率超限 / 恢复时间）。
+  // 定期刷新免费额度恢复状态。
   useEffect(() => {
     const timer = window.setInterval(() => void refreshStatus(), 30_000);
     return () => window.clearInterval(timer);
