@@ -1,7 +1,7 @@
-//! 模型频率超限状态解析。
+//! 模型免费额度超限状态解析。
 //!
 //! 从 FinalStop hook 捕获的客户端 429 事件中解析「模型 + 恢复时间」，
-//! 增量扫描 `hook-events.jsonl` 并缓存到 `rate_limit_state.json`，供账号卡片展示限流角标。
+//! 增量扫描 `hook-events.jsonl` 并缓存到 `rate_limit_state.json`，供账号卡片展示免费额度角标。
 //! 只读本地日志，不解密凭据、不修改客户端。
 
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};

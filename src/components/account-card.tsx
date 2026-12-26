@@ -233,15 +233,15 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-/** 限流恢复倒计时文案。 */
+/** 免费额度恢复倒计时文案。 */
 function formatRateLimitReset(resetAt: number): string {
   const ms = resetAt - Date.now();
-  if (ms <= 0) return t("即将恢复");
+  if (ms <= 0) return t("即将恢复免费");
   const mins = Math.ceil(ms / 60000);
-  if (mins < 60) return t("{p0} 分钟后恢复", { p0: String(mins) });
+  if (mins < 60) return t("{p0} 分钟后恢复免费", { p0: String(mins) });
   const hours = Math.floor(mins / 60);
   const rest = mins % 60;
-  return rest ? t("{p0} 小时 {p1} 分钟后恢复", { p0: String(hours), p1: String(rest) }) : t("{p0} 小时后恢复", { p0: String(hours) });
+  return rest ? t("{p0} 小时 {p1} 分钟后恢复免费", { p0: String(hours), p1: String(rest) }) : t("{p0} 小时后恢复免费", { p0: String(hours) });
 }
 
 /** 恢复时刻的本地时分秒。 */
@@ -342,15 +342,15 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
       {workbuddyActive && rateLimits.length > 0 && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型频率超限")}>
+            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型免费额度已用完")}>
               <Gauge className="size-3.5" />
             </Badge>
           </TooltipTrigger>
           <TooltipContent side="top" className="max-w-72 space-y-1 whitespace-normal">
-            <div className="font-medium">{t("模型使用频率超限")}</div>
+            <div className="font-medium">{t("模型免费额度已用完，仍可使用（消耗积分）")}</div>
             {rateLimits.map((entry) => (
               <div key={entry.model} className="text-muted-foreground">
-                {entry.model} · {formatRateLimitReset(entry.resetAt)}（{formatResetClock(entry.resetAt)} 恢复）
+                {entry.model} · {formatRateLimitReset(entry.resetAt)}（{formatResetClock(entry.resetAt)}）
               </div>
             ))}
           </TooltipContent>
