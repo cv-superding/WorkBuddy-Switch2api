@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use crate::modules::account::{
     account_meta, build_auth_headers, desktop_credentials_for_switch, get_str, is_envelope,
-    load_accounts, refresh_blocked, retain_plaintext_credentials, secret_value,
-    sync_credentials_encrypted, upsert_account, API_INVALID_GRANT,
+    load_accounts, refresh_blocked, refresh_row_index, retain_plaintext_credentials,
+    same_api_credentials, save_refresh, secret_value, sync_credentials_encrypted, API_INVALID_GRANT,
 };
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
@@ -45,6 +45,7 @@ struct RecentRefresh {
     refresh_token: String,
     refreshed_at_ms: i64,
     account: Value,
+    pending_before: Option<Value>,
 }
 
 static REFRESH_BACKOFFS: OnceLock<StdMutex<HashMap<String, RefreshBackoff>>> = OnceLock::new();
@@ -132,7 +133,7 @@ fn clear_refresh_backoff(account: &Value) {
         .remove(&identity);
 }
 
-fn recent_refresh(account: &Value, refresh_token: &str, now: i64) -> Option<Value> {
+fn recent_refresh(account: &Value, refresh_token: &str, now: i64) -> Option<RecentRefresh> {
     let identity = refresh_identity(account)?;
     let states = RECENT_REFRESHES.get()?;
     let mut states = states.lock().unwrap_or_else(|error| error.into_inner());
@@ -145,13 +146,13 @@ fn recent_refresh(account: &Value, refresh_token: &str, now: i64) -> Option<Valu
         && recent.refreshed_at_ms >= input_refreshed_at
         && now.saturating_sub(recent.refreshed_at_ms) <= RECENT_REFRESH_TTL_MS
     {
-        return Some(recent.account.clone());
+        return Some(recent.clone());
     }
     states.remove(&identity);
     None
 }
 
-fn remember_recent_refresh(account: &Value, refresh_token: &str, refreshed_at_ms: i64) {
+fn remember_recent_refresh(account: &Value, refresh_token: &str, refreshed_at_ms: i64, pending_before: Option<Value>) {
     let Some(identity) = refresh_identity(account) else {
         return;
     };
@@ -172,6 +173,7 @@ fn remember_recent_refresh(account: &Value, refresh_token: &str, refreshed_at_ms
             refresh_token: refresh_token.to_string(),
             refreshed_at_ms,
             account: account.clone(),
+            pending_before,
         },
     );
 }
@@ -386,26 +388,30 @@ fn refresh_updated(before: &Value, after: &Value) -> bool {
 }
 
 /// 桌面端和 WebUI 共用的手动刷新结果，只返回账号展示信息与本次更新标记。
-pub async fn refresh_account_meta(account: Value) -> Value {
-    let fresh = refresh_account_token(account.clone()).await;
+pub async fn refresh_account_meta(account: Value) -> Result<Value, String> {
+    let fresh = try_refresh_account_token(account.clone()).await?;
     let mut meta = account_meta(&fresh);
     meta["refreshUpdated"] = json!(refresh_updated(&account, &fresh));
-    meta
+    Ok(meta)
 }
 
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(account: Value) -> Value {
+    try_refresh_account_token(account.clone()).await.unwrap_or(account)
+}
+
+async fn try_refresh_account_token(account: Value) -> Result<Value, String> {
     if refresh_blocked(&account) {
-        return account;
+        return Ok(account);
     }
     if is_active_client_account(&account) {
         eprintln!(
             "[refresh] 跳过 WorkBuddy 客户端当前登录的账号 uid={}（避免两边轮换同一个 refresh token）",
             get_str(&account, "uid").unwrap_or_default()
         );
-        return account;
+        return Ok(account);
     }
     let domestic = edition_of(&account) == crate::modules::edition::Edition::Domestic;
     let persisted_cn_ide_secret = if domestic {
@@ -420,12 +426,12 @@ pub async fn refresh_account_token(account: Value) -> Value {
             "[refresh] 跳过 CodeBuddy CN 本地会话账号 uid={}（避免轮换其 refresh token）",
             get_str(&account, "uid").unwrap_or_default()
         );
-        return account;
+        return Ok(account);
     }
     refresh_account_token_with_reconcile(
         account,
         load_accounts,
-        |account| { let _ = upsert_account(account); },
+        save_refresh,
         |url, headers| async move {
             http_request(&url, "POST", Some(json!({})), Some(&headers)).await
         },
@@ -633,7 +639,9 @@ where
     Response: std::future::Future<Output = Value>,
     Sync: Fn(&Value, Option<&str>),
 {
-    refresh_account_token_with_reconcile(account, load, save, request, sync, |_| None, |_| false).await
+    refresh_account_token_with_reconcile(
+        account, load, |_, next| { save(next); Ok(()) }, request, sync, |_| None, |_| false,
+    ).await.unwrap()
 }
 
 /// 组装刷新请求头：基础认证头 + 官方桌面端身份头。
@@ -736,10 +744,10 @@ async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Syn
     sync: Sync,
     reconcile: Reconcile,
     defer: Defer,
-) -> Value
+) -> Result<Value, String>
 where
     Load: Fn() -> Vec<Value>,
-    Save: Fn(&Value),
+    Save: Fn(&Value, &Value) -> Result<(), String>,
     Request: Fn(String, HashMap<String, String>) -> Response,
     Response: std::future::Future<Output = Value>,
     Sync: Fn(&Value, Option<&str>),
@@ -772,88 +780,28 @@ where
         Some(credential_lock(edition_of(&account), &lock_identity).lock_owned().await)
     };
 
-    // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
-    // 拿旧 RT 再提交一次正好命中上游的重用检测 —— 所以这里直接换成磁盘上的最新值。
-    let edition = edition_of(&account);
-    let stored_account = || {
-        load().into_iter().find(|row| {
-            edition_of(row) == edition
-                && get_str(row, if uid.is_empty() { "id" } else { "uid" }).as_deref()
-                    == Some(lock_identity.as_str())
-        })
+    // 同一 UID 可能有多条历史记录。只处理用户选中的那一条，删除后不能改用另一条。
+    let stored_account = |expected: &Value| -> Result<Value, String> {
+        let mut rows = load();
+        let index = refresh_row_index(&rows, expected)?;
+        Ok(rows.swap_remove(index))
     };
-    if !lock_identity.is_empty() {
-        if let Some(disk) = stored_account() {
-            // A same-pair desktop rotation can arrive without changing the API pair.
-            // Observe it under the credential lock before reconciliation or any request.
-            if secret_value(&disk, "access_token") == secret_value(&account, "access_token")
-                && secret_value(&disk, "refresh_token") == secret_value(&account, "refresh_token")
-            {
-                if let Some(snapshot) = disk.get("desktop_credentials") {
-                    account["desktop_credentials"] = snapshot.clone();
-                }
-            }
-            if desktop_generation_advanced(&disk) {
-                return disk;
-            }
-            let disk_rt = disk
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mine = account
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if refresh_blocked(&disk) {
-                return disk;
-            }
-            let disk_at = get_str(&disk, "access_token");
-            let mine_at = get_str(&account, "access_token");
-            let disk_has_fresh_at = disk_at.is_some()
-                && disk
-                    .get("expiresAt")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|expiry| expiry > now_ms())
-                && disk.get("needs_relogin").and_then(Value::as_bool) != Some(true);
-            if !disk_rt.is_empty() && disk_rt != mine {
-                // RT 已轮换：复用最新账号，或改用磁盘中的最新 RT 再尝试。
-                if disk_has_fresh_at {
-                    return disk;
-                }
-                account = disk;
-            } else if !disk_rt.is_empty() && disk_rt == mine && disk_has_fresh_at {
-                // 有些 refresh 响应省略 RT，或原样返回同一 RT。即使 RT 相同，
-                // 首个请求已经更新 AT 或 refreshedAt 时，等待者也必须复用该结果，
-                // 否则仍会把同一枚 RT 再提交一次并触发上游重用检测。
-                let disk_refreshed_at = disk
-                    .get("refreshedAt")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let mine_refreshed_at = account
-                    .get("refreshedAt")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if disk_at != mine_at || disk_refreshed_at > mine_refreshed_at {
-                    return disk;
-                }
-            }
-        }
+    let disk = stored_account(&account)?;
+    // 等锁期间刷新、重新授权或桌面快照更新后，直接复用最新状态，避免重复请求。
+    if refresh_blocked(&disk) || desktop_generation_advanced(&disk)
+        || !same_api_credentials(&disk, &account)
+        || epoch_ms(disk.get("refreshedAt")) > epoch_ms(account.get("refreshedAt"))
+    {
+        return Ok(disk);
     }
-
-    account = restore_plaintext_from(&account, &load());
-    if desktop_generation_advanced(&account) {
-        return account;
-    }
+    account = disk;
     // 等锁期间可能已切入客户端；以最新凭据重新检查归属，不轮换客户端正在使用的 RT。
     if defer(&account) {
-        return account;
-    }
-    if refresh_blocked(&account) {
-        return account;
+        return Ok(account);
     }
     if let Some(reconciled) = reconcile(&account) {
-        save(&reconciled);
-        return reconciled;
+        save(&account, &reconciled)?;
+        return Ok(reconciled);
     }
     let previous_access_token = account
         .get("access_token")
@@ -874,26 +822,35 @@ where
     // 该类账号的可用范围仅限于「切换账号」（密文原样写回，客户端自行解密）。
     if rt.trim().is_empty() && has_encrypted_credentials(&account) {
         sync_credentials_encrypted(&mut account);
-        return account;
+        return Ok(account);
     }
 
     if rt.is_empty() {
+        let before = account.clone();
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
-        save(&account);
-        return account;
+        save(&before, &account)?;
+        return Ok(account);
     }
 
-    // A successful rotation is kept briefly in memory as well as on disk. This
-    // covers a lagging/failed save callback without spending the same rotating
-    // refresh token a second time after the per-account lock is released.
+    // 写盘失败后短时间内只重试本地保存。仍用原请求的凭据核对，不能回滚扫码授权。
     if let Some(recent) = recent_refresh(&account, &rt, now_ms()) {
-        return recent;
+        if get_str(&account, "id") != get_str(&recent.account, "id") {
+            return Err("存在相同授权的其他账号记录，请重新加载账号列表。".to_string());
+        }
+        if let Some(before) = recent.pending_before {
+            save(&before, &recent.account)?;
+            remember_recent_refresh(&recent.account, &rt, recent.refreshed_at_ms, None);
+            if !refresh_blocked(&recent.account) {
+                sync(&recent.account, previous_access_token.as_deref());
+            }
+        }
+        return Ok(recent.account);
     }
     // Transient failures are bounded per token generation. The old access token
     // remains usable while the caller waits for the next retry window.
     if refresh_backoff_active(&account, &rt, now_ms()) {
-        return account;
+        return Ok(account);
     }
     // 按账号所属档位选端点：国际版必须打 www.workbuddy.ai，
     // 拿国内域名去刷新国际版 refresh token 会被 401（既有的「国际版刷新失败」）。
@@ -929,7 +886,7 @@ where
         && resp.get("code").and_then(Value::as_i64) == Some(-1)
     {
         note_transient_failure(&account, &rt, now_ms());
-        return account;
+        return Ok(account);
     }
 
     // HTTP errors are not automatically credential failures. `http_request` keeps the
@@ -943,7 +900,7 @@ where
         .is_some_and(|status| status == 429 || (500..=599).contains(&status))
     {
         note_transient_failure(&account, &rt, now_ms());
-        return account;
+        return Ok(account);
     }
 
     // 🔴 边缘网关 HTML 401：**不判死、不落盘**。
@@ -957,19 +914,20 @@ where
              暂不标记 needs_relogin，保留账号等待重试 account={uid}"
         );
         note_transient_failure(&account, &rt, now_ms());
-        return account;
+        return Ok(account);
     }
 
-    // 扫码授权不依赖刷新锁。等待响应时，账号可能已换成新凭据，包括仅有本地 id 的账号。
-    if !lock_identity.is_empty() {
-        if let Some(disk) = stored_account() {
-            if refresh_blocked(&disk)
-                || secret_value(&disk, "refresh_token") != secret_value(&account, "refresh_token")
-            {
-                return disk;
-            }
-        }
+    // 等待响应时可能已经重新扫码或删除账号，落盘时还会在同一账号库事务中复核。
+    let disk = stored_account(&account)?;
+    if refresh_blocked(&disk) || !same_api_credentials(&disk, &account) {
+        return Ok(disk);
     }
+    let before = account.clone();
+    let persist = |updated: &Value| {
+        save(&before, updated).inspect_err(|_| {
+            remember_recent_refresh(updated, &rt, now_ms(), Some(before.clone()));
+        })
+    };
     let status = resp.get("http_status").and_then(Value::as_i64);
     let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if status.is_some_and(|s| !(200..300).contains(&s)) || (code != 0 && code != 200) {
@@ -982,7 +940,7 @@ where
                 "[refresh] unknown non-success response; keeping current credentials account={uid} code={code}"
             );
             note_transient_failure(&account, &rt, now_ms());
-            return account;
+            return Ok(account);
         };
         clear_refresh_backoff(&account);
         let kind = explicit_revocation(&resp).unwrap_or("explicit credential refusal");
@@ -991,8 +949,8 @@ where
             && desktop_credentials_for_switch(&account).is_some()
         {
             account["refresh_failure"] = json!(API_INVALID_GRANT);
-            save(&account);
-            return account;
+            persist(&account)?;
+            return Ok(account);
         }
         account["needs_relogin"] = json!(true);
         match failure {
@@ -1012,8 +970,8 @@ where
                 ));
             }
         }
-        save(&account);
-        return account;
+        persist(&account)?;
+        return Ok(account);
     }
 
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
@@ -1029,7 +987,7 @@ where
             "[refresh] successful response omitted accessToken; keeping current credentials account={uid}"
         );
         note_transient_failure(&account, &rt, now_ms());
-        return account;
+        return Ok(account);
     };
 
     account["access_token"] = json!(new_at);
@@ -1073,11 +1031,11 @@ where
     map.remove("refresh_failure");
     map.insert("session_revoked".to_string(), json!(false));
     sync_credentials_encrypted(&mut account);
-    remember_recent_refresh(&account, &rt, refreshed_at);
-    save(&account);
+    persist(&account)?;
+    remember_recent_refresh(&account, &rt, refreshed_at, None);
     // 同步失败不阻断保活；生产入口负责 Windows CLI 配置同步。
     sync(&account, previous_access_token.as_deref());
-    account
+    Ok(account)
 }
 
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
@@ -1166,7 +1124,6 @@ pub async fn run_keepalive_cycle() -> Value {
         // 仅标记密文能力限制；本地快照不能证明旧的登录失败或吊销状态已恢复。
         if get_str(&acc, "refresh_token").is_none() && has_encrypted_credentials(&acc) {
             let healed = heal_encrypted_account(&mut acc);
-            let _ = upsert_account(&acc);
             results.push(json!({
                 "email": crate::modules::account::account_display_name(&acc),
                 "status": "encrypted",
@@ -1174,26 +1131,21 @@ pub async fn run_keepalive_cycle() -> Value {
             }));
             continue;
         }
-        if acc
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            acc["needs_relogin"] = json!(true);
-            acc["needs_relogin_reason"] = json!("缺少 refresh token，无法保活，需重新登录");
-            let _ = upsert_account(&acc);
-            results.push(json!({
-                "email": crate::modules::account::account_display_name(&acc),
-                "status": "missing_rt",
-            }));
-            continue;
-        }
-        let fresh = refresh_account_token(acc.clone()).await;
+        let fresh = match try_refresh_account_token(acc.clone()).await {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                results.push(json!({
+                    "email": crate::modules::account::account_display_name(&acc),
+                    "status": "failed", "error": error,
+                }));
+                continue;
+            }
+        };
         let failed = refresh_blocked(&fresh);
+        let missing_rt = failed && get_str(&fresh, "refresh_token").is_none();
         results.push(json!({
             "email": crate::modules::account::account_display_name(&fresh),
-            "status": if failed { "failed" } else if refresh_updated(&acc, &fresh) { "ok" } else { "unchanged" },
+            "status": if missing_rt { "missing_rt" } else if failed { "failed" } else if refresh_updated(&acc, &fresh) { "ok" } else { "unchanged" },
             "error": if failed {
                 fresh.get("needs_relogin_reason").and_then(|v| v.as_str()).map(|s| s.to_string())
             } else {
@@ -1282,12 +1234,12 @@ mod tests {
             });
             let result = refresh_account_token_with_reconcile(
                 stale, || vec![disk.clone()],
-                |_: &Value| panic!("bound snapshot must not persist a refresh verdict"),
+                |_, _| panic!("bound snapshot must not persist a refresh verdict"),
                 |_: String, _: HashMap<String, String>| async { panic!("must not submit the old API RT") },
                 |_: &Value, _: Option<&str>| panic!("must not sync API credentials"),
                 |_: &Value| panic!("must not reconcile desktop credentials into API pair"),
                 |_: &Value| false,
-            ).await;
+            ).await.unwrap();
             assert_eq!(result, disk);
             assert_eq!(get_str(&result, "access_token").as_deref(), Some("api-a"));
         }
@@ -1316,7 +1268,7 @@ mod tests {
         let result = refresh_account_token_with_reconcile(
             account,
             || vec![disk.clone()],
-            |_: &Value| {},
+            |_, _| Ok(()),
             move |_: String, _: HashMap<String, String>| {
                 calls_for_request.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1327,7 +1279,7 @@ mod tests {
             |_: &Value| None,
             |_: &Value| false,
         )
-        .await;
+        .await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1354,7 +1306,7 @@ mod tests {
         let result = refresh_account_token_with_reconcile(
             account.clone(),
             || vec![disk.clone()],
-            |updated: &Value| *saved.borrow_mut() = Some(updated.clone()),
+            |_, updated| { *saved.borrow_mut() = Some(updated.clone()); Ok(()) },
             |_: String, _: HashMap<String, String>| async {
                 json!({"http_status": 400, "code": 400, "error": "invalid_grant", "error_description": "refresh token is invalid"})
             },
@@ -1362,7 +1314,7 @@ mod tests {
             |_: &Value| None,
             |_: &Value| false,
         )
-        .await;
+        .await.unwrap();
         assert_ne!(
             result.get("needs_relogin").and_then(Value::as_bool),
             Some(true),
@@ -1582,8 +1534,8 @@ mod tests {
                 }
             };
             let result = refresh_account_token_with(
-                account,
-                Vec::new,
+                account.clone(),
+                || vec![account.clone()],
                 |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
                 request,
                 |_: &Value, _: Option<&str>| {
@@ -1630,8 +1582,8 @@ mod tests {
             })
         };
         let result = refresh_account_token_with(
-            account,
-            Vec::new,
+            account.clone(),
+            || vec![account.clone()],
             |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
             request,
             |_: &Value, _: Option<&str>| panic!("边缘 401 不能触发成功同步"),
@@ -1668,7 +1620,7 @@ mod tests {
         for _ in 0..2 {
             let result = refresh_account_token_with(
                 account.clone(),
-                Vec::new,
+                || vec![account.clone()],
                 |_: &Value| panic!("bare HTTP 401 must not persist a relogin flag"),
                 &request,
                 |_: &Value, _: Option<&str>| panic!("bare HTTP 401 is not success"),
@@ -1693,7 +1645,7 @@ mod tests {
                 "http_status":status, "code":0, "data":{"accessToken":"not-accepted"},
             });
             let result = refresh_account_token_with(
-                account.clone(), Vec::new, |_| panic!("unexpected credential write"),
+                account.clone(), || vec![account.clone()], |_| panic!("unexpected credential write"),
                 |_, _| std::future::ready(response.clone()), |_, _| panic!("unexpected sync"),
             ).await;
             assert_eq!(result["access_token"], "old");
@@ -1736,8 +1688,8 @@ mod tests {
             })
         };
         let result = refresh_account_token_with(
-            account,
-            Vec::new,
+            account.clone(),
+            || vec![account.clone()],
             |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
             request,
             |_: &Value, _: Option<&str>| panic!("吊销不能触发成功同步"),
@@ -1847,8 +1799,8 @@ mod tests {
             async { json!({"code": -1, "message": "connection reset"}) }
         };
         let result = refresh_account_token_with(
-            account,
-            Vec::new,
+            account.clone(),
+            || vec![account.clone()],
             |_: &Value| {},
             request,
             |_: &Value, _: Option<&str>| {},
@@ -1894,15 +1846,15 @@ mod tests {
 
             let first = refresh_account_token_with(
                 account.clone(),
-                Vec::new,
+                || vec![account.clone()],
                 |_: &Value| {},
                 &request,
                 |_: &Value, _: Option<&str>| {},
             )
             .await;
             let second = refresh_account_token_with(
-                account,
-                Vec::new,
+                account.clone(),
+                || vec![account.clone()],
                 |_: &Value| {},
                 &request,
                 |_: &Value, _: Option<&str>| {},
@@ -1944,6 +1896,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_uid_does_not_select_a_different_row_or_revive_a_deleted_one() {
+        let target = json!({
+            "uid":"test-duplicate", "edition":"international", "id":"selected",
+            "access_token":"a", "refresh_token":"r",
+        });
+        let mut other = target.clone();
+        other["id"] = json!("other");
+        other["session_revoked"] = json!(true);
+        for rows in [vec![other.clone()], vec![], vec![target.clone(), target.clone()]] {
+            let result = refresh_account_token_with_reconcile(
+                target.clone(), || rows.clone(), |_, _| panic!("no save"),
+                |_, _| async { panic!("no request") }, |_, _| panic!("no sync"),
+                |_| None, |_| false,
+            ).await;
+            assert!(result.is_err());
+        }
+        let result = refresh_account_token_with_reconcile(
+            target.clone(), || vec![other.clone(), target.clone()], |_, _| panic!("no save"),
+            |_, _| async { panic!("no request") }, |_, _| panic!("no sync"),
+            |_| None, |_| true,
+        ).await.unwrap();
+        assert_eq!(result, target);
+    }
+
+    #[tokio::test]
+    async fn failed_save_cache_never_crosses_local_ids() {
+        let original = json!({
+            "uid":"test-cache-duplicate", "edition":"international", "id":"first",
+            "access_token":"a", "refresh_token":"r",
+        });
+        let mut other = original.clone();
+        other["id"] = json!("second");
+        let mut updated = original.clone();
+        updated["access_token"] = json!("new");
+        remember_recent_refresh(&updated, "r", now_ms(), Some(original.clone()));
+        let result = refresh_account_token_with_reconcile(
+            other.clone(), || vec![original.clone(), other.clone()], |_, _| panic!("no save"),
+            |_, _| async { panic!("no request") }, |_, _| panic!("no sync"),
+            |_| None, |_| false,
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(recent_refresh(&original, "r", now_ms()).unwrap().account, updated);
+    }
+
+    #[tokio::test]
+    async fn failed_save_does_not_report_success_or_sync_and_waiters_only_retry_local_save() {
+        for denied in [false, true] {
+            let original = json!({
+                "id":format!("save-error-{denied}"), "edition":"international",
+                "access_token":"test-access", "refresh_token":"test-refresh",
+            });
+            let calls = std::cell::Cell::new(0);
+            let syncs = std::cell::Cell::new(0);
+            for fail_write in [true, true, false] {
+                let result = refresh_account_token_with_reconcile(
+                    original.clone(), || vec![original.clone()],
+                    |before, after| {
+                        assert!(same_api_credentials(before, &original));
+                        assert_eq!(before["id"], original["id"]);
+                        assert_eq!(refresh_blocked(after), denied);
+                        if fail_write { Err("write failed".to_string()) } else { Ok(()) }
+                    },
+                    |_, _| {
+                        calls.set(calls.get() + 1);
+                        std::future::ready(if denied {
+                            json!({"http_status":400, "error":"invalid_grant"})
+                        } else {
+                            json!({"code":0,"data":{"accessToken":"new-access","refreshToken":"new-refresh"}})
+                        })
+                    },
+                    |_, _| syncs.set(syncs.get() + 1), |_| None, |_| false,
+                ).await;
+                if fail_write {
+                    assert_eq!(result.unwrap_err(), "write failed");
+                    assert_eq!(syncs.get(), 0);
+                } else {
+                    let saved = result.unwrap();
+                    assert_eq!(refresh_updated(&original, &saved), !denied);
+                    assert_eq!(syncs.get(), if denied { 0 } else { 1 });
+                }
+                assert_eq!(calls.get(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn successful_refresh_is_single_flight_when_disk_save_lags() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1972,14 +2010,14 @@ mod tests {
         let (first, second) = tokio::join!(
             refresh_account_token_with(
                 account.clone(),
-                Vec::new,
+                || vec![account.clone()],
                 |_: &Value| {},
                 &request,
                 |_: &Value, _: Option<&str>| {},
             ),
             refresh_account_token_with(
-                account,
-                Vec::new,
+                account.clone(),
+                || vec![account.clone()],
                 |_: &Value| {},
                 &request,
                 |_: &Value, _: Option<&str>| {},
@@ -2030,7 +2068,7 @@ mod tests {
         updated["refresh_failure"] = json!(API_INVALID_GRANT);
         updated["desktop_credentials"] = json!({"access_token": "test-desktop"});
         assert!(!refresh_updated(&initial, &updated));
-        let meta = refresh_account_meta(updated).await;
+        let meta = refresh_account_meta(updated).await.unwrap();
         assert_eq!(meta["refreshUpdated"], false);
         assert_eq!(meta["apiRefreshRejected"], true);
         assert!(!meta.to_string().contains("test-"));
@@ -2060,7 +2098,7 @@ mod tests {
             for _ in 0..2 {
                 let result = refresh_account_token_with(
                     account.clone(),
-                    Vec::new,
+                    || vec![account.clone()],
                     |account: &Value| *saved.lock().unwrap() = Some(account.clone()),
                     &request,
                     |_: &Value, _: Option<&str>| panic!("unknown failure cannot trigger success sync"),
@@ -2079,7 +2117,7 @@ mod tests {
         let account = json!({"id":"failed-test","uid":"failed-refresh-user","access_token":{"$wbEncrypted":1},"refresh_token":"rejected-refresh"});
         let saved = StdMutex::new(None::<Value>);
         let result = refresh_account_token_with(
-            account, Vec::new,
+            account.clone(), || vec![account.clone()],
             |account: &Value| { *saved.lock().unwrap() = Some(account.clone()); },
             |_: String, _: HashMap<String, String>| async {
                 json!({
@@ -2313,7 +2351,7 @@ mod tests {
         let refresh = refresh_account_token_with_reconcile(
             initial.clone(),
             || vec![initial.clone()],
-            |_| panic!("deferred refresh must not mutate the store"),
+            |_, _| panic!("deferred refresh must not mutate the store"),
             |_, _| {
                 requests.set(requests.get() + 1);
                 async { json!({"error": "mock network unavailable"}) }
@@ -2326,7 +2364,7 @@ mod tests {
         assert!(futures::poll!(refresh.as_mut()).is_pending());
         active.set(true);
         drop(switching);
-        let result = refresh.await;
+        let result = refresh.await.unwrap();
         assert_eq!(requests.get(), 0, "refresh must recheck ownership after waiting for switch");
         assert_eq!(result, initial);
     }
@@ -2352,7 +2390,10 @@ mod tests {
         });
         let store = StdMutex::new(vec![initial.clone()]);
         let load = || store.lock().unwrap().clone();
-        let save = |account: &Value| store.lock().unwrap()[0] = account.clone();
+        let save = |_: &Value, account: &Value| {
+            store.lock().unwrap()[0] = account.clone();
+            Ok(())
+        };
         let result = refresh_account_token_with_reconcile(
             initial,
             load,
@@ -2364,7 +2405,7 @@ mod tests {
             |_: &Value| Some(reconciled.clone()),
             |_| false,
         )
-        .await;
+        .await.unwrap();
         assert_eq!(result["access_token"], "client-access");
         assert_eq!(result["refresh_token"], "client-refresh");
         assert_eq!(store.lock().unwrap()[0]["access_token"], "client-access");

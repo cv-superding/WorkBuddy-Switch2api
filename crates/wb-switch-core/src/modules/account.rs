@@ -495,6 +495,75 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
+/// 后台操作完成时，在同一次账号库事务中核对原记录并只修改相关字段。
+/// 账号已删除、重新授权或被明确拒绝时，旧请求不得恢复旧凭据。
+pub(crate) fn update_current_account(
+    before: &Value,
+    update: impl FnOnce(&mut Value),
+) -> Result<(), String> {
+    update_accounts(|accounts| {
+        let current = current_account_mut(accounts, before)?;
+        update(current);
+        Ok(())
+    })
+    .map_err(|_| "账号已变更或账号库写入失败，请重新加载账号列表并检查存储权限。".to_string())
+}
+
+/// 旧版无 ID 的记录只允许按同版本唯一 UID 定位。有 ID 时不能回退到另一个同 UID 账号。
+pub(crate) fn refresh_row_index(accounts: &[Value], before: &Value) -> Result<usize, String> {
+    use crate::modules::edition::edition_of;
+    let id = get_str(before, "id");
+    let uid = get_str(before, "uid");
+    if id.is_none() && uid.is_none() {
+        return Err("缺少账号身份".to_string());
+    }
+    let mut matches = accounts.iter().enumerate().filter(|(_, row)| {
+        edition_of(row) == edition_of(before) && get_str(row, "uid") == uid
+            && (id.is_none() || get_str(row, "id") == id)
+    });
+    let (index, _) = matches.next().ok_or("账号不存在或账号库读取失败，请重新加载账号列表。")?;
+    if matches.next().is_some() {
+        return Err("账号记录重复，请核对账号库。".to_string());
+    }
+    Ok(index)
+}
+
+pub(crate) fn same_api_credentials(a: &Value, b: &Value) -> bool {
+    ["access_token", "refresh_token"].iter().all(|key| secret_value(a, key) == secret_value(b, key))
+}
+
+fn current_account_mut<'a>(accounts: &'a mut [Value], before: &Value) -> Result<&'a mut Value, String> {
+    let index = refresh_row_index(accounts, before)?;
+    let row = &mut accounts[index];
+    if refresh_blocked(row) || !same_api_credentials(row, before) {
+        return Err("账号状态已变化".to_string());
+    }
+    Ok(row)
+}
+
+pub(crate) fn save_refresh(before: &Value, after: &Value) -> Result<(), String> {
+    update_current_account(before, |current| apply_refresh(current, after))
+}
+
+fn apply_refresh(current: &mut Value, after: &Value) {
+    let row = current.as_object_mut().expect("account transaction validates rows");
+    for key in [
+        "access_token", "refresh_token", "expiresAt", "refreshExpiresAt", "refreshedAt",
+        "needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure",
+    ] {
+        if let Some(value) = after.get(key) {
+            row.insert(key.to_string(), value.clone());
+        } else {
+            row.remove(key);
+        }
+    }
+    if current.get("desktop_credentials").is_some_and(|s| !desktop_snapshot_matches(current, s)) {
+        current.as_object_mut().unwrap().remove("desktop_credentials");
+    }
+    ensure_account_id(current);
+    sync_credentials_encrypted(current);
+}
+
 /// Save an opaque desktop snapshot without replacing the independently authorized API pair.
 /// The binding is checked against the current store inside the account transaction.
 pub(crate) fn persist_client_credentials(updated: &Value) -> Result<Value, String> {
@@ -1378,6 +1447,47 @@ mod tests {
                 assert_eq!(account_meta(&new)[key], false);
             }
         }
+    }
+
+    #[test]
+    fn background_refresh_rechecks_identity_and_both_credentials_inside_transaction() {
+        let old = json!({"id":"local", "uid":"same", "access_token":"a", "refresh_token":"r"});
+        for change in [
+            json!({"id":"replacement"}), json!({"uid":"other"}), json!({"edition":"international"}),
+            json!({"access_token":"new"}), json!({"refresh_token":"new"}),
+            json!({"session_revoked":true}), json!({"refresh_failure":API_INVALID_GRANT}),
+        ] {
+            let mut current = old.clone();
+            current.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(current_account_mut(&mut [current], &old).is_err());
+        }
+        assert!(current_account_mut(&mut [], &old).is_err());
+        assert!(current_account_mut(&mut [old.clone(), old.clone()], &old).is_err());
+    }
+
+    #[test]
+    fn refresh_updates_only_auth_fields_and_invalidates_a_superseded_snapshot() {
+        let old = json!({"id":"local", "uid":"u", "access_token":"a", "refresh_token":"r"});
+        let mut current = old.clone();
+        current["note"] = json!("edited");
+        current["enterpriseId"] = json!("company");
+        current["desktop_credentials"] = json!({
+            "uid":"u", "edition":"domestic", "access_token":"desktop",
+            "api_access_token":"a", "api_refresh_token":"r",
+        });
+        let mut rows = vec![current];
+        let mut next = old.clone();
+        next["refresh_failure"] = json!(API_INVALID_GRANT);
+        let row = current_account_mut(&mut rows, &old).unwrap();
+        apply_refresh(row, &next);
+        assert!(desktop_credentials_for_switch(row).is_some());
+        assert!(refresh_blocked(row));
+        next["access_token"] = json!("rotated");
+        next.as_object_mut().unwrap().remove("refresh_failure");
+        apply_refresh(row, &next);
+        assert!(row.get("desktop_credentials").is_none());
+        assert_eq!(row["note"], "edited");
+        assert_eq!(row["enterpriseId"], "company");
     }
 
     #[test]

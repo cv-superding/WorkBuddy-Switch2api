@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone, Timelike};
 
-use super::account::{is_envelope, load_accounts, upsert_account};
+use super::account::{is_envelope, load_accounts};
 use super::config::{home_dir, now_ms};
 use super::edition::{desktop_user_agent, desktop_version, edition_of, Edition};
 use super::official;
@@ -1948,7 +1948,7 @@ async fn take_account(
             }
         }
     }
-    let _ = upsert_account(&acc);
+    // 刷新已在账号事务中落盘。取号结束时再写入整个副本会回滚并发扫码授权。
     Some((acc, guard))
 }
 
@@ -3971,7 +3971,6 @@ async fn pick_account_of(cfg: &ProxyConfig, edition: Option<Edition>) -> Option<
     }
     match tokio::time::timeout(Duration::from_secs(30), refresh_account_token(acc.clone())).await {
         Ok(refreshed) if refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true) => {
-            let _ = upsert_account(&refreshed);
             Some(refreshed)
         }
         Ok(_) => None,

@@ -934,7 +934,10 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
                 {
                     // 补到的企业 ID 回写账号库：以后查积分/刷新直接带 X-Enterprise-Id 头
                     obj.insert("enterpriseId".to_string(), Value::String(id.clone()));
-                    let _ = crate::modules::account::upsert_account(&enterprise_account);
+                    // 查询期间可能发生刷新或重新授权，不能把请求前的整条账号写回。
+                    let _ = crate::modules::account::update_current_account(account, |current| {
+                        current["enterpriseId"] = Value::String(id.clone());
+                    });
                 }
                 resolved
             }

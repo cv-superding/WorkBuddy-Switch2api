@@ -547,7 +547,7 @@ pub fn get_rotate_logs() -> Value {
 #[tauri::command]
 pub async fn refresh_account_token(account_id: String) -> Result<Value, String> {
     let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    Ok(refresh::refresh_account_meta(acc).await)
+    refresh::refresh_account_meta(acc).await
 }
 
 // ---------------------------------------------------------------------------
