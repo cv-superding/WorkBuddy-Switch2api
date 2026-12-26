@@ -295,7 +295,8 @@ fn response_error(response: &Value) -> String {
     }
     // 上游没给可读信息：要么是网关的 HTML 错误页，要么压根没有 message。
     match code {
-        401 | 403 => format!("账号凭据无效或已过期，请重新登录（HTTP {code}）"),
+        401 => "积分查询未通过认证（HTTP 401），请稍后重试。".to_string(),
+        403 => "积分查询被拒绝（HTTP 403），请核对账号权限。".to_string(),
         _ => format!("积分查询失败（code={code}）"),
     }
 }
@@ -1376,7 +1377,7 @@ mod tests {
         });
         let message = response_error(&resp);
         assert!(!message.contains('<'), "不得把 HTML 标签透出：{message}");
-        assert!(message.contains("重新登录"), "应给出可操作提示：{message}");
+        assert!(message.contains("401") && !message.contains("重新登录"), "{message}");
 
         assert!(looks_like_gateway_html("<html><head><title>x</title>"));
         assert!(looks_like_gateway_html("  \n<!DOCTYPE html>"));
@@ -1384,10 +1385,11 @@ mod tests {
         assert!(!looks_like_gateway_html(""));
 
         // 没有 message 的 401/403 也要给出人能读的话。
-        assert_eq!(
-            response_error(&json!({"code": 401})),
-            "账号凭据无效或已过期，请重新登录（HTTP 401）"
-        );
+        for code in [401, 403] {
+            let message = response_error(&json!({"code": code}));
+            assert!(message.contains(&code.to_string()));
+            assert!(!message.contains("失效") && !message.contains("重新登录"));
+        }
     }
 
     /// 正常 JSON 错误文案必须原样保留 —— 别把 WAF 的 10085 提示也吞掉。

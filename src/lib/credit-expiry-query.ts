@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 import { displayName, type DisplayableAccount } from "./account-display";
-import { isUnauthorizedError } from "./credit-error";
+import { creditFailureMessage } from "./credit-error";
 import { creditResourceName } from "./credit-package-names";
 import type { CreditExpiry } from "./types";
 
@@ -106,11 +106,7 @@ export function queryExpiringCredits(
       return {
         ...base,
         status: "error",
-        message: isUnauthorizedError(credit.error)
-          ? account.needsRelogin
-            ? t("登录已失效，请在本工具重新扫码登录")
-            : t("凭据已失效，请在本工具重新扫码登录")
-          : credit.error || t("积分查询失败"),
+        message: creditFailureMessage(credit.error, account.needsRelogin),
       };
     }
     if (credit.unlimited) {

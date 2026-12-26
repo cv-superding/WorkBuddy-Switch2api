@@ -155,9 +155,18 @@ test("401/未授权错误在 needsRelogin 时给出重新扫码提示，不展�
   const expired = rows.find((row) => row.accountId === "expired");
   const relogin = rows.find((row) => row.accountId === "relogin");
   assert.equal(expired.status, "error");
-  assert.doesNotMatch(expired.message, /401|Authorization/);
-  assert.match(expired.message, /扫码/);
+  assert.doesNotMatch(expired.message, /Authorization|扫码|登录已失效|重新登录/);
+  assert.match(expired.message, /重试/);
   assert.match(relogin.message, /登录已失效/);
+  const [forbidden, network] = mod.queryExpiringCredits(
+    [{ id: "x" }, { id: "y" }],
+    { x: { ok: false, error: "<html><title>403 Forbidden</title></html>" },
+      y: { ok: false, error: "error sending request for url (https://internal.test)" } },
+    cutoff,
+  ).sort((a, b) => a.accountId.localeCompare(b.accountId));
+  assert.doesNotMatch(forbidden.message, /html|扫码|失效|重新登录/);
+  assert.match(forbidden.message, /权限/);
+  assert.doesNotMatch(network.message, /https:/);
 });
 
 test("formatCreditAmount 保留小数，formatExpiryDateTime 非法值回退占位", async () => {

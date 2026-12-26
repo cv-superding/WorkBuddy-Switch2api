@@ -64,6 +64,9 @@ export async function loadFrontend(t) {
       export const getCodebuddyCliStatus = (...args) => call("getCodebuddyCliStatus", args, () => ({}));
       export const getCodebuddyCnIdeStatus = (...args) => call("getCodebuddyCnIdeStatus", args, () => ({}));
       export const detectCodebuddyCnIdeAccount = (...args) => call("detectCodebuddyCnIdeAccount", args, () => ({}));
+      export const checkinAll = (...args) => call("checkinAll", args, () => ({ accounts: [] }));
+      export const refreshAccountToken = (...args) => call("refreshAccountToken", args);
+      export const saveAutoTravelConfig = (...args) => call("saveAutoTravelConfig", args, () => args[0]);
       export const getCheckinStatus = (...args) => call("getCheckinStatus", args, () => ({ ok: false }));
       export const getTravelStatus = (...args) => call("getTravelStatus", args, () => ({ ok: false }));
       export const getCreditExpiry = (...args) => call("getCreditExpiry", args, () => ({ ok: false }));

@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { cleanCreditErrorMessage } from "@/lib/credit-error";
+import { creditFailureMessage } from "@/lib/credit-error";
 import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useState } from "react";
@@ -533,9 +533,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
         ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanCreditErrorMessage(credit.error)}>
+          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={creditFailureMessage(credit.error, account.needsRelogin || account.sessionRevoked)}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{cleanCreditErrorMessage(credit.error)}</span>
+            <span className="min-w-0 truncate">{creditFailureMessage(credit.error, account.needsRelogin || account.sessionRevoked)}</span>
           </div>
         ) : (
           <>

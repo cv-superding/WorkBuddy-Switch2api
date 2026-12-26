@@ -294,7 +294,8 @@ fn error_message(response: &Value) -> String {
         Some(code) => upstream_message
             .map(|message| format!("官方请求失败（code={code}）：{message}"))
             .unwrap_or_else(|| match code {
-                401 | 403 => "账号凭据无效或已过期，请重新登录".to_string(),
+                401 => "用量查询未通过认证（HTTP 401），请稍后重试。".to_string(),
+                403 => "用量查询被拒绝（HTTP 403），请核对账号权限。".to_string(),
                 _ => format!("官方请求失败（code={code}）"),
             }),
         None => "官方响应格式无效".to_string(),
@@ -937,7 +938,9 @@ mod tests {
         });
         let msg = error_message(&resp);
         assert!(!msg.contains('<'), "不得透出 HTML 标签：{msg}");
-        assert!(msg.contains("重新登录"), "应给出可操作提示：{msg}");
+        assert!(msg.contains("401") && !msg.contains("重新登录"), "{msg}");
+        let forbidden = error_message(&json!({"code":403}));
+        assert!(forbidden.contains("403") && !forbidden.contains("过期"), "{forbidden}");
     }
 
     #[test]

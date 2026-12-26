@@ -177,6 +177,7 @@ const ROUTES: Record<string, Route> = {
   switch_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/switch" },
   detect_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/detect" },
   delete_account: { method: "POST", path: "/api/delete" },
+  set_account_group: { method: "POST", path: "/api/set-account-group" },
   update_account_display: { method: "POST", path: "/api/update-account-display" },
   oauth_start: { method: "POST", path: "/api/oauth/start" },
   oauth_status: { method: "POST", path: "/api/oauth/status" },
@@ -620,6 +621,28 @@ export function revealAppInFinder(): Promise<void> {
 // 阶段 3：签到 + token 刷新
 // ---------------------------------------------------------------------------
 
+// WebUI 的两个状态接口每次都返回全量账号。同一轮并发读取只请求一次，
+// 不缓存结果；写入前后的读取也不能共用同一个在途请求。
+function webStatusReader<T extends { accountId: string }>(cmd: string) {
+  let pending: Promise<Map<string, T>> | undefined;
+  let generation = -1;
+  return async (id: string) => {
+    if (!pending || generation !== readGeneration) {
+      generation = readGeneration;
+      const request = httpCall<{ accounts: T[] }>(cmd)
+        .then(({ accounts }) => new Map(accounts.map((row) => [row.accountId, row])))
+        .finally(() => { if (pending === request) pending = undefined; });
+      pending = request;
+    }
+    return (await pending).get(id);
+  };
+}
+
+const webCheckinStatus = webStatusReader<{
+  accountId: string; ok: boolean; todayCheckedIn: boolean; active?: boolean; error?: string; raw?: unknown;
+}>("get_checkin_status");
+const webTravelStatus = webStatusReader<TravelStatus & { accountId: string }>("get_travel_status");
+
 export async function getCheckinStatus(accountId: string): Promise<{
   ok: boolean;
   todayCheckedIn: boolean;
@@ -638,19 +661,7 @@ export async function getCheckinStatus(accountId: string): Promise<{
     };
   }
   if (isWebui()) {
-    // webui 端为批量接口，按 accountId 过滤
-    const all = await httpCall<{
-      accounts: {
-        accountId: string;
-        email: string;
-        ok: boolean;
-        todayCheckedIn: boolean;
-        active?: boolean;
-        error?: string;
-        raw?: unknown;
-      }[];
-    }>("get_checkin_status");
-    const one = all.accounts.find((a) => a.accountId === accountId);
+    const one = await webCheckinStatus(accountId);
     return one
       ? { ok: one.ok, todayCheckedIn: one.todayCheckedIn, active: one.active, error: one.error, raw: one.raw }
       : { ok: false, todayCheckedIn: false, error: t("未找到账号") };
@@ -768,11 +779,18 @@ export function setAccountGroup(
  * 更新账号本地展示字段（备注 / 自填手机号 / 显示选择）。
  * patch 只传需要改的项：`note`（字符串或 null 清空）、`phoneNote`（字符串或 null 清空）、`displayField`。
  */
-export function updateAccountDisplay(
+export async function updateAccountDisplay(
   accountId: string,
   patch: { note?: string | null; phoneNote?: string | null; displayField?: "note" | "phone" | "nickname" },
 ): Promise<{ ok: boolean; account: AccountMeta }> {
-  return call("update_account_display", { accountId, patch });
+  // Tauri 直接返回元数据，HTTP 服务则带有 ok/account 外层。
+  const result = await call<AccountMeta | { ok: boolean; account?: AccountMeta; error?: string }>(
+    "update_account_display", { accountId, patch },
+  );
+  if ("ok" in result && !result.ok) throw new Error(result.error || t("保存失败"));
+  const account = "ok" in result ? result.account : result;
+  if (!account || account.id !== accountId) throw new Error(t("账号信息返回异常，请重新读取"));
+  return { ok: true, account };
 }
 
 export async function getTravelStatus(accountId: string): Promise<TravelStatus> {
@@ -780,11 +798,7 @@ export async function getTravelStatus(accountId: string): Promise<TravelStatus> 
     return screenshotDemoResponse("get_travel_status", { accountId }) as TravelStatus;
   }
   if (isWebui()) {
-    // webui 端为批量接口，按 accountId 过滤
-    const all = await httpCall<{
-      accounts: { accountId: string; email: string; label: TravelStatus["label"]; rewardCredit: number | null; locationName?: string | null; arriveAt?: number | null }[];
-    }>("get_travel_status");
-    const one = all.accounts.find((a) => a.accountId === accountId);
+    const one = await webTravelStatus(accountId);
     return one
       ? { label: one.label, rewardCredit: one.rewardCredit, locationName: one.locationName ?? null, arriveAt: one.arriveAt ?? null }
       : { label: "untraveled", rewardCredit: null, locationName: null, arriveAt: null };

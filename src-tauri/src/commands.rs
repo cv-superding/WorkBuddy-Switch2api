@@ -764,24 +764,7 @@ pub fn update_account_display(account_id: String, patch: Value) -> Result<Value,
 /// 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。
 #[tauri::command]
 pub fn set_account_group(account_id: String, group: String) -> Result<Value, String> {
-    let g = group.trim().to_string();
-    if !g.is_empty() && g != "desktop" && g != "proxy" {
-        return Err(format!("未知分组：{g}"));
-    }
-    account::update_accounts(|accounts| {
-        let target = accounts.iter_mut()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(account_id.as_str()))
-            .ok_or_else(|| "账号不存在".to_string())?;
-        if let Some(obj) = target.as_object_mut() {
-            if g.is_empty() {
-                obj.remove("group");
-            } else {
-                obj.insert("group".to_string(), json!(g));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "ok": true, "id": account_id, "group": g }))
+    account::set_account_group(&account_id, &group)
 }
 
 /// 反代用量统计（即使服务没在跑也能读历史数据）。

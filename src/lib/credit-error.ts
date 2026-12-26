@@ -17,7 +17,16 @@ export function cleanCreditErrorMessage(message: string | null | undefined): str
   return title ? t("服务端拒绝了请求：{p0}", { p0: title }) : t("服务端返回了无法解析的错误响应");
 }
 
-/** 是否鉴权类失败（401/403/unauthorized）：用于把账号状态提示成「需要重新登录」而不是原始网关错误。 */
+/** 积分被拒不等于整个登录态失效。仅账号信息已确认需要重登时才建议扫码。 */
+export function creditFailureMessage(message?: string | null, needsRelogin = false): string {
+  if (!isUnauthorizedError(message)) return cleanCreditErrorMessage(message);
+  if (needsRelogin) return t("登录已失效，请在本工具重新扫码登录");
+  return /(^|\D)403(\D|$)/.test(message ?? "")
+    ? t("积分查询被拒绝（HTTP 403），请核对账号权限。")
+    : t("积分查询未通过认证（HTTP 401），请稍后重试。");
+}
+
+/** 判断查询是否被拒绝，不据此修改账号状态。 */
 export function isUnauthorizedError(message?: string | null): boolean {
   if (!message) return false;
   return /(^|\D)(401|403)(\D|$)|unauthorized|authorization required/i.test(message);
