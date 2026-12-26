@@ -330,12 +330,20 @@ fn is_success(response: &Value) -> bool {
     }
 }
 
+// 网关 HTML 401 缺少业务层凭据判定；明确的策略拒绝和禁止重试标记也必须优先。
+fn stops_retry(response: &Value) -> bool {
+    super::proxy::upstream_stops_retry(response)
+        || ((response_code(response) == Some(401) || response["http_status"] == 401)
+            && ["message", "msg"].iter().any(|key| {
+                response.get(key).and_then(Value::as_str).is_some_and(looks_like_gateway_html)
+            }))
+}
+
 fn is_unauthorized(response: &Value) -> bool {
-    let code = response_code(response).unwrap_or(-1);
-    // 对明确的策略拒绝不刷新、不重发，即使消息提到 token。
-    if matches!(code, 10085 | 11128 | 11140) {
+    if stops_retry(response) {
         return false;
     }
+    let code = response_code(response).unwrap_or(-1);
     if code == 401 || code == 403 {
         return true;
     }
@@ -354,6 +362,8 @@ fn is_unauthorized(response: &Value) -> bool {
 
 fn is_transport_error(response: &Value) -> bool {
     response_code(response) == Some(-1)
+        && response.get("http_status").is_none()
+        && !stops_retry(response)
         && response
             .get("message")
             .and_then(Value::as_str)
@@ -496,6 +506,10 @@ struct NewResourceResponses {
     refresh_attempted: bool,
 }
 
+fn first_refusal(responses: [&Value; 3]) -> Option<&Value> {
+    responses.into_iter().find(|response| stops_retry(response))
+}
+
 async fn retry_new_response_if_unauthorized(
     account: &Value,
     response: Value,
@@ -531,17 +545,10 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
         post_with_account(&working_account, &free_url, free_body.clone()),
     );
 
-    if !(is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free)) {
-        return NewResourceResponses {
-            account: working_account,
-            summary,
-            paid,
-            free,
-            refresh_attempted: false,
-        };
-    }
-
-    if !can_refresh(&working_account) {
+    if !can_refresh(&working_account)
+        || first_refusal([&summary, &paid, &free]).is_some()
+        || !(is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free))
+    {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -953,6 +960,24 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
         return credit_result(account, resources, now);
     }
 
+    // 任一分支收到明确拒绝时，不再通过旧接口发起额外查询。
+    let results = [&responses.summary, &responses.paid, &responses.free];
+    let refusal = first_refusal(results).or_else(|| {
+        if refresh_blocked(&responses.account) || responses.refresh_attempted {
+            results.into_iter().find(|response| is_unauthorized(response))
+        } else {
+            None
+        }
+    });
+    if let Some(refusal) = refusal {
+        return json!({
+            "ok": false,
+            "accountId": account_id,
+            "accountName": account_display_name(account),
+            "error": response_error(refusal),
+        });
+    }
+
     // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
     // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
     let fallback_account = responses.account;
@@ -986,6 +1011,24 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_denials_do_not_trigger_credit_refresh_or_transport_retries() {
+        for response in [
+            json!({"code":401, "error":{"code":"11128"}}),
+            json!({"code":-1, "message":"token", "data":{"code":11140}}),
+            json!({"code":403, "message":"{\"code\":10085}"}),
+            json!({"code":401, "retry_policy":{"retry":false}}),
+            json!({"code":401, "message":"<html>401 Authorization Required</html>"}),
+        ] {
+            assert!(!is_unauthorized(&response), "{response}");
+            assert!(!is_transport_error(&response), "{response}");
+            let unauthorized = json!({"code":401});
+            assert_eq!(first_refusal([&unauthorized, &response, &Value::Null]), Some(&response));
+        }
+        assert!(is_unauthorized(&json!({"code":401, "requestId":"11128"})));
+        assert!(!is_transport_error(&json!({"code":-1, "http_status":403, "message":"failed"})));
+    }
 
     #[test]
     fn rejected_or_unchanged_credentials_never_retry_credit_queries() {
