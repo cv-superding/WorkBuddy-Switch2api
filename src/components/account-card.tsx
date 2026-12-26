@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 import { creditFailureMessage } from "@/lib/credit-error";
-import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
+import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Gauge, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useState } from "react";
 
@@ -22,7 +22,7 @@ import { accountIdentity, displayName } from "@/lib/account-display";
 import { avatarTone } from "@/lib/avatar-tone";
 import { copyToClipboard } from "@/lib/clipboard";
 import { demoModeEnabled } from "@/lib/demo-mode";
-import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type TravelStatus } from "@/lib/types";
+import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type RateLimitEntry, type TravelStatus } from "@/lib/types";
 
 function formatCredits(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -198,6 +198,8 @@ interface Props {
   codebuddyCnIdeLoading?: boolean;
   onSwitchCodebuddyCnIde?: (a: AccountMeta) => void;
   featuresDisabled?: boolean;
+  /** 当前账号被上游限流的模型及恢复时间 */
+  rateLimits?: RateLimitEntry[];
   /** 紧凑模式：头部缩成一条、按钮图标化、无 footer */
   compact?: boolean;
 }
@@ -231,7 +233,25 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
+/** 限流恢复倒计时文案。 */
+function formatRateLimitReset(resetAt: number): string {
+  const ms = resetAt - Date.now();
+  if (ms <= 0) return t("即将恢复");
+  const mins = Math.ceil(ms / 60000);
+  if (mins < 60) return t("{p0} 分钟后恢复", { p0: String(mins) });
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? t("{p0} 小时 {p1} 分钟后恢复", { p0: String(hours), p1: String(rest) }) : t("{p0} 小时后恢复", { p0: String(hours) });
+}
+
+/** 恢复时刻的本地时分秒。 */
+function formatResetClock(resetAt: number): string {
+  const d = new Date(resetAt);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, rateLimits = [], compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
 
@@ -317,6 +337,23 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
             </Badge>
           </TooltipTrigger>
           <TooltipContent side="top">{t("建议优先使用")}</TooltipContent>
+        </Tooltip>
+      )}
+      {workbuddyActive && rateLimits.length > 0 && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型频率超限")}>
+              <Gauge className="size-3.5" />
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="max-w-72 space-y-1 whitespace-normal">
+            <div className="font-medium">{t("模型使用频率超限")}</div>
+            {rateLimits.map((entry) => (
+              <div key={entry.model} className="text-muted-foreground">
+                {entry.model} · {formatRateLimitReset(entry.resetAt)}（{formatResetClock(entry.resetAt)} 恢复）
+              </div>
+            ))}
+          </TooltipContent>
         </Tooltip>
       )}
     </>

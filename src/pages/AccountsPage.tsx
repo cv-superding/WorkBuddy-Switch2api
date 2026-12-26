@@ -125,6 +125,7 @@ export default function AccountsPage() {
     loading,
     error,
     fetchAll,
+    refreshStatus,
     deleteAccount,
     importLocal,
     creditMap,
@@ -224,6 +225,12 @@ export default function AccountsPage() {
   useEffect(() => {
     void fetchAll();
   }, [fetchAll]);
+
+  // 定期刷新限流状态（模型频率超限 / 恢复时间）。
+  useEffect(() => {
+    const timer = window.setInterval(() => void refreshStatus(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [refreshStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -944,6 +951,7 @@ export default function AccountsPage() {
                 codebuddyCnIdeLoading={codebuddyCnIdeSwitchingId === a.id}
                 onSwitchCodebuddyCnIde={onSwitchCodebuddyCnIde}
                 featuresDisabled={false}
+                rateLimits={status?.rateLimits}
               />
             ))}
           </div>

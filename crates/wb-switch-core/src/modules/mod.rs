@@ -32,4 +32,5 @@ pub mod vscode_cn_inject;
 pub mod zipreader;
 pub mod zipwriter;
 pub mod proxy;
+pub mod rate_limit;
 mod sse;
