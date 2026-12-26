@@ -252,6 +252,10 @@ async fn api_status() -> Response {
         "currentInternational": auth_file::current_account_summary_for(Edition::International),
         "appPath": auth_file::workbuddy_app_path().to_string_lossy(),
         "version": update::APP_VERSION,
+        "rateLimits": wb_switch_core::modules::rate_limit::active_limits()
+            .into_iter()
+            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .collect::<Vec<_>>(),
     }))
 }
 

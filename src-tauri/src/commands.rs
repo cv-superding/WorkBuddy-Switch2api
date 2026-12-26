@@ -13,8 +13,8 @@ use wb_switch_core::modules::{
     account, auth_file, cache_move, checkin, client_ctl, codebuddy_cli, codebuddy_cn_ide,
     credit_usage, credits,
     edition::{edition_of, parse_lenient, Edition}, export_import, oauth,
-    process, proxy, refresh, rotate, session, switch, token_stats, transfer, travel, update,
-    update_guard,
+    process, proxy, rate_limit, refresh, rotate, session, switch, token_stats, transfer, travel,
+    update, update_guard,
 };
 
 #[derive(Serialize)]
@@ -33,6 +33,8 @@ pub struct AppStatus {
     #[serde(rename = "appPath")]
     app_path: String,
     version: String,
+    #[serde(rename = "rateLimits")]
+    rate_limits: Vec<serde_json::Value>,
 }
 
 /// 前端挂载成功后调用一次，告诉 Rust 侧「界面真的起来了」。
@@ -68,6 +70,10 @@ fn build_app_status() -> AppStatus {
             .to_string_lossy()
             .to_string(),
         version: update::APP_VERSION.to_string(),
+        rate_limits: rate_limit::active_limits()
+            .into_iter()
+            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .collect(),
     }
 }
 

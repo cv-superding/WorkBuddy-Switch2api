@@ -93,6 +93,12 @@ export interface AppStatus {
   currentInternational: CurrentAccount | null;
   appPath: string;
   version: string;
+  rateLimits?: RateLimitEntry[];
+}
+
+export interface RateLimitEntry {
+  model: string;
+  resetAt: number;
 }
 
 export interface OAuthStartResult {
