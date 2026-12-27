@@ -1,0 +1,39 @@
+.comet-scene {
+  --sun: #fffcdb;
+  --peak: #b0e0cc;
+  --low: #95cfb9;
+  --spark: #eea92e;
+  background: linear-gradient(118deg, #f0f9f4, #cbebdf);
+}
+
+.dark .comet-scene {
+  --sun: #ffebad;
+  --peak: #386d5c;
+  --low: #2e6555;
+  --spark: #ffdd84;
+  background: linear-gradient(118deg, #192f2c, #295850);
+}
+
+@keyframes comet-hop {
+  45% { transform: translateY(-12%) rotate(-4deg); }
+}
+
+@keyframes comet-wake {
+  from { transform: translateY(4%) scaleY(.92); }
+}
+
+@keyframes comet-swish {
+  50% { transform: rotate(10deg); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .comet-hop { animation: comet-hop 250ms cubic-bezier(.77, 0, .175, 1); }
+  .comet-wake {
+    transform-origin: bottom;
+    animation: comet-wake 200ms cubic-bezier(.23, 1, .32, 1);
+  }
+  .comet-tail {
+    transform-origin: 164px 175px;
+    animation: comet-swish 250ms cubic-bezier(.77, 0, .175, 1) 2;
+  }
+}

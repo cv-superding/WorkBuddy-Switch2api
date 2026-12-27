@@ -19,6 +19,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
+import { recordSwitch } from "@/stores/companion";
 import type { AccountMeta, Session } from "@/lib/types";
 
 interface Props {
@@ -155,6 +156,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         shareSessions,
         copySessionIds: copySessions ? [...selected] : undefined,
       });
+      if (!res.ok) throw new Error(t("账号切换未完成"));
+      void recordSwitch(res);
       const nickname = displayName(account);
       const targetEdition = isIntlAccount ? t("国际版") : t("国内版");
       const targetProduct = isIntlAccount ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");

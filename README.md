@@ -13,6 +13,8 @@
 
 <p align="center">
   <strong>WorkBuddy / CodeBuddy 多账号切换 + 本地 OpenAI 兼容反代</strong>
+  <br />
+  <a href="https://cv-superding.github.io/WorkBuddy-Switch2api/">在线试用</a> · <a href="https://github.com/cv-superding/WorkBuddy-Switch2api/releases/latest">下载桌面版</a> · <a href="#快速开始">本地构建</a>
 </p>
 
 <p align="center">
@@ -39,6 +41,21 @@ OpenAI 兼容的本地网关：多账号池轮转、按分组挑选出站账号�
 - **桌面 App** —— 从 [GitHub Releases](https://github.com/cv-superding/WorkBuddy-Switch2api/releases/latest) 下载 macOS / Windows / Linux 安装包（推荐日常使用）
 - **npm / webui** —— 浏览器操作界面，从本仓库自行构建安装，见下方「快速开始」
 - **在线演示** —— [GitHub Pages 只读演示](https://cv-superding.github.io/WorkBuddy-Switch2api/)（账号、积分与请求记录均为虚构数据，所有业务操作已禁用）
+
+### 彗星猫陪你看积分和周报
+
+在「账号管理」标题旁点一下猫咪，就能看到当前版本哪些账号需要重新授权、哪些积分即将到期。彗星猫优先列出今天到期的积分，其余时间展示未来 7 天的到期明细。
+
+<p align="center">
+  <img src="docs/images/comet-today.png" width="48%" alt="演示版今日提醒，展开后可查看各账号的到期时间和积分余额" />
+  <img src="docs/images/comet-week.png" width="48%" alt="演示版本周小结，展示成功切换账号、复制对话和共享对话的次数" />
+</p>
+
+试着给猫咪换条围巾。随着切号天数增加，山坡上会长出松树、出现小屋、亮起星光。打开「本周小结」或「上周小结」可以回顾两版合计的切号次数。「年度报告」还能生成一张 PNG，图中只展示猫咪装扮和汇总数字。
+
+彗星猫默认开启，按天在本机汇总成功切号及随切号复制、共享的对话数量。在「设置 → 彗星猫」里可以暂停记录或清空统计。在线演示使用虚构数据，刷新页面即可重置。
+
+**所有装扮和功能都可以直接使用。** 如果它帮你省了时间，欢迎在仓库右上角点一颗 Star。你在三个不同日期成功切号、本周也有切号记录时，主动打开「本周小结」会看到一次邀请。点开链接后，由你在 GitHub 上决定是否点星。
 
 ## 快速开始
 

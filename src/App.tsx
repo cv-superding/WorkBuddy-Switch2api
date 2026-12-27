@@ -24,6 +24,7 @@ import { demoModeEnabled, pagesDemoHostingEnabled } from "@/lib/demo-mode";
 import { useCreditAutoRefresh } from "@/lib/use-credit-auto-refresh";
 import { useWorkbuddyStatusRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { useAccountsStore } from "@/stores/accounts";
+import { watchCompanion } from "@/stores/companion";
 import { t, useLang } from "@/lib/i18n";
 
 const CreditStatsPage = lazy(() => import("@/pages/CreditStatsPage").catch(statsLoadFailed));
@@ -241,6 +242,7 @@ function Layout() {
     api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
   useCreditAutoRefresh();
   useWorkbuddyStatusRefresh();
+  useEffect(watchCompanion, []);
 
   return (
     <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">

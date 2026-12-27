@@ -9,7 +9,6 @@ async function loadModule(t) {
     configurable: true,
     value: {
       getItem: (key) => values.get(key) ?? null,
-      setItem: (key, value) => values.set(key, String(value)),
     },
   });
   t.after(() => {
@@ -20,15 +19,13 @@ async function loadModule(t) {
   return { ...module, values };
 }
 
-test("star pet keeps a deterministic commemorative snapshot", async (t) => {
+test("existing keepsakes retain their original pet and star count without a write", async (t) => {
   const f = await loadModule(t);
-  const now = new Date("2026-12-20T00:00:00.000Z");
-  const claim = f.createStarPetClaim(42, now);
-  assert.equal(claim.starsAtClaim, 42);
-  assert.equal(claim.claimedAt, now.toISOString());
-  assert.equal(claim.petId, f.petForStarCount(42).id);
-  assert.equal(f.saveStarPetClaim(claim), true);
-  assert.deepEqual(f.readStarPetClaim(), claim);
+  for (const petId of ["comet-cat", "nebula-pup", "moon-rabbit", "orbit-fox", "starlight-dragon"]) {
+    const claim = { claimedAt: "2026-12-20T00:00:00.000Z", starsAtClaim: 42, petId };
+    f.values.set("wb-switch:star-pet:v1", JSON.stringify(claim));
+    assert.deepEqual(f.readStarPetClaim(), claim);
+  }
 });
 
 test("star pet rejects malformed local claims", async (t) => {

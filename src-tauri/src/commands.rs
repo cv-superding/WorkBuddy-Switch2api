@@ -262,6 +262,51 @@ pub fn export_accounts_to_path(account_ids: Vec<String>, path: String) -> Result
         .map(|path| json!({ "ok": true, "path": path }))
 }
 
+/// WKWebView 中网页下载兼容性有限。保存路径只由系统对话框提供。
+#[tauri::command]
+pub async fn save_companion_report(
+    app: tauri::AppHandle,
+    year: u16,
+    png: Vec<u8>,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+
+        if crate::is_screenshot_demo()
+            || png.len() > 4 * 1024 * 1024
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Err("Invalid report image".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let file = app
+                .dialog()
+                .file()
+                .add_filter("PNG", &["png"])
+                .set_file_name(format!("WorkBuddy-{year}.png"))
+                .blocking_save_file();
+            let Some(file) = file else { return Ok(false) };
+            let path = file.into_path().map_err(|error| error.to_string())?;
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                return Err("Expected a .png file".into());
+            }
+            std::fs::write(path, png).map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, year, png);
+        Err("Desktop only".into())
+    }
+}
+
 /// POST /api/import/preview —— 解析导入文件并返回脱敏预览（含文件内索引）。
 #[tauri::command]
 pub fn preview_import_accounts(file_text: String) -> Result<Value, String> {

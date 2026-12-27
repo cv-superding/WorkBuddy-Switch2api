@@ -168,6 +168,7 @@ pub fn run() {
             commands::get_editions,
             commands::export_accounts,
             commands::export_accounts_to_path,
+            commands::save_companion_report,
             commands::preview_import_accounts,
             commands::import_accounts,
             commands::switch_account,

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 
 import { AccountCard } from "@/components/account-card";
+import { CompanionDialog } from "@/components/companion-dialog";
 import { AccountInfoDialog } from "@/components/account-info-dialog";
 import { CreditExpiryDialog } from "@/components/credit-expiry-dialog";
 import { DemoAction } from "@/components/demo-action";
@@ -698,7 +699,10 @@ export default function AccountsPage() {
   return (
     <div className="mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3 md:mb-5">
-        <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">{t("nav.accounts")}</h1>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">{t("nav.accounts")}</h1>
+          <CompanionDialog accounts={editionAccounts} credits={creditMap} loading={creditLoadingMap} edition={edition} />
+        </div>
         <div className="flex flex-wrap items-center gap-2 max-md:[&_button]:text-[13px]" role="group" aria-label={t("添加与迁移账号")}>
           <div className="flex items-center gap-0.5 max-sm:order-last">
             <DemoAction>
