@@ -25,7 +25,7 @@ export async function loadFrontend(t) {
   t.mock.method(globalThis, "fetch", () => { throw new Error("Real network requests are forbidden in frontend tests"); });
   for (const [key, value] of Object.entries({
     localStorage: { getItem: () => null },
-    window: { setInterval: () => 1, clearInterval() {} },
+    window: Object.assign(new EventTarget(), { setInterval: () => 1, clearInterval() {} }),
   })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { configurable: true, value });
@@ -41,6 +41,8 @@ export async function loadFrontend(t) {
       export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
       export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
+      export { WindowsTitleBar } from ${JSON.stringify(`${source}/components/windows-title-bar.tsx`)};
+      export { mockWindow } from "frontend:window";
       export { calls, mockApi } from "frontend:api";
       export { clearNavigations, createHookDriver, getNavigations, setLocation } from ${JSON.stringify(hooks)};
     `],
@@ -81,6 +83,7 @@ export async function loadFrontend(t) {
       export const isWebui = () => true;
     `],
     ["frontend:dialog", 'export { transferPickOpen as open } from "frontend:api";'],
+    ["frontend:window", "export const mockWindow = {}; export const getCurrentWindow = () => mockWindow;"],
     ["frontend:i18n", "export const t = value => value; export const useLang = () => {};"],
     ["frontend:store-hook", `
       import { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
@@ -97,6 +100,7 @@ export async function loadFrontend(t) {
     esbuild: { jsx: "automatic" },
     resolve: { alias: [
       { find: "@tauri-apps/plugin-dialog", replacement: "frontend:dialog" },
+      { find: "@tauri-apps/api/window", replacement: "frontend:window" },
       { find: "@/lib/api", replacement: "frontend:api" },
       { find: "@/lib/i18n", replacement: "frontend:i18n" },
       { find: "@/lib/demo-mode", replacement: "frontend:demo" },
@@ -112,7 +116,7 @@ export async function loadFrontend(t) {
       },
       transform(code, id) {
         const filename = id.replaceAll("\\", "/");
-        if (![`${source}/App.tsx`, `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
+        if (![`${source}/App.tsx`, `${source}/components/windows-title-bar.tsx`, `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
         for (const node of parsed.statements) {

@@ -5902,6 +5902,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wb-switch-core",
+ "winreg 0.55.0",
 ]
 
 [[package]]

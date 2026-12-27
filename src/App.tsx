@@ -25,6 +25,7 @@ import { useCreditAutoRefresh } from "@/lib/use-credit-auto-refresh";
 import { useWorkbuddyStatusRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { useAccountsStore } from "@/stores/accounts";
 import { watchCompanion } from "@/stores/companion";
+import { WindowsTitleBar } from "@/components/windows-title-bar";
 import { t, useLang } from "@/lib/i18n";
 
 const CreditStatsPage = lazy(() => import("@/pages/CreditStatsPage").catch(statsLoadFailed));
@@ -149,8 +150,8 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
     <>
       <section
         className={cn(
-          "mt-3 flex items-center gap-2 border-t border-sidebar-border px-2 pt-4 sm:max-[900px]:flex-col short-window:mt-2 short-window:pt-2",
-          collapsed && "min-[900px]:flex-col min-[900px]:items-center min-[900px]:px-0",
+          "mt-3 flex items-center gap-2 border-t border-sidebar-border px-2 pt-4 short-window:mt-2 short-window:pt-2",
+          collapsed && "sm:flex-col sm:px-0",
         )}
         title={`${currentLabel} · v${version || "?"}`}
       >
@@ -159,7 +160,7 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
           variant="ghost"
           className={cn(
             "min-w-0 flex-1 justify-start gap-2 rounded-lg px-1.5 py-1.5 text-left hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring/60",
-            collapsed && "min-[900px]:flex-none min-[900px]:justify-center min-[900px]:px-1",
+            collapsed && "sm:flex-none sm:justify-center sm:px-1",
           )}
           aria-label={t("app.openAccounts")}
           onClick={() => navigate("/")}
@@ -168,7 +169,7 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
             {Array.from(currentLabel)[0]?.toUpperCase()}
             <StatusDot on={Boolean(running)} className="absolute right-0 bottom-0 size-2 ring-2 ring-sidebar" />
           </span>
-          <span className={cn("min-w-0 flex-1", collapsed && "min-[900px]:sr-only", "sm:max-[900px]:sr-only")}>
+          <span className={cn("min-w-0 flex-1", collapsed && "sm:sr-only")}>
             <span className="block truncate text-[13px] font-medium">{currentLabel}</span>
             <span className="block text-xs text-muted-foreground tabular-nums">v{version || "?"}</span>
           </span>
@@ -222,17 +223,57 @@ const NAV_GROUPS = [
   { title: null, items: [{ path: "/settings", label: "nav.settings", icon: Settings }] },
 ];
 
+function navigationMode() {
+  if (typeof window === "undefined" || !window.matchMedia) return "wide";
+  if (!window.matchMedia("(min-width: 40rem)").matches) return "mobile";
+  return window.matchMedia("(min-width: 900px)").matches ? "wide" : "compact";
+}
+
 function Layout() {
   const running = useAccountsStore((s) => s.status?.running);
   const { pathname } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+  const [mode, setMode] = useState(navigationMode);
+  const [wideCollapsed, setWideCollapsed] = useState(() => {
     try {
       return localStorage.getItem("wb-switch.sidebar-collapsed") === "1";
     } catch {
       return false;
     }
   });
+  const compactOpen = mode === "compact" && menuOpen;
+  const sidebarCollapsed = mode === "wide" ? wideCollapsed : !menuOpen;
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const resize = () => setMode(navigationMode());
+    window.addEventListener("resize", resize);
+    resize();
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [mode, pathname]);
+  useEffect(() => {
+    if (!menuOpen) return;
+    function dismiss(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      setMenuOpen(false);
+      toggleRef.current?.focus();
+    }
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [menuOpen]);
+
+  function toggleSidebar() {
+    if (mode !== "wide") return setMenuOpen(open => !open);
+    setWideCollapsed(!wideCollapsed);
+    try {
+      localStorage.setItem("wb-switch.sidebar-collapsed", wideCollapsed ? "0" : "1");
+    } catch {
+      // The sidebar also works when storage is unavailable.
+    }
+  }
+
   const page = NAV_GROUPS.flatMap((group) => group.items).find((item) => item.path === pathname);
   useLang(); // 语言切换时整棵树重渲染
   useEffect(() => {
@@ -240,23 +281,29 @@ function Layout() {
   }, []);
   const hasUnifiedTitleBar =
     api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
+  const windows = api.isDesktop() && typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
   useCreditAutoRefresh();
   useWorkbuddyStatusRefresh();
   useEffect(watchCompanion, []);
 
   return (
-    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">
+    <div className="relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">
       {hasUnifiedTitleBar && <div data-tauri-drag-region className="fixed inset-x-0 top-0 z-50 h-8" aria-hidden />}
+      {compactOpen && <>
+        <div className="w-16 shrink-0" aria-hidden />
+        <div className="absolute inset-0 z-10 bg-black/15" aria-hidden onClick={() => setMenuOpen(false)} />
+      </>}
       <aside
         className={cn(
-          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground transition-[width] duration-200 max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2 sm:max-[900px]:w-16 sm:max-[900px]:px-2",
-          sidebarCollapsed ? "min-[900px]:w-16 min-[900px]:px-2" : "min-[900px]:w-[192px] min-[1100px]:w-[214px]",
+          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2 min-[900px]:transition-[width] motion-reduce:transition-none",
+          mode === "compact" ? (compactOpen ? "absolute inset-y-0 left-0 z-30 w-[214px] shadow-lg" : "w-16 px-2")
+            : wideCollapsed ? "min-[900px]:w-16 min-[900px]:px-2" : "min-[900px]:w-[192px] min-[1100px]:w-[214px]",
           hasUnifiedTitleBar ? "pt-11" : "sm:pt-5 short-window:pt-2",
         )}
       >
         <div className={cn(
-          "flex items-center gap-2.5 px-1 max-sm:py-2 sm:mb-6 sm:max-[900px]:justify-center short-window:mb-2",
-          sidebarCollapsed && "min-[900px]:justify-center",
+          "flex items-center gap-2.5 px-1 max-sm:py-2 sm:mb-6 short-window:mb-2",
+          sidebarCollapsed && "sm:justify-center",
         )}>
           <Button
             type="button"
@@ -264,25 +311,18 @@ function Layout() {
             size="icon"
             className="group relative size-10 shrink-0 rounded-lg p-0 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring/60"
             aria-expanded={!sidebarCollapsed}
+            ref={toggleRef}
             aria-controls="app-nav"
             aria-label={t(sidebarCollapsed ? "app.expandSidebar" : "app.collapseSidebar")}
             title={t(sidebarCollapsed ? "app.expandSidebar" : "app.collapseSidebar")}
-            onClick={() => {
-              const next = !sidebarCollapsed;
-              setSidebarCollapsed(next);
-              try {
-                localStorage.setItem("wb-switch.sidebar-collapsed", next ? "1" : "0");
-              } catch {
-                /* Sidebar state remains usable when storage is unavailable. */
-              }
-            }}
+            onClick={toggleSidebar}
           >
             <AppIconMark size={38} />
             <span className="absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full border border-sidebar bg-sidebar-accent text-sidebar-primary" aria-hidden>
               {sidebarCollapsed ? <ChevronRight className="size-3" /> : <ChevronLeft className="size-3" />}
             </span>
           </Button>
-          <div className={cn("min-w-0 sm:max-[900px]:sr-only", sidebarCollapsed && "min-[900px]:hidden")} title={t("app.brand")}>
+          <div className={cn("min-w-0", sidebarCollapsed && "sm:hidden")} title={t("app.brand")}>
             <div className="font-display text-[17px] leading-5 font-bold tracking-tight">WorkBuddy</div>
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-display text-[13px] font-medium text-muted-foreground">Switch2api</span>
@@ -293,32 +333,34 @@ function Layout() {
               )}
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="ml-auto sm:hidden" aria-expanded={menuOpen} aria-controls="app-nav" aria-label={t("app.mainNav")} onClick={() => setMenuOpen(!menuOpen)}>
+          <Button variant="ghost" size="icon" className="ml-auto sm:hidden" aria-expanded={menuOpen} aria-controls="app-nav" aria-label={t("app.mainNav")} onClick={toggleSidebar}>
             {menuOpen ? <X /> : <Menu />}
           </Button>
         </div>
-        <div id="app-nav" className={cn("min-h-0 flex-1 flex-col max-sm:pb-3 sm:flex", menuOpen ? "flex" : "hidden")}>
+        <div id="app-nav" className={cn("min-h-0 flex-1 flex-col max-sm:pb-3 sm:flex", menuOpen ? "flex" : "hidden")}
+          onClick={event => {
+            if (menuOpen && (event.target as Element).closest("a,button")) setMenuOpen(false);
+          }}>
           <nav className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain max-sm:gap-2 sm:max-[900px]:gap-3 short-window:gap-1.5" aria-label={t("app.mainNav")}>
             {NAV_GROUPS.map(({ title, items }) => (
               <div key={title ?? "settings"} className={cn("space-y-1 short-window:space-y-0.5", !title && "mt-auto")}>
-                {title && <div className={cn("mb-2 hidden px-3 text-xs font-medium text-muted-foreground min-[900px]:block short-window:hidden", sidebarCollapsed && "min-[900px]:hidden")}>{t(title)}</div>}
+                {title && !sidebarCollapsed && <div className="mb-2 px-3 text-xs font-medium text-muted-foreground max-sm:hidden short-window:hidden">{t(title)}</div>}
                 {items.map(({ path, label, icon: Icon }) => (
                   <Tooltip key={path}>
                     <TooltipTrigger asChild>
                       <NavLink
                         to={path}
                         end
-                        onClick={() => setMenuOpen(false)}
                         className={cn(
-                          "flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary sm:max-[900px]:justify-center short-window:min-h-8 short-window:py-1.5",
-                          sidebarCollapsed && "min-[900px]:justify-center min-[900px]:px-2",
+                          "flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary short-window:min-h-8 short-window:py-1.5",
+                          sidebarCollapsed && "sm:justify-center sm:px-2",
                         )}
                       >
                         <Icon className="size-[18px] shrink-0" strokeWidth={1.8} aria-hidden />
-                        <span className={cn("sm:max-[900px]:sr-only", sidebarCollapsed && "min-[900px]:sr-only")}>{t(label)}</span>
+                        <span className={sidebarCollapsed ? "sm:sr-only" : undefined}>{t(label)}</span>
                       </NavLink>
                     </TooltipTrigger>
-                    <TooltipContent className={cn("max-sm:hidden min-[900px]:hidden", sidebarCollapsed && "min-[900px]:block")} side="right">{t(label)}</TooltipContent>
+                    {sidebarCollapsed && <TooltipContent className="max-sm:hidden" side="right">{t(label)}</TooltipContent>}
                   </Tooltip>
                 ))}
               </div>
@@ -327,13 +369,16 @@ function Layout() {
           {(!api.isWebui() || demoModeEnabled) && <UpdateCenter running={running} collapsed={sidebarCollapsed} />}
         </div>
       </aside>
-      <main className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
-        <PageErrorBoundary key={pathname} label={page && t(page.label)}>
-          <Suspense fallback={<RouteLoading />}>
-            <Outlet />
-          </Suspense>
-        </PageErrorBoundary>
-      </main>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {windows && <WindowsTitleBar />}
+        <main inert={compactOpen} className={cn("isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
+          <PageErrorBoundary key={pathname} label={page && t(page.label)}>
+            <Suspense fallback={<RouteLoading />}>
+              <Outlet />
+            </Suspense>
+          </PageErrorBoundary>
+        </main>
+      </div>
     </div>
   );
 }

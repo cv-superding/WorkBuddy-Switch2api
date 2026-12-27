@@ -1,5 +1,6 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod commands;
+mod companion_star;
 #[cfg(desktop)]
 mod tray;
 mod webview_guard;
@@ -169,6 +170,7 @@ pub fn run() {
             commands::export_accounts,
             commands::export_accounts_to_path,
             commands::save_companion_report,
+            companion_star::check_companion_star,
             commands::preview_import_accounts,
             commands::import_accounts,
             commands::switch_account,

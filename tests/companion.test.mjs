@@ -20,7 +20,7 @@ test("local weeks cross the new year and annual totals restart on January 1", ()
   assert.equal(JSON.stringify(state).includes("private-"), false);
 });
 
-test("invalid, future and old records cannot contribute to reports or invitations", () => {
+test("invalid, future and old records cannot contribute to reports", () => {
   const now = new Date(2026, 2, 2, 9);
   assert.deepEqual(lib.parseCompanion("{", now), initialCompanion());
   const clean = lib.parseCompanion(JSON.stringify({
@@ -35,18 +35,48 @@ test("invalid, future and old records cannot contribute to reports or invitation
   assert.equal(withSuccessfulSwitch(clean, switched, now), clean);
 });
 
-test("a weekly invitation needs three distinct successful days including activity this week", () => {
-  const monday = new Date(2026, 2, 2);
-  let state = initialCompanion();
-  for (const day of [27, 27, 28]) state = withSuccessfulSwitch(state, switched, new Date(2026, 1, day));
-  assert.equal(lib.canInvite(state, new Date(2026, 1, 28), false), false);
-  state = withSuccessfulSwitch(state, switched, new Date(2026, 2, 1));
-  assert.equal(lib.canInvite(state, monday, false), false);
-  assert.equal(withSuccessfulSwitch(state, { ok: false }, monday), state);
-  state = withSuccessfulSwitch(state, switched, monday);
-  assert.equal(lib.canInvite(state, monday, false), true);
-  assert.equal(lib.canInvite(state, monday, true), false);
-  assert.equal(lib.canInvite({ ...state, inviteSeen: true }, monday, false), false);
+test("only a fresh star unlocks recording, including after a restart or a failed recheck", async t => {
+  const { saved, values } = mockBrowser(t);
+  const store = await loadStore();
+  let result = "unstarred";
+  const commands = [];
+  window.__TAURI_INTERNALS__ = { invoke: async name => {
+    commands.push(name);
+    if (result instanceof Error) throw result;
+    return result;
+  } };
+  await store.recordSwitch(switched);
+  assert.deepEqual(commands, []);
+  for (const status of ["unstarred", "missingCli", "loginRequired", "unavailable"]) {
+    result = status;
+    await store.checkCompanionStar();
+    assert.equal(store.useCompanion.getState().star, status);
+    await store.recordSwitch(switched);
+  }
+  assert.deepEqual(saved(), initialCompanion());
+  result = "starred";
+  await Promise.all([store.checkCompanionStar(), store.checkCompanionStar()]);
+  assert.deepEqual(commands, Array(5).fill("check_companion_star"));
+  await store.recordSwitch(switched);
+  const recorded = saved();
+  assert.equal(activitySummary(recorded, new Date(), "week").switches, 1);
+  assert.equal(values.get("wb-switch:comet:check-on-start"), "1");
+  assert.equal((await loadStore()).useCompanion.getState().star, "locked");
+  result = new Error("offline");
+  await store.checkCompanionStar();
+  assert.equal(store.useCompanion.getState().star, "unavailable");
+  await store.recordSwitch(switched);
+  result = "starred";
+  await store.checkCompanionStar();
+  let resume;
+  navigator.locks = { request: (_, write) => new Promise(resolve => { resume = () => resolve(write()); }) };
+  const queued = store.recordSwitch(switched);
+  result = "unstarred";
+  await store.checkCompanionStar();
+  resume();
+  await queued;
+  assert.equal(values.has("wb-switch:comet:check-on-start"), false);
+  assert.deepEqual(saved(), recorded);
 });
 
 test("reminders prioritize spendable credits due today, counting each account once", () => {
@@ -84,8 +114,9 @@ function mockBrowser(t, initial = initialCompanion()) {
   const storage = {
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
   };
-  const browser = { localStorage: storage, navigator: {}, window: new EventTarget() };
+  const browser = { localStorage: storage, navigator: {}, window: new EventTarget(), document: new EventTarget() };
   for (const [name, value] of Object.entries(browser)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { configurable: true, value });
@@ -105,7 +136,50 @@ async function loadStore(demo = false) {
   return result.module;
 }
 
-test("two tabs serialize recording, invitation, disable, and clear even without storage events", async t => {
+async function verifiedStore() {
+  const store = await loadStore();
+  window.__TAURI_INTERNALS__ = { invoke: async () => "starred" };
+  await store.checkCompanionStar();
+  return store;
+}
+
+test("recheck on startup and focus locks the cat after unstarring and stops polling", async t => {
+  const { values, saved } = mockBrowser(t);
+  const store = await loadStore();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let checks = 0;
+  let tick;
+  window.__TAURI_INTERNALS__ = { invoke: async () => ++checks === 1 ? "starred" : "unstarred" };
+  window.setInterval = callback => { tick = callback; return 7; };
+  window.clearInterval = id => assert.equal(id, 7);
+  const first = store.watchCompanion();
+  assert.equal(checks, 0);
+  first();
+  values.set("wb-switch:comet:check-on-start", "1");
+  const stop = store.watchCompanion();
+  await settle();
+  assert.equal(store.useCompanion.getState().star, "starred");
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(checks, 1);
+  now += 120_000;
+  document.hidden = true;
+  tick();
+  assert.equal(checks, 1);
+  document.hidden = false;
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  assert.equal(store.useCompanion.getState().star, "unstarred");
+  now += 600_000;
+  tick();
+  assert.equal(checks, 2);
+  await store.recordSwitch(switched);
+  assert.deepEqual(saved().days, {});
+  stop();
+});
+
+test("two tabs serialize recording, disable, and clear even without storage events", async t => {
   const now = new Date();
   const { saved } = mockBrowser(t, lib.demoCompanion(now));
   let queue = Promise.resolve();
@@ -113,43 +187,44 @@ test("two tabs serialize recording, invitation, disable, and clear even without 
     assert.equal(name, COMPANION_KEY);
     return queue = queue.then(run);
   } };
-  const a = await loadStore();
-  const b = await loadStore();
+  const a = await verifiedStore();
+  const b = await verifiedStore();
   const before = activitySummary(saved(), now, "week").switches;
   const writes = [a.recordSwitch(switched), b.recordSwitch(switched), b.recordSwitch({ ok: false })];
   assert.equal(activitySummary(saved(), now, "week").switches, before);
   await Promise.all(writes);
   assert.equal(activitySummary(saved(), now, "week").switches, before + 2);
-  assert.deepEqual(await Promise.all([a.takeInvitation(now), b.takeInvitation(now)]), [true, false]);
   await Promise.all([a.changeCompanion({ enabled: false }), b.clearActivity(), a.recordSwitch(switched)]);
-  assert.deepEqual(saved(), { ...initialCompanion(), enabled: false, inviteSeen: true });
+  assert.deepEqual(saved(), { ...initialCompanion(), enabled: false });
   assert.equal(a.useCompanion.getState().celebration, 1);
 });
 
-test("legacy keepsakes suppress invitations and demo activity stays in memory", async t => {
+test("legacy keepsakes, web and demo builds cannot unlock the cat", async t => {
   const now = new Date();
   const { values, saved } = mockBrowser(t, lib.demoCompanion(now));
-  values.set("wb-switch:star-pet:v1", JSON.stringify({ claimedAt: now.toISOString(), starsAtClaim: 3, petId: "orbit-fox" }));
+  values.set("wb-switch:star-pet:v1", JSON.stringify({ claimedAt: now.toISOString(), starsAtClaim: 3, petId: "comet-cat" }));
   const original = saved();
   const live = await loadStore();
-  assert.equal(await live.takeInvitation(now), false);
+  await live.checkCompanionStar();
+  await live.recordSwitch(switched);
+  assert.equal(live.useCompanion.getState().star, "locked");
+  window.__TAURI_INTERNALS__ = { invoke: async () => "starred" };
   const demo = await loadStore(true);
-  assert.equal(await demo.takeInvitation(now), true);
-  assert.equal(await demo.takeInvitation(now), false);
+  await demo.checkCompanionStar();
+  assert.equal(demo.useCompanion.getState().star, "locked");
   await demo.clearActivity();
   await demo.recordSwitch(switched);
   assert.deepEqual(demo.useCompanion.getState().companion.days, {});
   assert.deepEqual(saved(), original);
 });
 
-test("a failed write never displays an invitation or restores another tab's cleared counts", async t => {
+test("a failed write never restores another tab's cleared counts", async t => {
   const now = new Date();
   const { storage, saved } = mockBrowser(t, lib.demoCompanion(now));
-  const a = await loadStore();
-  const b = await loadStore();
+  const a = await verifiedStore();
+  const b = await verifiedStore();
   const write = storage.setItem;
   storage.setItem = () => { throw new Error("storage full"); };
-  assert.equal(await a.takeInvitation(now), false);
   await a.recordSwitch(switched);
   assert.equal(a.useCompanion.getState().temporary, true);
   storage.setItem = write;
@@ -160,7 +235,7 @@ test("a failed write never displays an invitation or restores another tab's clea
 
 test("lock denial falls back once and a rejection after execution never replays the write", async t => {
   const { saved } = mockBrowser(t);
-  const store = await loadStore();
+  const store = await verifiedStore();
   navigator.locks = { request: async () => { throw new Error("denied"); } };
   await store.recordSwitch(switched);
   navigator.locks.request = async (_, write) => { write(); throw new Error("released"); };

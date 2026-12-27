@@ -16,12 +16,11 @@ export interface Companion {
   enabled: boolean;
   scarf: number;
   accessory: Accessory;
-  inviteSeen: boolean;
   days: Record<string, Activity>;
 }
 
 export function initialCompanion(): Companion {
-  return { enabled: true, scarf: 0, accessory: "plain", inviteSeen: false, days: {} };
+  return { enabled: true, scarf: 0, accessory: "plain", days: {} };
 }
 
 function dayKey(day: Date) {
@@ -44,7 +43,6 @@ export function parseCompanion(raw: string | null, now: Date): Companion {
     const stored = JSON.parse(raw);
     if (!stored || typeof stored !== "object") return state;
     state.enabled = stored.enabled !== false;
-    state.inviteSeen = stored.inviteSeen === true;
     if (count(stored.scarf) < SCARVES.length) state.scarf = count(stored.scarf);
     if (ACCESSORIES.includes(stored.accessory)) state.accessory = stored.accessory;
     const from = dayKey(new Date(now.getFullYear() - 1, 0, 1));
@@ -96,11 +94,6 @@ export function activitySummary(state: Companion, now: Date, period: "week" | "y
 export function activeDays(state: Companion, now: Date) {
   const today = dayKey(now);
   return Object.keys(state.days).filter(day => day <= today).length;
-}
-
-export function canInvite(state: Companion, now: Date, legacyClaim: boolean) {
-  return state.enabled && !state.inviteSeen && !legacyClaim && activeDays(state, now) >= 3
-    && activitySummary(state, now, "week").switches > 0;
 }
 
 export function demoCompanion(now: Date): Companion {

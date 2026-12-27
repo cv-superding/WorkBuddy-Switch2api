@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CalendarDays, ChevronDown, Clock3, LockKeyhole, PawPrint, RefreshCw, Star } from "lucide-react";
-import { toast } from "sonner";
+import { CalendarDays, ChevronDown, Clock3, LockKeyhole, PawPrint, RefreshCw } from "lucide-react";
 import { CometCat } from "./comet-cat";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
@@ -11,9 +10,8 @@ import { ACCESSORIES, SCARVES, activeDays, activitySummary, reminders } from "@/
 import { formatCreditAmount } from "@/lib/credit-expiry-query";
 import { demoModeEnabled } from "@/lib/demo-mode";
 import { getLang, t } from "@/lib/i18n";
-import { GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import type { AccountMeta, CreditExpiry } from "@/lib/types";
-import { changeCompanion, takeInvitation, useCompanion } from "@/stores/companion";
+import { changeCompanion, useCompanion } from "@/stores/companion";
 import { ReportImage } from "./report-image";
 
 interface Props {
@@ -83,33 +81,9 @@ function ReminderDetails({ data }: { data: Notices }) {
   );
 }
 
-function StarInvitation({ dismiss }: { dismiss: () => void }) {
-  async function openProject() {
-    try {
-      await openReleaseUrl(GITHUB_REPOSITORY_URL);
-      dismiss();
-    } catch {
-      toast.error(t("settings.star.openFailed"));
-    }
-  }
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-      <div className="min-w-0 flex-1 basis-52">
-        <h3 className="text-sm font-medium">{t("换号时，少折腾了一点吗？")}</h3>
-        <p className="mt-1 text-xs leading-5 text-muted-foreground">{t("如果有，欢迎去 GitHub 给项目点颗星。")}</p>
-      </div>
-      <div className="flex flex-wrap items-center gap-1">
-        <Button type="button" size="sm" variant="ghost" onClick={dismiss}>{t("不再提醒")}</Button>
-        <Button type="button" size="sm" onClick={() => void openProject()}><Star aria-hidden />{t("去 GitHub 点 Star")}</Button>
-      </div>
-    </div>
-  );
-}
-
 function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices; empty: boolean; edition: string }) {
   const { companion, temporary } = useCompanion();
   const [period, setPeriod] = useState("today");
-  const [invite, setInvite] = useState(false);
   const art = useRef<SVGSVGElement>(null);
   const days = activeDays(companion, now);
   const today = period === "today";
@@ -119,19 +93,13 @@ function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices
     : date.format(report.from) + " – " + date.format(report.to);
   const mood = notices.warnings.length || notices.items.length ? "alert" : "sleep";
 
-  function selectPeriod(next: string) {
-    setPeriod(next);
-    setInvite(false);
-    if (next === "week") void takeInvitation(new Date()).then(setInvite);
-  }
-
   return <>
     <DialogTitle className="flex items-center gap-2 pr-7 text-base">
       <PawPrint className="size-5 text-primary" aria-hidden />{t("彗星猫")}
       {demoModeEnabled && <span className="text-xs font-normal text-muted-foreground">{t("示例数据")}</span>}
     </DialogTitle>
     <DialogDescription className="sr-only">{t("查看积分到期提醒、切号记录和装扮")}</DialogDescription>
-    <Tabs value={period} onValueChange={selectPeriod} activationMode="manual" className="min-w-0 gap-3">
+    <Tabs value={period} onValueChange={setPeriod} activationMode="manual" className="min-w-0 gap-3">
       <TabsList className="h-auto max-w-full flex-wrap justify-start" aria-label={t("彗星猫")}>
         <TabsTrigger value="today">{t("今日提醒")}</TabsTrigger>
         <TabsTrigger value="week">{t("本周小结")}</TabsTrigger>
@@ -182,13 +150,12 @@ function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices
         <ReportImage key={[companion.scarf, companion.accessory, days, report.from.getFullYear(),
           report.switches, report.copied, report.shared, report.days, getLang()].join("-")} art={art} report={report} />
       )}
-      {period === "week" && invite && report.switches > 0 && <StarInvitation dismiss={() => setInvite(false)} />}
     </Tabs>
   </>;
 }
 
 export function CompanionDialog(props: Props) {
-  const enabled = useCompanion(s => s.companion.enabled);
+  const enabled = useCompanion(s => s.star === "starred" && s.companion.enabled);
   return enabled ? <CompanionLauncher {...props} /> : null;
 }
 

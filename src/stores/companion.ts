@@ -1,16 +1,22 @@
 import { create } from "zustand";
+import { invoke } from "@tauri-apps/api/core";
 import { demoModeEnabled } from "../lib/demo-mode";
 import {
-  canInvite, COMPANION_KEY, demoCompanion, initialCompanion, parseCompanion, withSuccessfulSwitch,
+  COMPANION_KEY, demoCompanion, initialCompanion, parseCompanion, withSuccessfulSwitch,
   type Companion,
 } from "../lib/companion";
-import { readStarPetClaim } from "../lib/star-pet";
 import type { SwitchResult } from "../lib/types";
+
+type StarResult = "starred" | "unstarred" | "missingCli" | "loginRequired" | "unavailable";
+const AUTO_CHECK_KEY = "wb-switch:comet:check-on-start";
+const RECHECK_MS = 10 * 60_000;
 
 interface State {
   companion: Companion;
   temporary: boolean;
   celebration: number;
+  star: StarResult | "locked";
+  checking: boolean;
 }
 
 function readLocal(): Companion | null {
@@ -24,7 +30,37 @@ function readLocal(): Companion | null {
 const initial = demoModeEnabled ? demoCompanion(new Date()) : readLocal();
 export const useCompanion = create<State>(() => ({
   companion: initial ?? initialCompanion(), temporary: !initial, celebration: 0,
+  star: "locked", checking: false,
 }));
+
+let lastCheck = 0;
+function wantsCheck() {
+  try {
+    return localStorage.getItem(AUTO_CHECK_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Only a fresh response can unlock the pet. Storage remembers permission to recheck.
+export async function checkCompanionStar() {
+  if (demoModeEnabled || !("__TAURI_INTERNALS__" in window) || useCompanion.getState().checking) return;
+  useCompanion.setState({ checking: true });
+  let star: StarResult;
+  try {
+    star = await invoke<StarResult>("check_companion_star");
+  } catch {
+    star = "unavailable";
+  }
+  lastCheck = Date.now();
+  try {
+    if (star === "starred") localStorage.setItem(AUTO_CHECK_KEY, "1");
+    if (star === "unstarred") localStorage.removeItem(AUTO_CHECK_KEY);
+  } catch {
+    // The current check still applies until this session ends.
+  }
+  useCompanion.setState({ star, checking: false });
+}
 
 // The storage event alone cannot serialize simultaneous read-modify-write operations in two tabs.
 async function withWriteLock(write: () => boolean): Promise<boolean> {
@@ -45,7 +81,7 @@ async function withWriteLock(write: () => boolean): Promise<boolean> {
 }
 
 // A transient write failure can be retried on the next change, unless another tab
-// has since cleared the history, turned off recording or consumed the invitation.
+// has since cleared the history or turned off recording.
 let lastPersisted = initial;
 
 function keepTemporaryChanges(stored: Companion) {
@@ -85,7 +121,22 @@ export function watchCompanion() {
     useCompanion.setState({ companion, temporary: false });
   }
   window.addEventListener("storage", sync);
-  return () => window.removeEventListener("storage", sync);
+  function recheck() {
+    const { companion, star } = useCompanion.getState();
+    if (!companion.enabled || document.hidden || Date.now() - lastCheck < 60_000) return;
+    if (star === "starred" || wantsCheck()) void checkCompanionStar();
+  }
+  if (!("__TAURI_INTERNALS__" in window)) return () => window.removeEventListener("storage", sync);
+  recheck();
+  const timer = window.setInterval(recheck, RECHECK_MS);
+  window.addEventListener("focus", recheck);
+  document.addEventListener("visibilitychange", recheck);
+  return () => {
+    window.clearInterval(timer);
+    document.removeEventListener("visibilitychange", recheck);
+    window.removeEventListener("focus", recheck);
+    window.removeEventListener("storage", sync);
+  };
 }
 
 export function changeCompanion(changes: Partial<Pick<Companion, "enabled" | "accessory" | "scarf">>) {
@@ -97,16 +148,8 @@ export function clearActivity() {
 }
 
 export function recordSwitch(result: SwitchResult) {
-  if (demoModeEnabled || result?.ok !== true) return;
+  if (demoModeEnabled || result?.ok !== true || useCompanion.getState().star !== "starred") return;
   const now = new Date();
-  return update(current => current.enabled ? withSuccessfulSwitch(current, result, now) : null, true);
-}
-
-/** Only called on an explicit visit to the weekly report, never on render or on a timer. */
-export function takeInvitation(now: Date) {
-  return update(current => {
-    if (useCompanion.getState().temporary) return null;
-    if (!canInvite(current, now, !demoModeEnabled && Boolean(readStarPetClaim()))) return null;
-    return { ...current, inviteSeen: true };
-  });
+  return update(current => current.enabled && useCompanion.getState().star === "starred"
+    ? withSuccessfulSwitch(current, result, now) : null, true);
 }
