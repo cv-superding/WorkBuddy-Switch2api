@@ -26,7 +26,13 @@
   50% { transform: rotate(10deg); }
 }
 
+@keyframes comet-love {
+  from { opacity: 0; transform: translateY(8px) scale(.8); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 @media (prefers-reduced-motion: no-preference) {
+  .comet-love { animation: comet-love 200ms cubic-bezier(.23, 1, .32, 1); }
   .comet-hop { animation: comet-hop 250ms cubic-bezier(.77, 0, .175, 1); }
   .comet-wake {
     transform-origin: bottom;

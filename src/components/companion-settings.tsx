@@ -13,7 +13,7 @@ import { readStarPetClaim, STAR_PETS } from "@/lib/star-pet";
 import { GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import { changeCompanion, checkCompanionStar, clearActivity, useCompanion } from "@/stores/companion";
 
-function StarVerification() {
+export function StarVerification() {
   const { star, checking } = useCompanion();
   const verified = star === "starred";
   const messages = {
@@ -26,17 +26,23 @@ function StarVerification() {
   };
   const open = (url: string) => void openReleaseUrl(url).catch(() => toast.error(t("settings.star.openFailed")));
   return (
-    <div className="flex flex-wrap items-center gap-3 py-4">
+    <div className="flex min-w-0 flex-wrap items-center gap-3 py-4">
       <div className="min-w-0 flex-1 basis-60">
         <p role="status" className="flex items-center gap-2 text-sm font-medium">
           {verified ? <Check className="size-4 shrink-0 text-primary" aria-hidden /> : <LockKeyhole className="size-4 shrink-0" aria-hidden />}
           {checking ? t("正在验证 GitHub Star…") : messages[star]}
         </p>
-        {!verified && <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
+        {!verified && <div className="mt-1.5 space-y-2 text-xs leading-5 text-muted-foreground">
           {t("使用本机 GitHub CLI 登录的账号，只读查询本项目的 Star 状态。领取后会自动复查。")}
-          {" "}<button type="button" className="text-primary underline underline-offset-2" onClick={() => open("https://cli.github.com/")}>{t("安装 GitHub CLI")}</button>
-          <code className="ml-2 inline-block">gh auth login</code>
-        </p>}
+          <details key={star} open={star === "missingCli" || star === "loginRequired" || star === "unstarred"}>
+            <summary className="cursor-pointer text-primary">{t("如何确认 GitHub 账号？")}</summary>
+            <ol className="mt-1 list-decimal space-y-1 pl-5">
+              <li><button type="button" className="text-primary underline underline-offset-2" onClick={() => open("https://cli.github.com/")}>{t("安装 GitHub CLI")}</button></li>
+              <li>{t("在终端查看当前账号")} <code>gh auth status</code></li>
+              <li>{t("登录点 Star 的账号")} <code>gh auth login</code></li>
+            </ol>
+          </details>
+        </div>}
       </div>
       <div className="flex flex-wrap gap-2">
         {!verified && <Button type="button" variant="outline" size="sm" onClick={() => open(GITHUB_REPOSITORY_URL)}>
@@ -79,13 +85,13 @@ export function CompanionSettings() {
       <h2 id="settings-comet" className="px-1 text-[13px] font-medium leading-5">{t("彗星猫")}</h2>
       <Card className="min-w-0 gap-0 rounded-xl py-0 shadow-none">
         <CardContent className="divide-y px-4 sm:px-5">
-          {desktop && <StarVerification />}
-          {unlocked && <div className="flex items-center gap-3 py-4">
-            <CometCat className="size-12 shrink-0" scarf={companion.scarf} accessory={companion.accessory} mood={companion.enabled ? "awake" : "sleep"} />
+          {desktop && companion.enabled && <StarVerification />}
+          {desktop && <div className="flex items-center gap-3 py-4">
+            {unlocked && <CometCat className="size-12 shrink-0" scarf={companion.scarf} accessory={companion.accessory} mood={companion.enabled ? "awake" : "sleep"} />}
             <div className="min-w-0 flex-1">
-              <label htmlFor="comet-enabled" className="text-sm font-medium">{t("在账号管理页显示彗星猫")}</label>
+              <label htmlFor="comet-enabled" className="text-sm font-medium">{unlocked ? t("在账号管理页显示彗星猫") : t("显示彗星猫领取入口")}</label>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                {t("在本机按天汇总切换账号、复制和共享对话的次数。关闭后暂停记录。")}
+                {unlocked ? t("在本机按天汇总切换账号、复制和共享对话的次数。关闭后暂停记录。") : t("领取后可查看积分到期提醒、切号周报和装扮。关闭后暂停自动复查和记录。")}
               </p>
               {(temporary || demoModeEnabled) && <p className="mt-1 text-xs text-muted-foreground">{t("仅在本次会话保留")}</p>}
             </div>

@@ -7,8 +7,10 @@ import {
 } from "../lib/companion";
 import type { SwitchResult } from "../lib/types";
 
-type StarResult = "starred" | "unstarred" | "missingCli" | "loginRequired" | "unavailable";
+const STAR_RESULTS = ["starred", "unstarred", "missingCli", "loginRequired", "unavailable"] as const;
+type StarResult = typeof STAR_RESULTS[number];
 const AUTO_CHECK_KEY = "wb-switch:comet:check-on-start";
+const PAUSE_KEY = "wb-switch:comet:paused";
 const RECHECK_MS = 10 * 60_000;
 
 interface State {
@@ -21,7 +23,9 @@ interface State {
 
 function readLocal(): Companion | null {
   try {
-    return parseCompanion(localStorage.getItem(COMPANION_KEY), new Date());
+    const companion = parseCompanion(localStorage.getItem(COMPANION_KEY), new Date());
+    if (localStorage.getItem(PAUSE_KEY) === "1") companion.enabled = false;
+    return companion;
   } catch {
     return null;
   }
@@ -33,8 +37,12 @@ export const useCompanion = create<State>(() => ({
   star: "locked", checking: false,
 }));
 
-let lastCheck = 0;
+let lastCheck = -Infinity;
+let verificationVersion = 0;
+let sessionCheck: boolean | undefined;
+
 function wantsCheck() {
+  if (sessionCheck !== undefined) return sessionCheck;
   try {
     return localStorage.getItem(AUTO_CHECK_KEY) === "1";
   } catch {
@@ -42,22 +50,34 @@ function wantsCheck() {
   }
 }
 
+function invalidateVerification() {
+  verificationVersion++;
+  return { star: "locked", checking: false } as const;
+}
+
 // Only a fresh response can unlock the pet. Storage remembers permission to recheck.
 export async function checkCompanionStar() {
-  if (demoModeEnabled || !("__TAURI_INTERNALS__" in window) || useCompanion.getState().checking) return;
+  const { companion, checking } = useCompanion.getState();
+  if (demoModeEnabled || !("__TAURI_INTERNALS__" in window) || !companion.enabled || checking) return;
+  const version = verificationVersion;
   useCompanion.setState({ checking: true });
   let star: StarResult;
   try {
-    star = await invoke<StarResult>("check_companion_star");
+    const reply = await invoke<unknown>("check_companion_star");
+    star = STAR_RESULTS.find(value => value === reply) ?? "unavailable";
   } catch {
     star = "unavailable";
   }
+  if (version !== verificationVersion) return;
   lastCheck = Date.now();
-  try {
-    if (star === "starred") localStorage.setItem(AUTO_CHECK_KEY, "1");
-    if (star === "unstarred") localStorage.removeItem(AUTO_CHECK_KEY);
-  } catch {
-    // The current check still applies until this session ends.
+  if (star === "starred" || star === "unstarred") {
+    sessionCheck = star === "starred";
+    try {
+      if (sessionCheck) localStorage.setItem(AUTO_CHECK_KEY, "1");
+      else localStorage.removeItem(AUTO_CHECK_KEY);
+    } catch {
+      // Respect the latest confirmation in this session even if storage is unavailable.
+    }
   }
   useCompanion.setState({ star, checking: false });
 }
@@ -84,14 +104,28 @@ async function withWriteLock(write: () => boolean): Promise<boolean> {
 // has since cleared the history or turned off recording.
 let lastPersisted = initial;
 
-function keepTemporaryChanges(stored: Companion) {
-  return useCompanion.getState().temporary && JSON.stringify(stored) === JSON.stringify(lastPersisted);
+function reconcile(stored: Companion) {
+  const { companion, temporary } = useCompanion.getState();
+  if (!temporary || !lastPersisted) return { companion: stored, temporary: false };
+
+  // A change to the pause flag alone must not resurrect locally cleared days.
+  const previous = { ...lastPersisted, enabled: stored.enabled };
+  if (JSON.stringify(previous) !== JSON.stringify(stored)) return { companion: stored, temporary: false };
+  const enabled = stored.enabled === lastPersisted.enabled ? companion.enabled : stored.enabled;
+  return { companion: { ...companion, enabled }, temporary: true };
+}
+
+function applyCompanion(companion: Companion, temporary: boolean, celebrate = false) {
+  const wasEnabled = useCompanion.getState().companion.enabled;
+  const reset = wasEnabled && !companion.enabled ? invalidateVerification() : null;
+  useCompanion.setState(s => ({ ...reset, companion, temporary, celebration: s.celebration + Number(celebrate) }));
+  if (!demoModeEnabled && !wasEnabled && companion.enabled && wantsCheck()) void checkCompanionStar();
 }
 
 function update(change: (current: Companion) => Companion | null, celebrate = false) {
   return withWriteLock(() => {
     const stored = demoModeEnabled ? null : readLocal();
-    const current = stored && !keepTemporaryChanges(stored) ? stored : useCompanion.getState().companion;
+    const current = stored ? reconcile(stored).companion : useCompanion.getState().companion;
     const companion = change(current);
     if (!companion) return false;
 
@@ -106,7 +140,7 @@ function update(change: (current: Companion) => Companion | null, celebrate = fa
         // An unavailable store must not turn a completed account switch into a failure.
       }
     }
-    useCompanion.setState(s => ({ companion, temporary, celebration: s.celebration + Number(celebrate) }));
+    applyCompanion(companion, temporary, celebrate);
     return !temporary;
   });
 }
@@ -114,17 +148,22 @@ function update(change: (current: Companion) => Companion | null, celebrate = fa
 export function watchCompanion() {
   if (demoModeEnabled) return;
   function sync(event: StorageEvent) {
-    if (event.key !== COMPANION_KEY && event.key !== null) return;
-    const companion = readLocal();
-    if (!companion || keepTemporaryChanges(companion)) return;
-    lastPersisted = companion;
-    useCompanion.setState({ companion, temporary: false });
+    if (event.key === AUTO_CHECK_KEY || event.key === null) {
+      sessionCheck = undefined;
+      if (!wantsCheck()) useCompanion.setState(invalidateVerification());
+    }
+    if (event.key !== COMPANION_KEY && event.key !== PAUSE_KEY && event.key !== null) return;
+    const stored = readLocal();
+    if (!stored) return;
+    const { companion, temporary } = reconcile(stored);
+    lastPersisted = stored;
+    applyCompanion(companion, temporary);
   }
   window.addEventListener("storage", sync);
   function recheck() {
-    const { companion, star } = useCompanion.getState();
+    const { companion } = useCompanion.getState();
     if (!companion.enabled || document.hidden || Date.now() - lastCheck < 60_000) return;
-    if (star === "starred" || wantsCheck()) void checkCompanionStar();
+    if (wantsCheck()) void checkCompanionStar();
   }
   if (!("__TAURI_INTERNALS__" in window)) return () => window.removeEventListener("storage", sync);
   recheck();
@@ -139,8 +178,25 @@ export function watchCompanion() {
   };
 }
 
-export function changeCompanion(changes: Partial<Pick<Companion, "enabled" | "accessory" | "scarf">>) {
-  return update(current => ({ ...current, ...changes }));
+export async function changeCompanion(changes: Partial<Pick<Companion, "enabled" | "accessory" | "scarf">>) {
+  const { companion, temporary } = useCompanion.getState();
+  if (changes.enabled === false && companion.enabled) {
+    // The WebView may close before the Web Lock is granted. Persist the opt-out
+    // immediately, without overwriting another window's counts or outfit.
+    if (!demoModeEnabled) {
+      try { localStorage.setItem(PAUSE_KEY, "1"); } catch { /* Fall back to the normal write. */ }
+    }
+    applyCompanion({ ...companion, enabled: false }, temporary);
+  }
+  const saved = await update(current => ({ ...current, ...changes }));
+  if (saved && !demoModeEnabled && changes.enabled === true) {
+    try {
+      localStorage.removeItem(PAUSE_KEY);
+    } catch {
+      return false;
+    }
+  }
+  return saved;
 }
 
 export function clearActivity() {

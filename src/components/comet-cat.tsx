@@ -1,5 +1,5 @@
 import { useId, type Ref } from "react";
-import { SCARVES, type Companion } from "@/lib/companion";
+import { SCARVES, SCENE_MILESTONES, type Companion } from "@/lib/companion";
 import "./comet-cat.css";
 
 type Props = Pick<Companion, "scarf" | "accessory"> & {
@@ -13,6 +13,7 @@ type Props = Pick<Companion, "scarf" | "accessory"> & {
 export function CometCat({ scarf, accessory, sceneDays, mood = "awake", className, ref }: Props) {
   const id = useId();
   const scene = sceneDays !== undefined;
+  const [trees, cabin, stars] = SCENE_MILESTONES;
   return (
     <svg ref={ref} xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className={className}
       viewBox={scene ? "0 0 288 210" : "46 0 193 201"}>
@@ -26,10 +27,10 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
       {scene && <>
         <circle cx="149" cy="99" r="82" fill="var(--sun)" opacity=".69"/>
         <path d="M-33 209Q16 170 53 171T153 162Q194 163 226 138T315 126V222H-33Z" fill={`url(#${id}-hill)`}/>
-        {sceneDays >= 1 && (
+        {sceneDays >= trees.days && (
           <g opacity=".95"><use href={`#${id}-pine`} transform="translate(278 145) scale(.87)"/><use href={`#${id}-pine`} transform="translate(267 149) scale(.56)"/><use href={`#${id}-pine`} transform="translate(41 176) scale(.55)"/></g>
         )}
-        {sceneDays >= 3 && (
+        {sceneDays >= cabin.days && (
           <g stroke="#376558" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5">
             <path d="M241 126V108H247V126" fill="#66927b"/><path d="M224 146V126L239 112L254 127V146Z" fill="#ffedbd"/>
             <path d="M220 127L238 109L257 126L254 129L238 115L223 130Z" fill="#468572"/><rect x="234" y="130" width="8" height="12" rx="2" fill="#ffc758"/>
@@ -37,11 +38,11 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
           </g>
         )}
         <path d="M38 210Q71 174 166 166Q218 134 296 139V215Z" fill="var(--low)"/>
-        {sceneDays >= 3 && (
+        {sceneDays >= cabin.days && (
           <path d="M237 143Q211 152 237 160T240 173Q227 179 229 188" stroke="var(--sun)" fill="none" strokeWidth="5" opacity=".69"/>
         )}
         <g fill="var(--spark)"><use href={`#${id}-twinkle`} transform="translate(47 72) scale(1.4)"/><use href={`#${id}-twinkle`} transform="translate(212 49)"/><use href={`#${id}-twinkle`} transform="translate(78 25) scale(.8)"/><circle cx="42" cy="113" r="2.8"/><circle cx="199" cy="21" r="2"/><circle cx="229" cy="66" r="2.2"/></g>
-        {sceneDays >= 7 && (
+        {sceneDays >= stars.days && (
           <g fill="var(--sun)"><use href={`#${id}-twinkle`} transform="translate(246 29) scale(1.2)"/><use href={`#${id}-twinkle`} transform="translate(59 128)"/><circle cx="23" cy="87" r="2"/><circle cx="223" cy="94" r="2.4"/></g>
         )}
         <ellipse cx="150" cy="189" rx="89" ry="10" fill="#28644d" opacity=".21"/>

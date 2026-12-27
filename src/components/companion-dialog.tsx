@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { CalendarDays, ChevronDown, Clock3, LockKeyhole, PawPrint, RefreshCw } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, Clock3, Heart, House, LockKeyhole, PawPrint, Sparkles, Trees } from "lucide-react";
+import { toast } from "sonner";
+import { isDesktop } from "@/lib/api";
+import { StarVerification } from "./companion-settings";
 import { CometCat } from "./comet-cat";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { accountAccessNotice } from "@/lib/account-access";
 import { displayName } from "@/lib/account-display";
-import { ACCESSORIES, SCARVES, activeDays, activitySummary, reminders } from "@/lib/companion";
+import { ACCESSORIES, SCARVES, SCENE_MILESTONES, activeDays, activitySummary, reminders } from "@/lib/companion";
 import { formatCreditAmount } from "@/lib/credit-expiry-query";
 import { demoModeEnabled } from "@/lib/demo-mode";
 import { getLang, t } from "@/lib/i18n";
@@ -23,6 +26,55 @@ interface Props {
 
 type Notices = ReturnType<typeof reminders>;
 const outfits = { plain: "星星", hat: "帽子", glasses: "眼镜", laptop: "电脑" };
+const scarfNames = ["薄荷绿", "葡萄紫", "珊瑚橙", "晴空蓝"];
+const scenery = [Trees, House, Sparkles];
+
+function Wardrobe({ days }: { days: number }) {
+  const companion = useCompanion(s => s.companion);
+  const next = SCENE_MILESTONES.find(item => days < item.days);
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+        <span className="font-medium">{t("有 {n} 天切过账号", { n: days })}</span>
+        <span className="text-muted-foreground">{next ? t("再切号 {n} 天，点亮{item}", { n: next.days - days, item: t(next.name) }) : t("山谷已全部点亮")}</span>
+      </div>
+      <ol className="grid grid-cols-3 gap-1.5">
+        {SCENE_MILESTONES.map((item, index) => {
+          const Icon = scenery[index];
+          return <li key={item.days} data-active={days >= item.days}
+            className="flex flex-wrap items-center justify-center gap-1 rounded-lg bg-muted px-1 py-2 text-xs text-muted-foreground data-[active=true]:bg-primary/10 data-[active=true]:text-primary">
+            <Icon className="size-4" aria-hidden />{t(item.name)} · {item.days}
+            {days >= item.days && <Check className="size-3.5" aria-label={t("已点亮")} />}
+          </li>;
+        })}
+      </ol>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3" role="group" aria-label={t("围巾")}>
+        <span className="text-sm font-medium">{t("围巾")} · {t(scarfNames[companion.scarf])}</span>
+        <div className="flex gap-1">
+          {SCARVES.map((color, index) => (
+            <button key={color} type="button" className="ui-press grid size-9 cursor-pointer place-items-center rounded-full hover:bg-muted focus-visible:outline-ring aria-pressed:ring-2 aria-pressed:ring-primary"
+              aria-label={t(scarfNames[index])} title={t(scarfNames[index])} aria-pressed={companion.scarf === index}
+              onClick={() => void changeCompanion({ scarf: index })}>
+              <span className="grid size-6 place-items-center rounded-full text-white" style={{ backgroundColor: color }}>
+                {companion.scarf === index && <Check aria-hidden className="size-4" />}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group" aria-label={t("换装")}>
+        {ACCESSORIES.map(accessory => (
+          <Button type="button" key={accessory} aria-pressed={companion.accessory === accessory}
+            className="h-auto min-w-0 flex-col gap-1 rounded-xl p-2 text-xs aria-pressed:border-primary aria-pressed:bg-primary/5 aria-pressed:text-primary"
+            variant="outline" onClick={() => void changeCompanion({ accessory })}>
+            <CometCat scarf={companion.scarf} accessory={accessory} className="size-12" />
+            {t(outfits[accessory])}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function timeLabel(expiry: number, today: boolean) {
   return new Date(expiry).toLocaleString(getLang(), {
@@ -81,10 +133,21 @@ function ReminderDetails({ data }: { data: Notices }) {
   );
 }
 
-function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices; empty: boolean; edition: string }) {
+function Journal({ now, notices, empty, edition, welcome }: { now: Date; notices: Notices; empty: boolean; edition: string; welcome: boolean }) {
   const { companion, temporary } = useCompanion();
-  const [period, setPeriod] = useState("today");
+  const [period, setPeriod] = useState(welcome ? "wardrobe" : "today");
+  const [pats, setPats] = useState(0);
+  const wardrobe = period === "wardrobe";
   const art = useRef<SVGSVGElement>(null);
+  const petButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (welcome) petButton.current?.focus({ preventScroll: true });
+  }, [welcome]);
+  useEffect(() => {
+    if (!pats) return;
+    const timeout = window.setTimeout(() => setPats(0), 1400);
+    return () => window.clearTimeout(timeout);
+  }, [pats]);
   const days = activeDays(companion, now);
   const today = period === "today";
   const report = activitySummary(companion, now, period === "year" ? "year" : period === "lastWeek" ? "lastWeek" : "week");
@@ -105,9 +168,14 @@ function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices
         <TabsTrigger value="week">{t("本周小结")}</TabsTrigger>
         <TabsTrigger value="lastWeek">{t("上周小结")}</TabsTrigger>
         <TabsTrigger value="year">{t("年度报告")}</TabsTrigger>
+        <TabsTrigger value="wardrobe">{t("换装")}</TabsTrigger>
       </TabsList>
       <div className="comet-scene grid min-w-0 items-center overflow-hidden rounded-xl text-center sm:min-h-52 sm:grid-cols-[53%_47%] sm:text-left">
         <div className="min-w-0 px-4 pt-5 sm:py-5 sm:pr-0 sm:pl-6">
+          <TabsContent value="wardrobe">
+            <h3 className="text-xl font-semibold">{welcome ? t("彗星猫来啦！") : t("彗星猫的衣橱")}</h3>
+            <p className="mt-2 text-sm">{t("摸摸猫咪，给它挑一套装扮。")}</p>
+          </TabsContent>
           <TabsContent value="today">
             <p className="mb-2 flex items-center justify-center gap-1.5 text-xs font-medium text-primary sm:justify-start">
               <Clock3 className="size-4" aria-hidden />{edition} · {date.format(now)}
@@ -127,23 +195,21 @@ function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices
             </TabsContent>
           ))}
         </div>
-        <CometCat ref={art} scarf={companion.scarf} accessory={companion.accessory} sceneDays={days}
-          mood={today ? mood : "awake"} className="w-48 self-end justify-self-center overflow-visible sm:w-full" />
+        <button ref={petButton} type="button" aria-label={t("摸摸彗星猫")} onClick={() => setPats(n => n + 1)}
+          className="relative w-48 max-w-full cursor-pointer self-end justify-self-center rounded-xl focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-ring sm:w-full">
+          <CometCat ref={art} scarf={companion.scarf} accessory={companion.accessory} sceneDays={days}
+            mood={pats ? "happy" : today ? mood : "awake"} className={pats ? "comet-hop w-full" : "w-full"} />
+          {pats > 0 && <span key={pats} className="comet-love absolute top-[18%] right-[12%] rounded-full bg-card p-2 text-rose-500 shadow-sm" aria-hidden>
+            <Heart className="size-4 fill-current" />
+          </span>}
+        </button>
       </div>
+      {wardrobe && <Wardrobe days={days} />}
       <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <LockKeyhole className="size-3.5" aria-hidden />{temporary || demoModeEnabled ? t("仅在本次会话保留") : t("记录仅保存在本机")}
         </span>
-        <div className="flex flex-wrap gap-1">
-          <Button type="button" variant="ghost" size="sm" className="text-xs"
-            onClick={() => changeCompanion({ scarf: (companion.scarf + 1) % SCARVES.length })}>
-            <span aria-hidden className="size-3 rounded-full" style={{ backgroundColor: SCARVES[companion.scarf] }} />{t("换条围巾")}
-          </Button>
-          <Button type="button" variant="ghost" size="sm" className="text-xs"
-            onClick={() => changeCompanion({ accessory: ACCESSORIES[(ACCESSORIES.indexOf(companion.accessory) + 1) % ACCESSORIES.length] })}>
-            <RefreshCw aria-hidden />{t("换装")} · {t(outfits[companion.accessory])}
-          </Button>
-        </div>
+        <span role="status" className="text-primary">{pats ? t("呼噜呼噜…") : ""}</span>
       </div>
       {today && <ReminderDetails data={notices} />}
       {period === "year" && report.switches > 0 && (
@@ -155,29 +221,57 @@ function Journal({ now, notices, empty, edition }: { now: Date; notices: Notices
 }
 
 export function CompanionDialog(props: Props) {
-  const enabled = useCompanion(s => s.star === "starred" && s.companion.enabled);
-  return enabled ? <CompanionLauncher {...props} /> : null;
+  const enabled = useCompanion(s => s.companion.enabled);
+  if (!enabled || demoModeEnabled || !isDesktop()) return null;
+  return <CompanionLauncher {...props} />;
+}
+
+function ClaimCompanion() {
+  async function hide() {
+    const saved = await changeCompanion({ enabled: false });
+    if (saved) toast.success(t("已隐藏，可在设置里重新显示彗星猫入口。"));
+    else toast.error(t("本机存储不可写，此设置仅在本次会话生效。"));
+  }
+
+  return (
+    <div className="min-w-0">
+      <DialogTitle className="flex items-center gap-2 pr-8 text-base">
+        <PawPrint className="size-5 text-primary" aria-hidden />{t("领取彗星猫")}
+      </DialogTitle>
+      <DialogDescription className="mt-3 text-sm leading-6">
+        {t("彗星猫会提醒你哪些积分即将到期，整理每周切号记录。摸摸它，或给它换一套装扮。")}
+      </DialogDescription>
+      <StarVerification />
+      <button type="button" className="min-h-8 cursor-pointer text-xs text-muted-foreground hover:underline focus-visible:outline-ring" onClick={hide}>
+        {t("隐藏账号页入口")}
+      </button>
+    </div>
+  );
 }
 
 function CompanionLauncher({ accounts, credits, loading, edition }: Props) {
-  const { companion, celebration } = useCompanion();
+  const { companion, celebration, star } = useCompanion();
+  const unlocked = star === "starred";
+  const [welcome, setWelcome] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const [open, setOpen] = useState(false);
   const [happy, setHappy] = useState(false);
   const lastSwitch = useRef(celebration);
-  const notices = reminders(accounts, credits, loading, now);
-  const alert = notices.warnings.length > 0 || notices.items.length > 0;
-  const label = notices.warnings.length ? t("账号提醒") : notices.items.length ? t("积分到期提醒") : t("彗星猫");
+  const notices = unlocked ? reminders(accounts, credits, loading, now) : null;
+  const alert = notices && (notices.warnings.length > 0 || notices.items.length > 0);
+  const label = notices?.warnings.length ? t("账号提醒") : notices?.items.length ? t("积分到期提醒") : t("彗星猫");
 
   useEffect(() => {
+    if (!unlocked) return;
     const update = () => setNow(new Date());
+    update();
     const timer = window.setInterval(update, 60_000);
     document.addEventListener("visibilitychange", update);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [unlocked]);
 
   useEffect(() => {
     if (lastSwitch.current === celebration) return;
@@ -188,16 +282,23 @@ function CompanionLauncher({ accounts, credits, loading, edition }: Props) {
   }, [celebration]);
 
   return (
-    <Dialog open={open} onOpenChange={next => { setNow(new Date()); setOpen(next); }}>
+    <Dialog open={open} onOpenChange={next => {
+      if (next) {
+        setNow(new Date());
+        setWelcome(!unlocked);
+      }
+      setOpen(next);
+    }}>
       <DialogTrigger asChild>
-        <Button type="button" variant="ghost" className="h-10 gap-1 rounded-full bg-primary/5 pr-3 pl-1 text-xs text-primary hover:bg-primary/10" aria-label={alert ? t("彗星猫") + " · " + label : label}>
-          <CometCat scarf={companion.scarf} accessory={companion.accessory} mood={happy ? "happy" : alert ? "alert" : "sleep"}
-            className={happy ? "comet-hop size-9" : "comet-wake size-9"} />
-          {label}
+        <Button type="button" variant="ghost" className="h-10 gap-1 rounded-full bg-primary/5 px-2! text-xs text-primary hover:bg-primary/10 @max-2xl:size-9 @max-2xl:p-0!"
+          title={unlocked ? label : t("领取彗星猫")} aria-label={!unlocked ? t("领取彗星猫") : alert ? t("彗星猫") + " · " + label : label}>
+          {unlocked ? <CometCat scarf={companion.scarf} accessory={companion.accessory} mood={happy ? "happy" : alert ? "alert" : "sleep"}
+            className={happy ? "comet-hop size-9" : "comet-wake size-9"} /> : <PawPrint className="size-4" aria-hidden />}
+          <span className="@max-2xl:sr-only">{unlocked ? label : t("领取彗星猫")}</span>
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] min-w-0 gap-3 overflow-y-auto rounded-2xl bg-card p-4 motion-reduce:animate-none sm:max-w-[610px] sm:p-5">
-        <Journal now={now} notices={notices} empty={accounts.length === 0} edition={edition} />
+      <DialogContent className="max-h-[90dvh] min-w-0 grid-cols-[minmax(0,1fr)] gap-3 overflow-y-auto overscroll-contain rounded-2xl bg-card p-4 motion-reduce:animate-none sm:max-w-[610px] sm:p-5">
+        {notices ? <Journal now={now} notices={notices} empty={accounts.length === 0} edition={edition} welcome={welcome} /> : <ClaimCompanion />}
       </DialogContent>
     </Dialog>
   );

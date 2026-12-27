@@ -3,6 +3,11 @@ import type { AccountMeta, CreditExpiry, SwitchResult } from "./types";
 export const COMPANION_KEY = "wb-switch:comet:v1";
 export const SCARVES = ["#168c72", "#7462bd", "#dc6348", "#3a86c8"] as const;
 export const ACCESSORIES = ["plain", "hat", "glasses", "laptop"] as const;
+export const SCENE_MILESTONES = [
+  { days: 1, name: "松树" },
+  { days: 3, name: "小屋" },
+  { days: 7, name: "星光" },
+] as const;
 export type Accessory = typeof ACCESSORIES[number];
 
 interface Activity {

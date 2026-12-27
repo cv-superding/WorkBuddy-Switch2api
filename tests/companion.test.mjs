@@ -4,6 +4,8 @@ import { runnerImport } from "vite";
 
 const { module: lib } = await runnerImport("./src/lib/companion.ts", { configFile: false });
 const { COMPANION_KEY, initialCompanion, withSuccessfulSwitch, activitySummary, reminders } = lib;
+const AUTO_CHECK_KEY = "wb-switch:comet:check-on-start";
+const settle = () => new Promise(resolve => setImmediate(resolve));
 const switched = { ok: true, account: "private-account", sessionCopy: { copied: [{ id: "private-session" }] }, sessionShare: { shared: 2 } };
 
 test("local weeks cross the new year and annual totals restart on January 1", () => {
@@ -60,7 +62,7 @@ test("only a fresh star unlocks recording, including after a restart or a failed
   await store.recordSwitch(switched);
   const recorded = saved();
   assert.equal(activitySummary(recorded, new Date(), "week").switches, 1);
-  assert.equal(values.get("wb-switch:comet:check-on-start"), "1");
+  assert.equal(values.get(AUTO_CHECK_KEY), "1");
   assert.equal((await loadStore()).useCompanion.getState().star, "locked");
   result = new Error("offline");
   await store.checkCompanionStar();
@@ -75,7 +77,7 @@ test("only a fresh star unlocks recording, including after a restart or a failed
   await store.checkCompanionStar();
   resume();
   await queued;
-  assert.equal(values.has("wb-switch:comet:check-on-start"), false);
+  assert.equal(values.has(AUTO_CHECK_KEY), false);
   assert.deepEqual(saved(), recorded);
 });
 
@@ -117,6 +119,8 @@ function mockBrowser(t, initial = initialCompanion()) {
     removeItem: key => values.delete(key),
   };
   const browser = { localStorage: storage, navigator: {}, window: new EventTarget(), document: new EventTarget() };
+  browser.window.setInterval = () => 1;
+  browser.window.clearInterval = () => {};
   for (const [name, value] of Object.entries(browser)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { configurable: true, value });
@@ -146,7 +150,6 @@ async function verifiedStore() {
 test("recheck on startup and focus locks the cat after unstarring and stops polling", async t => {
   const { values, saved } = mockBrowser(t);
   const store = await loadStore();
-  const settle = () => new Promise(resolve => setImmediate(resolve));
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   let checks = 0;
@@ -157,7 +160,7 @@ test("recheck on startup and focus locks the cat after unstarring and stops poll
   const first = store.watchCompanion();
   assert.equal(checks, 0);
   first();
-  values.set("wb-switch:comet:check-on-start", "1");
+  values.set(AUTO_CHECK_KEY, "1");
   const stop = store.watchCompanion();
   await settle();
   assert.equal(store.useCompanion.getState().star, "starred");
@@ -177,6 +180,160 @@ test("recheck on startup and focus locks the cat after unstarring and stops poll
   await store.recordSwitch(switched);
   assert.deepEqual(saved().days, {});
   stop();
+});
+
+test("re-enabling after a restart immediately rechecks a previous star and waits for confirmation", async t => {
+  const { saved, values } = mockBrowser(t);
+  const first = await verifiedStore();
+  await first.changeCompanion({ enabled: false });
+  assert.equal(first.useCompanion.getState().star, "locked");
+  assert.equal(values.get(AUTO_CHECK_KEY), "1");
+  const store = await loadStore();
+  const pending = [];
+  window.__TAURI_INTERNALS__ = { invoke: () => new Promise(resolve => pending.push(resolve)) };
+  const stop = store.watchCompanion();
+  const disabledCheck = store.checkCompanionStar();
+  assert.equal(pending.length, 0);
+  await disabledCheck;
+  assert.equal(await store.changeCompanion({ enabled: true }), true);
+  assert.equal(pending.length, 1);
+  const { getState } = store.useCompanion;
+  assert.equal(getState().checking, true);
+  assert.equal(getState().star, "locked");
+  await store.recordSwitch(switched);
+  assert.deepEqual(saved().days, {});
+  pending[0]("starred");
+  await settle();
+  assert.equal(getState().star, "starred");
+  await store.changeCompanion({ enabled: false });
+  await store.changeCompanion({ enabled: true });
+  assert.equal(pending.length, 2);
+  assert.equal(getState().star, "locked");
+  pending[1]("unstarred");
+  await settle();
+  assert.equal(getState().star, "unstarred");
+  assert.equal(values.has(AUTO_CHECK_KEY), false);
+  await store.changeCompanion({ enabled: false });
+  await store.changeCompanion({ enabled: true });
+  assert.equal(pending.length, 2);
+  stop();
+});
+
+test("closing immediately after pausing prevents a startup check even before the settings lock is granted", async t => {
+  const { saved } = mockBrowser(t);
+  const store = await verifiedStore();
+  let release;
+  navigator.locks = { request: (_, write) => new Promise(resolve => { release = () => resolve(write()); }) };
+  const pending = store.changeCompanion({ enabled: false });
+  assert.equal(saved().enabled, true);
+  const restarted = await loadStore();
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { invoke: async () => { checks++; return "starred"; } };
+  const stop = restarted.watchCompanion();
+  assert.equal(restarted.useCompanion.getState().companion.enabled, false);
+  assert.equal(checks, 0);
+  release();
+  await pending;
+  delete navigator.locks;
+  await restarted.changeCompanion({ enabled: true });
+  assert.equal(checks, 1);
+  assert.equal((await loadStore()).useCompanion.getState().companion.enabled, true);
+  stop();
+});
+
+test("disabling invalidates pending checks before the write lock and stale results cannot win after re-enabling", async t => {
+  const { values } = mockBrowser(t);
+  const store = await loadStore();
+  const pending = [];
+  window.__TAURI_INTERNALS__ = { invoke: () => new Promise(resolve => pending.push(resolve)) };
+  const { getState } = store.useCompanion;
+  const checking = store.checkCompanionStar();
+  let release;
+  navigator.locks = { request: (_, write) => new Promise(resolve => { release = () => resolve(write()); }) };
+  const disabling = store.changeCompanion({ enabled: false });
+  pending[0]("starred");
+  await checking;
+  assert.equal(getState().star, "locked");
+  assert.equal(getState().checking, false);
+  assert.equal(values.has(AUTO_CHECK_KEY), false);
+  release();
+  await disabling;
+  delete navigator.locks;
+  await store.changeCompanion({ enabled: true });
+  assert.equal(pending.length, 1);
+  const oldCheck = store.checkCompanionStar();
+  await store.changeCompanion({ enabled: false });
+  await store.changeCompanion({ enabled: true });
+  const newCheck = store.checkCompanionStar();
+  pending[1]("starred");
+  await oldCheck;
+  assert.equal(getState().checking, true);
+  assert.equal(getState().star, "locked");
+  assert.equal(values.has(AUTO_CHECK_KEY), false);
+  pending[2]("unstarred");
+  await newCheck;
+  assert.equal(getState().star, "unstarred");
+});
+
+test("unexpected replies fail closed and a previous verification can retry after a temporary error", async t => {
+  const { values, saved } = mockBrowser(t);
+  const store = await verifiedStore();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { invoke: async () => ++checks === 1 ? { status: "starred" } : "starred" };
+  const stop = store.watchCompanion();
+  await store.checkCompanionStar();
+  assert.equal(store.useCompanion.getState().star, "unavailable");
+  assert.equal(values.get(AUTO_CHECK_KEY), "1");
+  await store.recordSwitch(switched);
+  assert.deepEqual(saved().days, {});
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(checks, 1);
+  now += 60_000;
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  assert.equal(store.useCompanion.getState().star, "starred");
+  stop();
+});
+
+test("disabling and revoking a star in another window invalidate the local verification", async t => {
+  const { values } = mockBrowser(t);
+  const store = await verifiedStore();
+  const stop = store.watchCompanion();
+  const sync = key => window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  const { getState } = store.useCompanion;
+  values.set(COMPANION_KEY, JSON.stringify({ ...initialCompanion(), enabled: false }));
+  sync(COMPANION_KEY);
+  assert.equal(getState().star, "locked");
+  let reply;
+  window.__TAURI_INTERNALS__ = { invoke: () => new Promise(resolve => { reply = resolve; }) };
+  values.set(COMPANION_KEY, JSON.stringify(initialCompanion()));
+  sync(COMPANION_KEY);
+  assert.equal(getState().checking, true);
+  values.delete(AUTO_CHECK_KEY);
+  sync(AUTO_CHECK_KEY);
+  reply("starred");
+  await settle();
+  assert.equal(getState().checking, false);
+  assert.equal(getState().star, "locked");
+  assert.equal(values.has(AUTO_CHECK_KEY), false);
+  stop();
+});
+
+test("unstarring stops automatic retries for the session even if marker removal fails", async t => {
+  const { storage } = mockBrowser(t);
+  const store = await verifiedStore();
+  storage.removeItem = () => { throw new Error("access denied"); };
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { invoke: async () => ++checks === 1 ? "unstarred" : "starred" };
+  await store.checkCompanionStar();
+  await store.changeCompanion({ enabled: false });
+  await store.changeCompanion({ enabled: true });
+  assert.equal(checks, 1);
+  assert.equal(store.useCompanion.getState().star, "locked");
+  await store.checkCompanionStar();
+  assert.equal(store.useCompanion.getState().star, "starred");
 });
 
 test("two tabs serialize recording, disable, and clear even without storage events", async t => {
@@ -204,14 +361,21 @@ test("legacy keepsakes, web and demo builds cannot unlock the cat", async t => {
   const { values, saved } = mockBrowser(t, lib.demoCompanion(now));
   values.set("wb-switch:star-pet:v1", JSON.stringify({ claimedAt: now.toISOString(), starsAtClaim: 3, petId: "comet-cat" }));
   const original = saved();
+  values.set(AUTO_CHECK_KEY, "1");
   const live = await loadStore();
   await live.checkCompanionStar();
+  await live.changeCompanion({ enabled: false });
+  await live.changeCompanion({ enabled: true });
   await live.recordSwitch(switched);
   assert.equal(live.useCompanion.getState().star, "locked");
-  window.__TAURI_INTERNALS__ = { invoke: async () => "starred" };
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { invoke: async () => { checks++; return "starred"; } };
   const demo = await loadStore(true);
   await demo.checkCompanionStar();
+  await demo.changeCompanion({ enabled: false });
+  await demo.changeCompanion({ enabled: true });
   assert.equal(demo.useCompanion.getState().star, "locked");
+  assert.equal(checks, 0);
   await demo.clearActivity();
   await demo.recordSwitch(switched);
   assert.deepEqual(demo.useCompanion.getState().companion.days, {});
