@@ -15,6 +15,31 @@ applyTheme(getThemePreference());
 const stopWatchingSystemTheme = watchSystemTheme();
 if (import.meta.hot) import.meta.hot.dispose(stopWatchingSystemTheme);
 
+// Update before React and Radix handle activation, including inside their portals.
+const inputRoot = document.documentElement;
+function setInputMode(mode: "keyboard" | "pointer" | "hover") {
+  if (inputRoot.dataset.uiInput !== mode) inputRoot.dataset.uiInput = mode;
+}
+const setKeyboardInput = () => setInputMode("keyboard");
+const setPointerInput = () => setInputMode("pointer");
+function setHoverInput(event: PointerEvent) {
+  if (event.pointerType !== "touch" && (event.movementX || event.movementY) && inputRoot.dataset.uiInput !== "pointer") {
+    setInputMode("hover");
+  }
+}
+document.addEventListener("keydown", setKeyboardInput, true);
+document.addEventListener("pointerdown", setPointerInput, true);
+document.addEventListener("pointermove", setHoverInput, true);
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    document.removeEventListener("keydown", setKeyboardInput, true);
+    document.removeEventListener("pointerdown", setPointerInput, true);
+    document.removeEventListener("pointermove", setHoverInput, true);
+    delete inputRoot.dataset.uiInput;
+  });
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <App />

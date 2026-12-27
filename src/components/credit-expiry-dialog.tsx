@@ -116,7 +116,7 @@ export function CreditExpiryDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto overscroll-contain bg-card p-4 sm:max-w-2xl sm:p-6">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <CalendarClock className="size-4" />
@@ -176,7 +176,7 @@ export function CreditExpiryDialog({
               </span>
               <span className="text-xs text-muted-foreground">{t("按到期积分降序 · 点账号展开明细")}</span>
             </div>
-            <div className="mt-3 max-h-[55vh] space-y-2 overflow-y-auto pr-1">
+            <div className="space-y-2 sm:max-h-[55vh] sm:overflow-y-auto sm:pr-1">
               {rows.length === 0 ? (
                 <div className="py-10 text-center text-sm text-muted-foreground">{t("当前档位没有账号。")}</div>
               ) : (
@@ -188,7 +188,7 @@ export function CreditExpiryDialog({
                     <div key={row.accountId} className="min-w-0 overflow-hidden rounded-lg border">
                       <button
                         type="button"
-                        className="flex w-full min-w-0 items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-accent/60 disabled:hover:bg-transparent"
+                        className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-3 py-2.5 text-left hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:hover:bg-transparent sm:flex"
                         onClick={() => hasPackages && toggle(row.accountId)}
                         aria-expanded={isExpanded}
                         disabled={!hasPackages}
@@ -198,19 +198,19 @@ export function CreditExpiryDialog({
                         ) : (
                           <span className="w-4 shrink-0" />
                         )}
-                        <span className="min-w-0 truncate text-sm font-medium">{row.accountName}</span>
-                        {badge && <Badge variant={badge.variant} className="shrink-0 text-[10px]">{badge.label}</Badge>}
+                        <span className="min-w-0 truncate text-sm font-medium" title={row.accountName}>{row.accountName}</span>
+                        {badge && <Badge variant={badge.variant} className="col-start-2 row-start-2 shrink-0 text-[10px]">{badge.label}</Badge>}
                         {creditUpdatedAtMap?.[row.accountId] && (
-                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                          <span className={cn("col-start-2 shrink-0 text-[11px] text-muted-foreground", badge ? "row-start-3" : "row-start-2")}>
                             {updatedAtLabel(creditUpdatedAtMap[row.accountId])}
                           </span>
                         )}
-                        <span className="ml-auto shrink-0 text-sm font-semibold tabular-nums">
+                        <span className="col-start-3 row-start-1 ml-auto shrink-0 text-sm font-semibold tabular-nums">
                           {formatCreditAmount(row.total)} {t("积分")}
                         </span>
-                        <span className="w-14 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground">
-                          {hasPackages ? t("{p0} 个包", { p0: row.packages.length }) : ""}
-                        </span>
+                        {hasPackages && <span className="col-start-3 row-start-2 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground sm:min-w-14">
+                          {t("{p0} 个包", { p0: row.packages.length })}
+                        </span>}
                       </button>
                       {row.message && !isExpanded && (
                         <div className="px-3 pb-2.5 pl-9 text-xs text-muted-foreground">{row.message}</div>

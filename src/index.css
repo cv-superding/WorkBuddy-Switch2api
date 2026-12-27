@@ -37,6 +37,8 @@
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
   --radius: 0.625rem;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --sidebar: var(--card);
   --sidebar-foreground: var(--foreground);
   --sidebar-primary: var(--primary);
@@ -163,6 +165,100 @@
   }
   button:not(:disabled), [role="tab"] {
     cursor: pointer;
+  }
+}
+
+@layer components {
+  :root[data-ui-input="pointer"] :is(.ui-press, [data-slot="switch"], [data-slot="switch-thumb"]) {
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    :root[data-ui-input="hover"] .ui-press {
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root[data-ui-input="pointer"] .ui-press:where(:not(:disabled, [aria-disabled="true"], [data-disabled])) {
+      transition: scale 100ms var(--ease-out), background-color 150ms ease, color 150ms ease;
+    }
+
+    :root[data-ui-input="pointer"] .ui-press:where(:not(:disabled, [aria-disabled="true"], [data-disabled])):active {
+      scale: 0.97;
+      transition-duration: 160ms, 150ms, 150ms;
+    }
+
+    :root[data-ui-input="pointer"] [data-slot="switch-thumb"] {
+      transition: translate 160ms var(--ease-in-out), background-color 150ms ease;
+    }
+  }
+
+  [data-slot="dropdown-menu-content"] {
+    transform-origin: var(--radix-dropdown-menu-content-transform-origin);
+  }
+
+  [data-slot="tooltip-content"] {
+    transform-origin: var(--radix-tooltip-content-transform-origin);
+  }
+
+  :root[data-ui-input="pointer"] :is([data-slot="dropdown-menu-content"], [data-slot="select-content"])[data-state="open"] {
+    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      @media (prefers-reduced-motion: no-preference) {
+        transform: scale(0.95);
+      }
+    }
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    :root:is([data-ui-input="pointer"], [data-ui-input="hover"]) [data-slot="tooltip-content"][data-state="delayed-open"] {
+      transition: opacity 125ms var(--ease-out), transform 125ms var(--ease-out);
+
+      @starting-style {
+        opacity: 0;
+        @media (prefers-reduced-motion: no-preference) {
+          transform: scale(0.97);
+        }
+      }
+    }
+  }
+
+  :root[data-ui-input="pointer"] :is([data-slot="dialog-content"], [data-slot="dialog-overlay"])[data-state="open"] {
+    transition: opacity 250ms var(--ease-out), transform 250ms var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: var(--ui-dialog-transform, none);
+    }
+  }
+
+  /* Radix Presence waits for CSS animations before unmounting. Keep the exit
+     name stable if keyboard input interrupts it so animationcancel can finish. */
+  :is([data-slot="dialog-content"], [data-slot="dialog-overlay"])[data-state="closed"] {
+    animation: ui-dialog-exit 200ms var(--ease-out) both;
+    pointer-events: none !important; /* Radix sets inline pointer events on the overlay. */
+    interactivity: inert;
+  }
+
+  :root:not([data-ui-input="pointer"]) :is([data-slot="dialog-content"], [data-slot="dialog-overlay"])[data-state="closed"] {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    [data-slot="dialog-content"] {
+      --ui-dialog-transform: scale(0.96);
+    }
+  }
+
+
+  @keyframes ui-dialog-exit {
+    to {
+      opacity: 0;
+      transform: var(--ui-dialog-transform, none);
+    }
   }
 }
 

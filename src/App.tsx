@@ -15,7 +15,7 @@ import UpdateGuardPage from "@/pages/UpdateGuardPage";
 import SettingsPage from "@/pages/SettingsPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { ProfileAvatar, ProfileEditor } from "@/components/sidebar-profile";
-import { Dialog, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { PageErrorBoundary } from "@/components/error-boundary";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
 import { UpdateNoticeDialog } from "@/components/update-notice-dialog";
@@ -166,18 +166,20 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
       >
         <Dialog open={editing} onOpenChange={setEditing}>
           <DialogTrigger asChild>
-            <button type="button" className="relative grid size-10 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            <button type="button" className="ui-press relative grid size-10 shrink-0 place-items-center rounded-full hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
               aria-label={t("编辑头像和名字")} title={t("编辑头像和名字")}>
               <ProfileAvatar avatar={profile.avatar} photo={profile.photo} name={currentLabel} />
               <StatusDot on={Boolean(running)} className="absolute right-1 bottom-1 size-2 ring-2 ring-sidebar" />
             </button>
           </DialogTrigger>
-          {editing && <ProfileEditor profile={profile} account={account}
-            onCancel={() => setEditing(false)}
-            onSave={next => {
-              setProfile(next);
-              setEditing(false);
-            }} />}
+          <DialogContent className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto rounded-2xl bg-card p-5 sm:max-w-[420px] sm:p-6">
+            <ProfileEditor profile={profile} account={account}
+              onCancel={() => setEditing(false)}
+              onSave={next => {
+                setProfile(next);
+                setEditing(false);
+              }} />
+          </DialogContent>
         </Dialog>
         {!collapsed && (
           <button type="button" data-sidebar-link aria-label={t("app.openAccounts")}
@@ -308,7 +310,7 @@ function Layout() {
       </>}
       <aside
         className={cn(
-          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2 min-[900px]:transition-[width] motion-reduce:transition-none",
+          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2",
           mode === "compact" ? (compactOpen ? "absolute inset-y-0 left-0 z-30 w-[214px] shadow-lg" : "w-16 px-2")
             : wideCollapsed ? "min-[900px]:w-16 min-[900px]:px-2" : "min-[900px]:w-[192px] min-[1100px]:w-[214px]",
           hasUnifiedTitleBar ? "pt-11" : "sm:pt-5 short-window:pt-2",
@@ -331,7 +333,7 @@ function Layout() {
             onClick={toggleSidebar}
           >
             <AppIconMark size={38} />
-            <span className="absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full border border-sidebar bg-sidebar-accent text-sidebar-primary" aria-hidden>
+            <span className="absolute -bottom-0.5 -right-0.5 hidden size-4 items-center justify-center rounded-full border border-sidebar bg-sidebar-accent text-sidebar-primary sm:flex" aria-hidden>
               {sidebarCollapsed ? <ChevronRight className="size-3" /> : <ChevronLeft className="size-3" />}
             </span>
           </Button>
@@ -365,7 +367,7 @@ function Layout() {
                         to={path}
                         end
                         className={cn(
-                          "flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary short-window:min-h-8 short-window:py-1.5",
+                          "flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary short-window:min-h-8 short-window:py-1.5",
                           sidebarCollapsed && "sm:justify-center sm:px-2",
                         )}
                       >

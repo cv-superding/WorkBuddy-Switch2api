@@ -2,7 +2,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { Camera, Check, MoonStar, MountainSnow, Sprout } from "lucide-react";
 import { AppIconMark } from "@/components/product-marks";
 import { Button } from "@/components/ui/button";
-import { DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
@@ -87,13 +87,13 @@ export function ProfileEditor({ profile, account, onSave, onCancel }: ProfileEdi
   }
 
   return (
-    <DialogContent className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto rounded-2xl p-5 sm:max-w-[420px] sm:p-6">
-      <DialogHeader className="pr-6 text-left">
+    <>
+      <DialogHeader className="gap-1 pr-6 text-left">
         <DialogTitle>{t("编辑头像和名字")}</DialogTitle>
         <DialogDescription>{demoModeEnabled ? t("仅在本次会话保留") : t("仅保存在本机，国内版和国际版共用。")}</DialogDescription>
       </DialogHeader>
       <form onSubmit={save} className="flex min-w-0 flex-col gap-5">
-        <div className="flex min-w-0 items-center gap-4">
+        <div className="flex min-w-0 items-center gap-4 rounded-xl bg-muted/60 p-3.5">
           <ProfileAvatar avatar={draft.avatar} photo={draft.photo} name={name} large />
           <div className="min-w-0 flex-1 space-y-1.5">
             <div className="truncate text-base font-semibold" title={name}>{name}</div>
@@ -114,36 +114,47 @@ export function ProfileEditor({ profile, account, onSave, onCancel }: ProfileEdi
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2" role="group" aria-label={t("选择头像")}>
+        <div className="space-y-2.5" role="group" aria-labelledby="profile-avatar-label">
+          <div className="flex items-center justify-between gap-2">
+            <span id="profile-avatar-label" className="text-sm font-medium">{t("选择头像")}</span>
+            <span className="text-xs text-muted-foreground">{labels[draft.avatar]}</span>
+          </div>
+          <div className="flex flex-wrap gap-2 sm:gap-3">
           {([...AVATAR_PRESETS, ...(draft.photo ? ["photo" as const] : [])]).map(avatar => (
             <button type="button" key={avatar} title={labels[avatar]} aria-label={labels[avatar]}
               aria-pressed={draft.avatar === avatar} disabled={busy}
-              className="relative grid size-10 cursor-pointer place-items-center rounded-full hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-pressed:ring-2 aria-pressed:ring-primary"
+              className="ui-press relative grid size-10 place-items-center rounded-full hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring disabled:opacity-50 aria-pressed:ring-2 aria-pressed:ring-primary sm:size-11"
               onClick={() => { setDraft({ ...draft, avatar }); setError(""); }}>
               <ProfileAvatar avatar={avatar} photo={draft.photo} name={name} />
               {draft.avatar === avatar && <Check aria-hidden className="absolute -right-0.5 -bottom-0.5 size-4 rounded-full bg-primary p-0.5 text-primary-foreground" />}
             </button>
           ))}
+          </div>
         </div>
-        <div className="space-y-3 border-t pt-4">
+        <div className="space-y-2.5 border-t pt-4">
           <div className="flex items-center justify-between gap-3">
             <label className="text-sm font-medium" htmlFor="profile-follow">{t("跟随当前账号的名字")}</label>
             <Switch id="profile-follow" checked={draft.followAccount}
               onCheckedChange={followAccount => setDraft({ ...draft, followAccount })} />
           </div>
-          {!draft.followAccount && <div className="space-y-1.5">
-            <label className="text-sm" htmlFor="profile-name">{t("自定义名字")}</label>
-            <Input id="profile-name" value={draft.customName} autoComplete="off" maxLength={MAX_NAME_LENGTH}
-              placeholder={t("输入名字，最多 32 个字符")} required aria-invalid={invalid}
+          <div className="relative">
+            <Input id="profile-name" value={draft.followAccount ? name : draft.customName}
+              aria-label={draft.followAccount ? t("跟随当前账号的名字") : t("自定义名字")}
+              className="h-10 rounded-lg pr-16 disabled:bg-muted/60 disabled:text-muted-foreground disabled:opacity-100"
+              autoComplete="off" maxLength={MAX_NAME_LENGTH} disabled={draft.followAccount}
+              placeholder={t("输入名字，最多 32 个字符")} required={!draft.followAccount} aria-invalid={invalid}
               onChange={event => setDraft({ ...draft, customName: event.target.value })} />
-          </div>}
+            {!draft.followAccount && <span aria-hidden className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
+              {draft.customName.length} / {MAX_NAME_LENGTH}
+            </span>}
+          </div>
         </div>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <DialogFooter className="flex-row justify-end">
+        <DialogFooter className="flex-row justify-end [&_button]:min-w-20">
           <Button type="button" variant="outline" onClick={onCancel}>{t("取消")}</Button>
           <Button type="submit" disabled={busy || invalid}>{t("保存")}</Button>
         </DialogFooter>
       </form>
-    </DialogContent>
+    </>
   );
 }

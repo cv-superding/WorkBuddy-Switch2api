@@ -354,7 +354,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
   return (
     <TooltipProvider>
       <article className={cn(
-        "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs transition-[border-color,box-shadow] hover:shadow-sm focus-within:ring-2 focus-within:ring-ring/25",
+        "@container/card flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs focus-within:ring-2 focus-within:ring-ring/25",
         workbuddyActive ? "border-primary/45" : "hover:border-input",
       )}>
       <header className={cn("relative border-b", compact ? "px-4 py-3" : "px-5 py-4", workbuddyActive && "bg-primary/5")}>
@@ -414,9 +414,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         </div>
 
         {compact ? (
-          <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2">
+          <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2 @max-[22rem]/card:gap-x-2">
             <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</span>
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 @max-[22rem]/card:col-span-2 @max-[22rem]/card:pr-8">
               <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
               {(account.phoneNote || account.phoneNumber) && (
                 <Tooltip>
@@ -438,8 +438,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                 </Tooltip>
               )}
             </div>
-            <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden">{statusChips}</div>
-            <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8">
+            <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden @max-[22rem]/card:col-span-2">{statusChips}</div>
+            <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8 @max-[22rem]/card:row-start-2 @max-[22rem]/card:pr-0">
               {workbuddyActive ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -568,8 +568,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           </div>
         ) : (
           <>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <span className="flex min-w-0 items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="flex min-w-0 items-center gap-2 @max-[22rem]/card:basis-full">
                 <Sparkles className="size-4 shrink-0 text-primary" aria-hidden />
                 <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{credit.unlimited ? t("不限量") : formatCredits(credit.totalRemaining ?? 0)}</strong>
               </span>
@@ -580,7 +580,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
               </div>
             </div>
 
-            <div className={cn("flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>
+            <div className={cn("flex min-h-6 flex-wrap items-center justify-between gap-2 text-xs font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>
               {t("近期到期")}
               {resources.length > 2 && (
                 <button type="button" className="inline-flex items-center gap-1 rounded-sm py-1 text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60" onClick={() => setResourcesOpen(true)}>

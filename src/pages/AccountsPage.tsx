@@ -24,7 +24,6 @@ import { CodeBuddyCnIdeMark, CodeBuddyMark, StatusDot, WorkBuddyMark } from "@/c
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -690,49 +689,56 @@ export default function AccountsPage() {
     },
   ];
   return (
-    <div className="mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 md:mb-5">
-        <div className="flex flex-wrap items-center gap-2.5">
+    <div className="@container mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
+      <header className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-3 @2xl:mb-5">
+        <div className="mr-auto flex min-w-0 flex-wrap items-center gap-2.5">
           <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">{t("nav.accounts")}</h1>
           <CompanionDialog accounts={editionAccounts} credits={creditMap} loading={creditLoadingMap} edition={edition} />
         </div>
-        <div className="flex flex-wrap items-center gap-2 max-md:[&_button]:text-[13px]" role="group" aria-label={t("添加与迁移账号")}>
-          <div className="flex items-center gap-0.5 max-sm:order-last">
+        <div className="contents" role="group" aria-label={t("添加与迁移账号")}>
+          <div className="flex items-center gap-0.5 text-muted-foreground @max-2xl:[&_button]:size-9 @max-2xl:[&_button]:p-0">
             <DemoAction>
               <Button variant="ghost" size="sm" onClick={() => setImportOpen(true)} title={t("从备份文件导入账号")}>
-                <FileUp />{t("导入备份")}
+                <FileUp /><span className="@max-2xl:sr-only">{t("导入备份")}</span>
               </Button>
             </DemoAction>
             <DemoAction>
               <Button variant="ghost" size="sm" onClick={() => setExportOpen(true)} disabled={accounts.length === 0} title={t("导出账号")}>
-                <FileDown />{t("导出")}
+                <FileDown /><span className="@max-2xl:sr-only">{t("导出")}</span>
               </Button>
             </DemoAction>
           </div>
-          <DemoAction>
-            <Button variant="outline" onClick={onImport} disabled={importing}>
-              {importing ? <Loader2 className="animate-spin" /> : <Download />}
-              {t("accounts.import", { edition })}
-            </Button>
-          </DemoAction>
-          <DemoAction>
-            <Button onClick={() => setOauthOpen(true)}>
-              <QrCode />{t("accounts.scan", { edition })}
-            </Button>
-          </DemoAction>
+          <div className={cn(
+            "grid min-w-0 grid-cols-2 gap-2 @max-xl:w-full @xl:flex @xl:border-l @xl:pl-4",
+            "[&_button]:h-auto [&_button]:min-h-9 [&_button]:min-w-0 [&_button]:rounded-lg [&_button]:whitespace-normal [&_button]:wrap-anywhere",
+            "@max-xl:[&_button]:w-full @max-2xl:[&_button]:text-[13px] @max-sm:[&_button]:px-2",
+            "@max-[20rem]:[&_button]:gap-1 @max-[20rem]:[&_button]:px-1! @max-[20rem]:[&_button]:text-xs",
+          )}>
+            <DemoAction>
+              <Button variant="outline" onClick={onImport} disabled={importing}>
+                {importing ? <Loader2 className="animate-spin" /> : <Download />}
+                {t("accounts.import", { edition })}
+              </Button>
+            </DemoAction>
+            <DemoAction>
+              <Button onClick={() => setOauthOpen(true)}>
+                <QrCode />{t("accounts.scan", { edition })}
+              </Button>
+            </DemoAction>
+          </div>
         </div>
       </header>
 
-      <dl className="mb-5 grid divide-y rounded-xl border bg-card shadow-xs sm:grid-cols-3 sm:divide-x sm:divide-y-0 sm:py-4">
+      <dl className="mb-4 grid divide-y rounded-xl border bg-card shadow-xs @xl:grid-cols-3 @xl:divide-x @xl:divide-y-0 @xl:py-4 @2xl:mb-6">
         {products.map(({ name, Mark, account, active, state }) => (
-          <div key={name} className="flex min-w-0 items-center gap-3 px-4 max-sm:justify-between max-sm:py-2.5 sm:grid sm:grid-cols-[auto_1fr] sm:gap-x-3 sm:gap-y-1 lg:px-5">
-            <dt className="flex shrink-0 items-center gap-2 text-sm font-semibold sm:contents">
-              <span className="row-span-2 inline-flex"><Mark size={30} /></span>
-              <span>{name}</span>
+          <div key={name} className="flex min-w-0 items-center justify-between gap-2 px-3 py-2 @xl:grid @xl:grid-cols-[auto_minmax(0,1fr)] @xl:gap-y-1 @xl:py-0 @2xl:gap-x-3 @2xl:px-4 @4xl:px-6">
+            <dt className="flex min-w-0 items-center gap-2 text-[13px] font-semibold @xl:contents @2xl:text-sm">
+              <span className="row-span-2 inline-flex @max-xl:[&>span]:size-6! @4xl:[&>span]:size-9!"><Mark size={30} /></span>
+              <span className="leading-snug">{name}</span>
             </dt>
-            <dd className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex shrink-0 items-center gap-1.5"><StatusDot on={Boolean(active)} />{state}</span>
-              <span className="truncate border-l pl-2 text-foreground" title={account}>{account}</span>
+            <dd className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground @max-xl:max-w-[48%]">
+              <span className={cn("inline-flex shrink-0 items-center gap-1.5", active && "text-primary")}><StatusDot on={Boolean(active)} />{state}</span>
+              <span className="truncate border-l pl-2" title={account}>{account}</span>
             </dd>
           </div>
         ))}
@@ -790,20 +796,20 @@ export default function AccountsPage() {
         </Alert>
       )}
       <Tabs value={editionTab} onValueChange={switchEditionTab} className="min-w-0 gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList aria-label={t("客户端版本")} className="h-10 gap-1 rounded-lg border bg-muted p-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-3 @2xl:gap-x-4">
+          <TabsList aria-label={t("客户端版本")} className="mr-auto h-auto max-w-full gap-1 rounded-lg border bg-muted p-1">
             {EDITIONS.map(({ value, label }) => (
-              <TabsTrigger key={value} value={value} className="h-8 gap-2 text-[13px] data-[state=active]:font-semibold">
+              <TabsTrigger key={value} value={value} className="h-auto min-h-7 gap-1.5 px-2 py-1 text-[13px] whitespace-normal data-[state=active]:font-semibold @max-[20rem]:px-1 @sm:min-h-8 @sm:px-3">
                 {t(label)}
-                <span className={cn("min-w-5 rounded-md px-1.5 text-xs leading-5", editionTab === value && "bg-primary/10 text-primary")}>
+                <span className={cn("min-w-5 rounded-full px-1.5 text-xs leading-5", editionTab === value && "bg-primary/10 text-primary")}>
                   {editionCounts[value]}
                 </span>
               </TabsTrigger>
             ))}
           </TabsList>
           <TooltipProvider delayDuration={400}>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="mr-2 flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 @max-xl:order-last @max-xl:w-full">
+              <div className="relative flex items-center gap-2">
                 <label htmlFor="accounts-auto-checkin" className="cursor-pointer text-xs font-medium text-muted-foreground">
                   {t("自动签到")}
                 </label>
@@ -816,9 +822,9 @@ export default function AccountsPage() {
                     aria-label={t("自动签到")}
                   />
                 </DemoAction>
-                {autoCheckinSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动签到设置")} />}
+                {autoCheckinSaving && <Loader2 className="absolute -right-4 size-3.5 animate-spin text-muted-foreground motion-reduce:animate-pulse" aria-label={t("正在保存自动签到设置")} />}
               </div>
-              <div className={cn("flex items-center gap-2", editionTab === "international" && "hidden")}>
+              <div className={cn("relative flex items-center gap-2", editionTab === "international" && "hidden")}>
                 <label htmlFor="accounts-auto-travel" className="cursor-pointer text-xs font-medium text-muted-foreground">
                   {t("自动旅行")}
                 </label>
@@ -831,20 +837,21 @@ export default function AccountsPage() {
                     aria-label={t("自动旅行")}
                   />
                 </DemoAction>
-                {autoTravelSaving && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label={t("正在保存自动旅行设置")} />}
+                {autoTravelSaving && <Loader2 className="absolute -right-4 size-3.5 animate-spin text-muted-foreground motion-reduce:animate-pulse" aria-label={t("正在保存自动旅行设置")} />}
               </div>
-              {editionTab !== "international" && <Separator orientation="vertical" className="mx-1 data-[orientation=vertical]:h-5" />}
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-1.5 @xl:ml-3 @xl:border-l @xl:pl-3">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-8 gap-1.5 rounded-lg px-2.5 text-xs"
+                    className="h-9 gap-1.5 rounded-lg px-2.5 text-xs @max-[40rem]:size-9 @max-[40rem]:p-0!"
                     onClick={() => setExpiryOpen(true)}
                     aria-label={t("到期查询")}
                   >
                     <CalendarClock className="size-4" />
-                    {t("到期查询")}
+                    <span className="@max-[40rem]:sr-only">{t("到期查询")}</span>
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="top">{t("按截止日期汇总各账号到期积分")}</TooltipContent>
@@ -854,7 +861,7 @@ export default function AccountsPage() {
                   <Button
                     variant="outline"
                     size="icon"
-                    className="size-8 rounded-lg"
+                    className="size-9 rounded-lg"
                     onClick={toggleCompact}
                     aria-label={compact ? t("切换为宽松模式") : t("切换为紧凑模式")}
                   >
@@ -870,12 +877,12 @@ export default function AccountsPage() {
                       <Button
                         variant="outline"
                         size="icon"
-                        className="size-8 rounded-lg"
+                        className="size-9 rounded-lg"
                         disabled={refreshingCredits || checkinAllRunning || editionAccounts.length === 0}
                         onClick={() => void onRefreshCredits()}
                         aria-label={t("签到全部账号，并刷新当前版本积分")}
                       >
-                        <RefreshCw className={refreshingCredits || checkinAllRunning ? "animate-spin" : undefined} />
+                        <RefreshCw className={refreshingCredits || checkinAllRunning ? "animate-spin motion-reduce:animate-pulse" : undefined} />
                       </Button>
                     </DemoAction>
                   </span>
