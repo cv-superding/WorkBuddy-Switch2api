@@ -3,7 +3,8 @@ import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, us
 import { ArrowLeftRight, ArrowUp, ChartColumn, ChevronLeft, ChevronRight, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { currentAccountLabel } from "@/lib/current-account";
+import { accountEdition, currentAccountLabel, preferredEdition } from "@/lib/current-account";
+import { defaultProfile, profileName, readProfile } from "@/lib/sidebar-profile";
 import * as api from "@/lib/api";
 import type { UpdateInfo } from "@/lib/types";
 import AccountsPage from "@/pages/AccountsPage";
@@ -13,6 +14,8 @@ import CacheMovePage from "@/pages/CacheMovePage";
 import UpdateGuardPage from "@/pages/UpdateGuardPage";
 import SettingsPage from "@/pages/SettingsPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
+import { ProfileAvatar, ProfileEditor } from "@/components/sidebar-profile";
+import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import { PageErrorBoundary } from "@/components/error-boundary";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
 import { UpdateNoticeDialog } from "@/components/update-notice-dialog";
@@ -99,12 +102,18 @@ function markUpdateNoticeSeen(info: UpdateInfo): void {
 
 function UpdateCenter({ running, collapsed = false }: { running: boolean | undefined; collapsed?: boolean }) {
   const navigate = useNavigate();
+  const { pathname, search } = useLocation();
+  const preferred = preferredEdition();
+  const edition = accountEdition(pathname === "/" ? search : "", preferred);
   const version = useAccountsStore((s) => s.status?.version);
-  // 侧栏底部显示「当前登录的是哪个号」—— 切换后一眼能确认，不用翻账号页。
-  const currentLabel = useAccountsStore((s) =>
-    currentAccountLabel(s.accounts, s.status?.current, "domestic") ||
-    currentAccountLabel(s.accounts, s.status?.currentInternational, "international") || "WorkBuddy",
-  );
+  const domestic = useAccountsStore(s => currentAccountLabel(s.accounts, s.status?.current, "domestic"));
+  const international = useAccountsStore(s => currentAccountLabel(s.accounts, s.status?.currentInternational, "international"));
+  const displayedEdition = domestic && !international ? "domestic" : international && !domestic ? "international" : edition;
+  const account = displayedEdition === "international" ? international : domestic;
+  const accountPath = displayedEdition === preferred ? "/" : "/?tab=" + displayedEdition;
+  const [profile, setProfile] = useState(() => demoModeEnabled ? defaultProfile : readProfile());
+  const [editing, setEditing] = useState(false);
+  const currentLabel = profileName(profile, account);
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [noticeOpen, setNoticeOpen] = useState(false);
@@ -150,30 +159,34 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
     <>
       <section
         className={cn(
-          "mt-3 flex items-center gap-2 border-t border-sidebar-border px-2 pt-4 short-window:mt-2 short-window:pt-2",
+          "mt-3 flex min-w-0 shrink-0 items-center gap-1 border-t border-sidebar-border px-1 pt-3 short-window:mt-2 short-window:pt-2",
           collapsed && "sm:flex-col sm:px-0",
         )}
         title={`${currentLabel} · v${version || "?"}`}
       >
-        <Button
-          type="button"
-          variant="ghost"
-          className={cn(
-            "min-w-0 flex-1 justify-start gap-2 rounded-lg px-1.5 py-1.5 text-left hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring/60",
-            collapsed && "sm:flex-none sm:justify-center sm:px-1",
-          )}
-          aria-label={t("app.openAccounts")}
-          onClick={() => navigate("/")}
-        >
-          <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full bg-sidebar-accent text-sm font-semibold text-sidebar-primary" aria-hidden>
-            {Array.from(currentLabel)[0]?.toUpperCase()}
-            <StatusDot on={Boolean(running)} className="absolute right-0 bottom-0 size-2 ring-2 ring-sidebar" />
-          </span>
-          <span className={cn("min-w-0 flex-1", collapsed && "sm:sr-only")}>
+        <Dialog open={editing} onOpenChange={setEditing}>
+          <DialogTrigger asChild>
+            <button type="button" className="relative grid size-10 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+              aria-label={t("编辑头像和名字")} title={t("编辑头像和名字")}>
+              <ProfileAvatar avatar={profile.avatar} photo={profile.photo} name={currentLabel} />
+              <StatusDot on={Boolean(running)} className="absolute right-1 bottom-1 size-2 ring-2 ring-sidebar" />
+            </button>
+          </DialogTrigger>
+          {editing && <ProfileEditor profile={profile} account={account}
+            onCancel={() => setEditing(false)}
+            onSave={next => {
+              setProfile(next);
+              setEditing(false);
+            }} />}
+        </Dialog>
+        {!collapsed && (
+          <button type="button" data-sidebar-link aria-label={t("app.openAccounts")}
+            className="min-w-0 flex-1 cursor-pointer rounded-lg px-1 py-1 text-left hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            onClick={() => navigate(accountPath)}>
             <span className="block truncate text-[13px] font-medium">{currentLabel}</span>
             <span className="block text-xs text-muted-foreground tabular-nums">v{version || "?"}</span>
-          </span>
-        </Button>
+          </button>
+        )}
         {hasUpdate && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -339,11 +352,11 @@ function Layout() {
         </div>
         <div id="app-nav" className={cn("min-h-0 flex-1 flex-col max-sm:pb-3 sm:flex", menuOpen ? "flex" : "hidden")}
           onClick={event => {
-            if (menuOpen && (event.target as Element).closest("a,button")) setMenuOpen(false);
+            if (menuOpen && (event.target as Element).closest("a,[data-sidebar-link]")) setMenuOpen(false);
           }}>
           <nav className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain max-sm:gap-2 sm:max-[900px]:gap-3 short-window:gap-1.5" aria-label={t("app.mainNav")}>
             {NAV_GROUPS.map(({ title, items }) => (
-              <div key={title ?? "settings"} className={cn("space-y-1 short-window:space-y-0.5", !title && "mt-auto")}>
+              <div key={title ?? "settings"} className={cn("shrink-0 space-y-1 short-window:space-y-0.5", !title && "sticky bottom-0 mt-auto bg-sidebar")}>
                 {title && !sidebarCollapsed && <div className="mb-2 px-3 text-xs font-medium text-muted-foreground max-sm:hidden short-window:hidden">{t(title)}</div>}
                 {items.map(({ path, label, icon: Icon }) => (
                   <Tooltip key={path}>

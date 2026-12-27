@@ -94,10 +94,13 @@ test("the page isolates same-UID display names and current badges by edition", a
     account("domestic", "shared", { nickname: "Domestic name" }),
   ], status(current("shared"), current("shared")));
   assert.equal(view.page().name, "Domestic name");
+  assert.equal(view.sidebar(), "Domestic name · vtest-version");
   assert.deepEqual(view.page().cards, [{ id: "domestic", active: true }]);
   assert.equal(view.page("international").name, "International name");
   assert.deepEqual(view.page("international").cards, [{ id: "international", active: true }]);
-  assert.equal(view.sidebar(), "Domestic name · vtest-version", "preserve domestic-first sidebar selection");
+  assert.equal(view.sidebar(), "International name · vtest-version", "follow the selected edition");
+  view.page("domestic");
+  assert.equal(view.sidebar(), "Domestic name · vtest-version");
 });
 
 test("an international-only current account uses its saved display fields in the page and sidebar", async (t) => {

@@ -1,5 +1,20 @@
 import type { AccountMeta, AppStatus, CurrentAccount } from "./types";
 
+export const EDITION_TAB_KEY = "wb-switch.edition-tab";
+
+export function preferredEdition(): "domestic" | "international" {
+  try {
+    return localStorage.getItem(EDITION_TAB_KEY) === "international" ? "international" : "domestic";
+  } catch {
+    return "domestic";
+  }
+}
+
+export function accountEdition(search: string, fallback = preferredEdition()) {
+  const tab = new URLSearchParams(search).get("tab");
+  return tab === "international" || tab === "domestic" ? tab : fallback;
+}
+
 function plaintext(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }

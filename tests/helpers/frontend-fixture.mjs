@@ -41,6 +41,7 @@ export async function loadFrontend(t) {
       export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
       export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
+      export { ProfileEditor } from ${JSON.stringify(`${source}/components/sidebar-profile.tsx`)};
       export { WindowsTitleBar } from ${JSON.stringify(`${source}/components/windows-title-bar.tsx`)};
       export { mockWindow } from "frontend:window";
       export { calls, mockApi } from "frontend:api";
@@ -116,7 +117,8 @@ export async function loadFrontend(t) {
       },
       transform(code, id) {
         const filename = id.replaceAll("\\", "/");
-        if (![`${source}/App.tsx`, `${source}/components/windows-title-bar.tsx`, `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
+        if (![`${source}/App.tsx`, `${source}/components/windows-title-bar.tsx`, `${source}/components/sidebar-profile.tsx`,
+          `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
         for (const node of parsed.statements) {

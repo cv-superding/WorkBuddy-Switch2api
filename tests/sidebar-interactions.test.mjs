@@ -150,3 +150,63 @@ test("the bottom account and version block opens account management", async (t) 
   accountButton.props.onClick();
   assert.deepEqual(fixture.getNavigations(), [["/"]]);
 });
+
+test("the sidebar opens the displayed edition for international links and single sign-ins", async t => {
+  const fixture = await loadFrontend(t);
+  const currentInternational = { uid: "a", nickname: "Global" };
+  fixture.store.setState({ accounts: [], status: { currentInternational, current: { uid: "b", nickname: "Local" } } });
+  const driver = fixture.createHookDriver(() => fixture.UpdateCenter({ running: true }));
+  const open = () => elements(driver.render(), n => n.props["aria-label"] === "app.openAccounts")[0].props.onClick();
+  fixture.setLocation({ search: "?tab=international" });
+  open();
+  fixture.setLocation({ pathname: "/settings" });
+  fixture.store.setState({ status: { currentInternational } });
+  open();
+  assert.deepEqual(fixture.getNavigations(), [["/?tab=international"], ["/?tab=international"]]);
+});
+
+test("the collapsed avatar edits a draft, retries a failed save and restores account following", async t => {
+  const fixture = await loadFrontend(t);
+  const items = new Map();
+  localStorage.getItem = key => items.get(key) ?? null;
+  localStorage.setItem = () => { throw new Error("Storage full"); };
+  fixture.store.setState({ accounts: [], status: { version: "1", current: { uid: "a", nickname: "Ada" } } });
+  const makeSidebar = () => fixture.createHookDriver(() => fixture.UpdateCenter({ running: true, collapsed: true }));
+  let sidebar = makeSidebar();
+  const section = () => elements(sidebar.render(), n => n.type === "section")[0];
+  const openEditor = () => {
+    assert.ok(elements(section(), n => n.props["aria-label"] === "编辑头像和名字").length);
+    elements(section(), n => n.props.onOpenChange)[0].props.onOpenChange(true);
+    const editorProps = elements(section(), n => n.props.profile)[0].props;
+    const editor = fixture.createHookDriver(() => fixture.ProfileEditor(editorProps));
+    return predicate => elements(editor.render(), predicate)[0]?.props;
+  };
+  let find = openEditor();
+  const follow = value => find(n => n.props.id === "profile-follow").onCheckedChange(value);
+  const submit = () => find(n => n.type === "form").onSubmit({ preventDefault() {} });
+  follow(false);
+  assert.ok(find(n => n.props.type === "submit").disabled);
+  find(n => n.props.id === "profile-name").onChange({ target: { value: "  Orion  " } });
+  find(n => n.props["aria-label"] === "月夜").onClick();
+  submit();
+  assert.ok(find(n => n.props.role === "alert"));
+  assert.equal(section().props.title, "Ada · v1");
+  localStorage.setItem = (key, value) => items.set(key, value);
+  submit();
+  assert.equal(section().props.title, "Orion · v1");
+  fixture.store.setState({ status: { version: "1", current: { uid: "b", nickname: "Grace" } } });
+  sidebar = makeSidebar();
+  assert.equal(section().props.title, "Orion · v1");
+  find = openEditor();
+  assert.equal(find(n => n.props.large).avatar, "moon");
+  find(n => n.props["aria-label"] === "小狗").onClick();
+  follow(true);
+  find(n => n.props.children === "取消").onClick();
+  assert.equal(section().props.title, "Orion · v1");
+  find = openEditor();
+  assert.equal(find(n => n.props.large).avatar, "moon");
+  follow(true);
+  submit();
+  assert.equal(section().props.title, "Grace · v1");
+  assert.deepEqual(fixture.getNavigations(), []);
+});

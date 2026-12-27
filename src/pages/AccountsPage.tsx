@@ -43,7 +43,7 @@ import * as api from "@/lib/api";
 import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
 import { displayName } from "@/lib/account-display";
 import { refreshNotice } from "@/lib/account-access";
-import { currentAccountLabel, isWorkbuddyCurrent } from "@/lib/current-account";
+import { accountEdition, currentAccountLabel, EDITION_TAB_KEY, isWorkbuddyCurrent, preferredEdition } from "@/lib/current-account";
 import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
 
@@ -189,15 +189,8 @@ export default function AccountsPage() {
    */
   const location = useLocation();
   const navigate = useNavigate();
-  const [preferredEdition, setPreferredEdition] = useState(() => {
-    try {
-      return localStorage.getItem("wb-switch.edition-tab") === "international" ? "international" : "domestic";
-    } catch {
-      return "domestic";
-    }
-  });
-  const requested = new URLSearchParams(location.search).get("tab");
-  const editionTab = requested === "international" || requested === "domestic" ? requested : preferredEdition;
+  const [savedEdition, setPreferredEdition] = useState(preferredEdition);
+  const editionTab = accountEdition(location.search, savedEdition);
 
   function switchEditionTab(next: string) {
     if (next !== "international" && next !== "domestic") return;
@@ -206,7 +199,7 @@ export default function AccountsPage() {
     navigate({ search: params.toString(), hash: location.hash }, { replace: true, state: location.state });
     setPreferredEdition(next);
     try {
-      localStorage.setItem("wb-switch.edition-tab", next);
+      localStorage.setItem(EDITION_TAB_KEY, next);
     } catch {
       /* 存储不可用时静默 */
     }
