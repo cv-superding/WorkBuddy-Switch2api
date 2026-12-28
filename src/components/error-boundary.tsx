@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 
 interface Props {
   children: ReactNode;
+  privacy?: boolean;
   /** 出错时面板上显示的模块名，便于定位是哪一块崩了。 */
   label?: string;
 }
@@ -61,12 +62,14 @@ export class PageErrorBoundary extends Component<Props, State> {
           <h2 className="mt-3 text-lg font-semibold text-foreground">
             {this.props.label ? t("{p0}页面渲染出错", { p0: (this.props.label) }) : t("页面渲染出错")}
           </h2>
+          {!this.props.privacy && <>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
             {t("本页遇到了意外的渲染错误。先点「重试」；若反复出现，按 F12 打开控制台把红色堆栈截下来反馈。")}
           </p>
           <pre className="mt-3 max-h-44 w-full overflow-auto rounded-md bg-muted p-3 text-left text-xs whitespace-pre-wrap text-muted-foreground">
             {String(error.message || error)}
           </pre>
+          </>}
           <div className="mt-4 flex items-center gap-2">
             <Button onClick={this.handleRetry} className="gap-1.5">
               <RotateCcw className="size-4" />

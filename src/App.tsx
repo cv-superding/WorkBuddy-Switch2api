@@ -30,6 +30,21 @@ import { useAccountsStore } from "@/stores/accounts";
 import { watchCompanion } from "@/stores/companion";
 import { WindowsTitleBar } from "@/components/windows-title-bar";
 import { t, useLang } from "@/lib/i18n";
+import { LayoutDashboard, NotebookPen, Stethoscope } from "lucide-react";
+import { PrivacyButton, PrivacyNotice, PrivateWorkspace, PrivacyProfile } from "@/components/privacy";
+import { usePrivacyMode, isPrivacyMode, privacyShortcut, setPrivacyMode } from "@/stores/privacy";
+import OverviewPage from "@/pages/OverviewPage";
+
+const ReportPage = lazy(() => import("@/pages/ReportPage"));
+const DiagnosticsPage = lazy(() => import("@/pages/DiagnosticsPage"));
+
+function Home() {
+  const { search, hash } = useLocation();
+  if (new URLSearchParams(search).has("tab")) {
+    return <Navigate replace to={{ pathname: "/accounts", search, hash }} />;
+  }
+  return <OverviewPage />;
+}
 
 const CreditStatsPage = lazy(() => import("@/pages/CreditStatsPage").catch(statsLoadFailed));
 const TokenStatsPage = lazy(() => import("@/pages/TokenStatsPage").catch(statsLoadFailed));
@@ -56,7 +71,7 @@ function StatsLoadError() {
           <RotateCcw className="size-4" aria-hidden />
           {t("重试")}
         </Button>
-        <Button variant="outline" onClick={() => navigate("/")}>
+        <Button variant="outline" onClick={() => navigate("/accounts")}>
           {t("返回账号管理")}
         </Button>
       </div>
@@ -104,13 +119,13 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const preferred = preferredEdition();
-  const edition = accountEdition(pathname === "/" ? search : "", preferred);
+  const edition = accountEdition(pathname === "/accounts" || pathname === "/" ? search : "", preferred);
   const version = useAccountsStore((s) => s.status?.version);
   const domestic = useAccountsStore(s => currentAccountLabel(s.accounts, s.status?.current, "domestic"));
   const international = useAccountsStore(s => currentAccountLabel(s.accounts, s.status?.currentInternational, "international"));
   const displayedEdition = domestic && !international ? "domestic" : international && !domestic ? "international" : edition;
   const account = displayedEdition === "international" ? international : domestic;
-  const accountPath = displayedEdition === preferred ? "/" : "/?tab=" + displayedEdition;
+  const accountPath = displayedEdition === preferred ? "/accounts" : "/accounts?tab=" + displayedEdition;
   const [profile, setProfile] = useState(() => demoModeEnabled ? defaultProfile : readProfile());
   const [editing, setEditing] = useState(false);
   const currentLabel = profileName(profile, account);
@@ -215,9 +230,11 @@ const NAV_GROUPS = [
   {
     title: "nav.workspace",
     items: [
-      { path: "/", label: "nav.accounts", icon: UsersRound },
+      { path: "/", label: "概览", icon: LayoutDashboard },
+      { path: "/accounts", label: "nav.accounts", icon: UsersRound },
       { path: "/token-stats", label: "nav.tokenStats", icon: ChartColumn },
       { path: "/credit-stats", label: "nav.creditStats", icon: Sparkles },
+      { path: "/report", label: "编程报告", icon: NotebookPen },
     ],
   },
   {
@@ -231,6 +248,7 @@ const NAV_GROUPS = [
     title: "nav.tools",
     items: [
       { path: "/transfer", label: "nav.transfer", icon: ArrowLeftRight },
+      { path: "/diagnostics", label: "环境诊断", icon: Stethoscope },
       { path: "/cache-move", label: "nav.cacheMove", icon: HardDrive },
       { path: "/update-guard", label: "nav.updateGuard", icon: ShieldCheck },
     ],
@@ -244,7 +262,7 @@ function navigationMode() {
   return window.matchMedia("(min-width: 900px)").matches ? "wide" : "compact";
 }
 
-function Layout() {
+function Layout({ privacy = false }: { privacy?: boolean } = {}) {
   const running = useAccountsStore((s) => s.status?.running);
   const { pathname } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -348,7 +366,8 @@ function Layout() {
               )}
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="ml-auto sm:hidden" aria-expanded={menuOpen} aria-controls="app-nav" aria-label={t("app.mainNav")} onClick={toggleSidebar}>
+          <PrivacyButton compact={sidebarCollapsed} />
+          <Button variant="ghost" size="icon" className="sm:hidden" aria-expanded={menuOpen} aria-controls="app-nav" aria-label={t("app.mainNav")} onClick={toggleSidebar}>
             {menuOpen ? <X /> : <Menu />}
           </Button>
         </div>
@@ -381,15 +400,16 @@ function Layout() {
               </div>
             ))}
           </nav>
-          {(!api.isWebui() || demoModeEnabled) && <UpdateCenter running={running} collapsed={sidebarCollapsed} />}
+          {(!api.isWebui() || demoModeEnabled) && (privacy ? <PrivacyProfile collapsed={sidebarCollapsed} /> : <UpdateCenter running={running} collapsed={sidebarCollapsed} />)}
         </div>
       </aside>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", hasUnifiedTitleBar && "pt-8")}>
         {windows && <WindowsTitleBar />}
-        <main inert={compactOpen} className={cn("isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain", hasUnifiedTitleBar && "pt-8")}>
-          <PageErrorBoundary key={pathname} label={page && t(page.label)}>
+        {privacy && <PrivacyNotice />}
+        <main inert={compactOpen} className="isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+          <PageErrorBoundary key={privacy ? "private:" + pathname : pathname} label={page && t(page.label)} privacy={privacy}>
             <Suspense fallback={<RouteLoading />}>
-              <Outlet />
+              {privacy ? <PrivateWorkspace path={pathname} /> : <Outlet />}
             </Suspense>
           </PageErrorBoundary>
         </main>
@@ -400,6 +420,16 @@ function Layout() {
 
 export default function App() {
   const Router = pagesDemoHostingEnabled ? HashRouter : BrowserRouter;
+  const privacy = usePrivacyMode();
+  useEffect(() => {
+    function handleKey(event: KeyboardEvent) {
+      if (!privacyShortcut(event)) return;
+      event.preventDefault();
+      setPrivacyMode(!isPrivacyMode());
+    }
+    window.addEventListener("keydown", handleKey, true);
+    return () => window.removeEventListener("keydown", handleKey, true);
+  }, []);
 
   // 白屏自愈握手：React 真的挂上了才通知 Rust。桌面端等不到这个信号，
   // 就会认为 WebView2 没把页面跑起来，自动重载 / 用干净 profile 重建窗口。
@@ -411,8 +441,11 @@ export default function App() {
     <TooltipProvider delayDuration={250}>
       <Router useTransitions={false}>
         <Routes>
-          <Route element={<Layout />}>
-            <Route path="/" element={<AccountsPage />} />
+          <Route element={<Layout privacy={privacy} />}>
+            <Route path="/" element={<Home />} />
+            <Route path="/accounts" element={<AccountsPage />} />
+            <Route path="/report" element={<ReportPage />} />
+            <Route path="/diagnostics" element={<DiagnosticsPage />} />
             <Route path="/credit-stats" element={<CreditStatsPage />} />
             <Route path="/token-stats" element={<TokenStatsPage />} />
             {/* 国内版 / 国际版各一个独立入口：凭证、模型列表、账号名单都互不相通 */}
@@ -426,7 +459,7 @@ export default function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>
-        <Toaster />
+        {!privacy && <Toaster />}
       </Router>
     </TooltipProvider>
   );

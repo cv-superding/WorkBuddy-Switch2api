@@ -425,3 +425,80 @@ test("a delayed event cannot undo a local clear when storage temporarily rejects
   assert.equal(a.useCompanion.getState().companion.scarf, 2);
   stop();
 });
+
+const petKey = "wb-switch:desktop-pet:v1";
+async function desktopFixture(t) {
+  let stop;
+  t.after(async () => { stop?.(); await settle(); });
+  const { values } = mockBrowser(t);
+  values.set(petKey, JSON.stringify({ enabled: true, size: 224, pinned: false }));
+  values.set(AUTO_CHECK_KEY, "1");
+  const commands = [];
+  const listeners = new Map();
+  let timer, status = "starred", checks = 0, now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  window.setInterval = callback => { timer = callback; return 1; };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: fn => fn,
+    invoke: async (cmd, args) => {
+      if (cmd === "plugin:event|listen") { listeners.set(args.event, args.handler); return 1; }
+      if (cmd === "check_companion_star") { checks++; return status; }
+      if (cmd === "sync_desktop_pet") commands.push(args.options);
+    },
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  document.hidden = true;
+  const store = await loadStore();
+  return {
+    store, values, commands, listeners, checks: () => checks,
+    next: async result => { now += 600_000; status = result; timer(); await settle(); },
+    start: async (result = "starred") => {
+      status = result;
+      stop = store.watchCompanion();
+      await settle();
+    },
+  };
+}
+
+test("the tray pet needs a fresh Star and hides on errors and unstarring", async t => {
+  const f = await desktopFixture(t);
+  let reply;
+  await f.start(new Promise(resolve => { reply = resolve; }));
+  assert.deepEqual(f.commands, []);
+  reply("starred");
+  await settle();
+  const options = { size: 224, pinned: false, reset: false, position: null };
+  assert.deepEqual(f.commands, [options]);
+  await f.next("unavailable");
+  assert.deepEqual(f.commands, [options, null]);
+  await f.next("starred");
+  await f.next("unstarred");
+  await f.next("starred");
+  assert.deepEqual(f.commands, [options, null, options, null]);
+  assert.equal(f.checks(), 4);
+  assert.equal(f.values.has(AUTO_CHECK_KEY), false);
+});
+
+test("closing the desktop pet persists opt-out and a recheck cannot reopen it", async t => {
+  const f = await desktopFixture(t);
+  await f.start();
+  f.listeners.get("desktop-pet-closed")();
+  await settle();
+  assert.equal(JSON.parse(f.values.get(petKey)).enabled, false);
+  await f.store.checkCompanionStar();
+  await settle();
+  assert.equal(f.commands.length, 2);
+  assert.equal(f.commands[1], null);
+});
+
+test("pause closes the desktop pet even while a positive recheck is pending", async t => {
+  const f = await desktopFixture(t);
+  await f.start();
+  let reply;
+  await f.next(new Promise(resolve => { reply = resolve; }));
+  await f.store.changeCompanion({ enabled: false });
+  reply("starred");
+  await settle();
+  assert.equal(f.commands.length, 2);
+  assert.equal(f.commands[1], null);
+});

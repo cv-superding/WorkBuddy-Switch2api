@@ -148,7 +148,7 @@ test("the bottom account and version block opens account management", async (t) 
   assert.ok(accountButton, "account block is keyboard-accessible and labelled");
 
   accountButton.props.onClick();
-  assert.deepEqual(fixture.getNavigations(), [["/"]]);
+  assert.deepEqual(fixture.getNavigations(), [["/accounts"]]);
 });
 
 test("the sidebar opens the displayed edition for international links and single sign-ins", async t => {
@@ -162,7 +162,7 @@ test("the sidebar opens the displayed edition for international links and single
   fixture.setLocation({ pathname: "/settings" });
   fixture.store.setState({ status: { currentInternational } });
   open();
-  assert.deepEqual(fixture.getNavigations(), [["/?tab=international"], ["/?tab=international"]]);
+  assert.deepEqual(fixture.getNavigations(), [["/accounts?tab=international"], ["/accounts?tab=international"]]);
 });
 
 test("the collapsed avatar edits a draft, retries a failed save and restores account following", async t => {

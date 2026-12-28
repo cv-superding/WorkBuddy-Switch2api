@@ -300,7 +300,7 @@ function buildStatistics(): CreditStatistics {
     accounts: demoAccounts.map((account, index) => ({
       accountId: account.id,
       accountName: account.nickname ?? account.email ?? account.id,
-      isCurrent: index === 0,
+      isCurrent: true,
       currentRemaining: creditRows[index].totalRemaining ?? null,
       totalCapacity: creditRows[index].totalCapacity ?? null,
       lastSnapshotAt: generatedAt - index * 120_000,

@@ -2,7 +2,16 @@
  * 7 个页面 / 组件的界面文案英文映射（key = 中文原文，源码里 `t("中文")` 直接查这张表）。
  * 缺项回退中文原文；非英文语言缺项回退英文（见 i18n.ts 的 t()）。
  */
+import { reportEnglish } from "./locales-report";
+import { desktopPetEnglish } from "./locales-desktop-pet";
+import { diagnosticsEnglish } from "./locales-diagnostics";
+import { overviewEnglish } from "./locales-overview";
+
 export const UI_EN: Record<string, string> = {
+  ...reportEnglish,
+  ...desktopPetEnglish,
+  ...diagnosticsEnglish,
+  ...overviewEnglish,
   "编辑头像和名字": "Edit avatar and name",
   "仅保存在本机，国内版和国际版共用。": "Saved on this device and shared across both editions.",
   "名字首字": "Initial",

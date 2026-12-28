@@ -3,6 +3,7 @@ import { CalendarDays, Check, ChevronDown, Clock3, Heart, House, LockKeyhole, Pa
 import { toast } from "sonner";
 import { isDesktop } from "@/lib/api";
 import { StarVerification } from "./companion-settings";
+import { DesktopPetSettings } from "./desktop-pet-settings";
 import { CometCat } from "./comet-cat";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
@@ -204,7 +205,7 @@ function Journal({ now, notices, empty, edition, welcome }: { now: Date; notices
           </span>}
         </button>
       </div>
-      {wardrobe && <Wardrobe days={days} />}
+      {wardrobe && <><Wardrobe days={days} /><DesktopPetSettings compact /></>}
       <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <LockKeyhole className="size-3.5" aria-hidden />{temporary || demoModeEnabled ? t("仅在本次会话保留") : t("记录仅保存在本机")}

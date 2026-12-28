@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { demoModeEnabled } from "../lib/demo-mode";
+import { useDesktopPet, watchDesktopPet } from "./desktop-pet";
 import {
   COMPANION_KEY, demoCompanion, initialCompanion, parseCompanion, withSuccessfulSwitch,
   type Companion,
@@ -162,15 +163,17 @@ export function watchCompanion() {
   window.addEventListener("storage", sync);
   function recheck() {
     const { companion } = useCompanion.getState();
-    if (!companion.enabled || document.hidden || Date.now() - lastCheck < 60_000) return;
+    if (!companion.enabled || (document.hidden && !useDesktopPet.getState().prefs.enabled) || Date.now() - lastCheck < 60_000) return;
     if (wantsCheck()) void checkCompanionStar();
   }
   if (!("__TAURI_INTERNALS__" in window)) return () => window.removeEventListener("storage", sync);
+  const stopDesktopPet = watchDesktopPet(useCompanion);
   recheck();
   const timer = window.setInterval(recheck, RECHECK_MS);
   window.addEventListener("focus", recheck);
   document.addEventListener("visibilitychange", recheck);
   return () => {
+    stopDesktopPet?.();
     window.clearInterval(timer);
     document.removeEventListener("visibilitychange", recheck);
     window.removeEventListener("focus", recheck);

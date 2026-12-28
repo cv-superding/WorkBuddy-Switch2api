@@ -1,9 +1,9 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "@fontsource-variable/bricolage-grotesque";
-import App from "./App";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./index.css";
-import { pagesAccountUrl, pagesDemoHostingEnabled } from "./lib/demo-mode";
+import { demoModeEnabled, pagesAccountUrl, pagesDemoHostingEnabled } from "./lib/demo-mode";
 import { applyTheme, getThemePreference, watchSystemTheme } from "./lib/theme";
 
 if (pagesDemoHostingEnabled) {
@@ -40,8 +40,13 @@ if (import.meta.hot) {
   });
 }
 
+// Only a native window label can select the pet. Never mount the main UI or its
+// account refreshes, tray listeners and ui_ready handshake in this WebView.
+const pet = !demoModeEnabled && "__TAURI_INTERNALS__" in window && getCurrentWindow().label === "desktop-pet";
+if (pet) document.documentElement.dataset.desktopPet = "";
+const Root = React.lazy(pet ? () => import("./components/desktop-pet") : () => import("./App"));
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <React.Suspense fallback={null}><Root /></React.Suspense>
   </React.StrictMode>,
 );

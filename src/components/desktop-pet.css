@@ -1,0 +1,22 @@
+html[data-desktop-pet], html[data-desktop-pet] body {
+  background: transparent;
+  min-width: 0;
+}
+
+.pet-actions button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.pet-actions button svg { width: 14px; height: 14px; flex-shrink: 0; }
+.pet-actions button:focus-visible { outline: 2px solid var(--ring); }
+@media (hover: hover) and (pointer: fine) {
+  .pet-actions button:hover { background: var(--accent); }
+}
+html[data-desktop-pet][data-ui-input="keyboard"] :is(.comet-love, .comet-hop, .comet-tail) {
+  animation: none;
+}

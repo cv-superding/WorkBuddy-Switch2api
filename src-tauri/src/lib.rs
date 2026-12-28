@@ -2,6 +2,9 @@
 mod commands;
 mod companion_star;
 #[cfg(desktop)]
+mod desktop_pet;
+mod diagnostics;
+#[cfg(desktop)]
 mod tray;
 mod webview_guard;
 
@@ -171,6 +174,11 @@ pub fn run() {
             commands::export_accounts_to_path,
             commands::save_companion_report,
             companion_star::check_companion_star,
+            diagnostics::get_environment_diagnostics,
+            #[cfg(desktop)]
+            desktop_pet::sync_desktop_pet,
+            #[cfg(desktop)]
+            desktop_pet::desktop_pet_action,
             commands::preview_import_accounts,
             commands::import_accounts,
             commands::switch_account,

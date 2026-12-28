@@ -28,7 +28,7 @@ fn parse_star(output: &[u8]) -> StarStatus {
 }
 
 // GUI applications on macOS often inherit a PATH without Homebrew.
-fn github_cli() -> &'static str {
+pub(crate) fn github_cli() -> &'static str {
     #[cfg(target_os = "macos")]
     for path in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
         if std::path::Path::new(path).is_file() {
@@ -70,10 +70,21 @@ fn windows_proxy() -> Option<String> {
 
 /// Query the active github.com account without exposing CLI credentials or raw output to the webview.
 #[tauri::command]
-pub async fn check_companion_star() -> StarStatus {
-    if !cfg!(desktop) || crate::is_screenshot_demo() {
+pub async fn check_companion_star(window: tauri::WebviewWindow) -> StarStatus {
+    if !cfg!(desktop) || crate::is_screenshot_demo() || window.label() != "main" {
         return StarStatus::Unavailable;
     }
+    #[cfg(desktop)]
+    let check = crate::desktop_pet::begin_check().await;
+    let status = query_star().await;
+    #[cfg(desktop)]
+    if !crate::desktop_pet::finish_check(window, check, status == StarStatus::Starred).await {
+        return StarStatus::Unavailable;
+    }
+    status
+}
+
+async fn query_star() -> StarStatus {
     let query = format!(
         r#"query=query {{ repository(owner:"{GITHUB_OWNER}", name:"{GITHUB_REPO}") {{ viewerHasStarred }} }}"#
     );

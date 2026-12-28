@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { CometCat } from "./comet-cat";
+import { DesktopPetSettings } from "./desktop-pet-settings";
 import { activeDays } from "@/lib/companion";
 import { isDesktop } from "@/lib/api";
 import { demoModeEnabled } from "@/lib/demo-mode";
@@ -97,6 +98,7 @@ export function CompanionSettings() {
             </div>
             <Switch id="comet-enabled" checked={companion.enabled} onCheckedChange={setEnabled} />
           </div>}
+          {desktop && <DesktopPetSettings />}
           {days > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs">
               {confirm ? <>
