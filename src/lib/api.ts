@@ -733,6 +733,8 @@ export function saveProxyEditionConfig(
   endpoint: ProxyEndpoint,
   upstreamProxy?: string | null,
 ): Promise<{
+  importRevision?: string;
+  listen?: string;
   ok: boolean;
   running: boolean;
   endpoints: Array<{ edition: string; label: string; ok: boolean; error?: string | null }>;
@@ -772,6 +774,25 @@ export function resetProxyUsage(edition?: "domestic" | "international"): Promise
  */
 export function getProxyModels(edition?: string): Promise<ProxyModels> {
   return call("get_proxy_models", { edition });
+}
+
+export interface AgentImportRequest {
+  revision: string;
+  agent: "opencode" | "claude";
+  edition: "domestic" | "international";
+  model: string;
+  listen: string;
+  keyIndex: number | null;
+}
+
+export interface AgentImportResult {
+  path: string;
+  backup: string | null;
+}
+
+export async function importAgentModel(request: AgentImportRequest): Promise<AgentImportResult> {
+  if (isDemoMode() || !isDesktop()) throw new Error("unavailable");
+  return invoke("import_agent_model", { request });
 }
 
 /** 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。 */

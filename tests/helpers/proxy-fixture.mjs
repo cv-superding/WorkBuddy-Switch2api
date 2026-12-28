@@ -17,7 +17,8 @@ export const endpoint = (patch = {}) => ({
   extra_models: [], aliases: {}, api_keys: [], ...patch,
 });
 export const config = () => ({
-  domestic: endpoint(), international: endpoint({ listen: "127.0.0.1:18081", api_key: "international-old" }),
+  domestic: endpoint({ importRevision: "domestic-r1" }),
+  international: endpoint({ listen: "127.0.0.1:18081", api_key: "international-old", importRevision: "international-r1" }),
 });
 export const usage = { total: { requests: 0, errors: 0, promptTokens: 0, completionTokens: 0 }, byAccount: {}, byModel: {}, recent: [] };
 export const status = { running: false, eligibleAccounts: 1, endpoints: [
@@ -40,7 +41,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     window: { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1 },
     navigator: { clipboard: { writeText: async (value) => clipboardWrites.push(value) } },
   });
-  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels"];
+  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels", "importAgentModel", "isDesktop", "isDemoMode"];
   const modules = new Map([
     ["proxy:entry", `
       export { default as Page } from ${JSON.stringify(`${source}/pages/ApiProxyPage.tsx`)};
@@ -53,7 +54,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
       export const asError = (error) => String(error?.message ?? error);
       ${methods.map((name) => `export const ${name} = (...args) => { calls.push({ name: ${JSON.stringify(name)}, args }); return handlers[${JSON.stringify(name)}](...args); };`).join("\n")}
     `],
-    ["proxy:ui", `export const ${["Alert", "AlertDescription", "Badge", "Button", "Card", "CardContent", "Dialog", "DialogContent", "DialogDescription", "DialogFooter", "DialogHeader", "DialogTitle", "Input", "Label", "Switch"].map((name) => `${name} = ${JSON.stringify(name)}`).join(",")};`],
+    ["proxy:ui", `export const ${["Alert", "AlertDescription", "Badge", "Button", "Card", "CardContent", "Dialog", "DialogContent", "DialogDescription", "DialogFooter", "DialogHeader", "DialogTitle", "Input", "Label", "Switch", "Tabs", "TabsList", "TabsTrigger", "TabsContent"].map((name) => `${name} = ${JSON.stringify(name)}`).join(",")};`],
     ["proxy:icons", `export const ${["Check", "Copy", "ListPlus", "Loader2", "Plus", "RefreshCw", "Save", "Trash2", "Users"].map((name) => `${name} = ${JSON.stringify(`icon:${name}`)}`).join(",")};`],
     ["proxy:toast", `export const messages = []; export const toast = { success: (...args) => messages.push({ kind: "success", args }), error: (...args) => messages.push({ kind: "error", args }) };`],
     ["proxy:i18n", "export const t = (s, values = {}) => s.replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all));"],
@@ -69,6 +70,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
         if (id === "@/lib/api") return "\0proxy:api";
         if (id === "@/lib/i18n") return "\0proxy:i18n";
         if (id === "@/lib/utils") return "\0proxy:utils";
+        if (id === "@/components/agent-import") return source + "/components/agent-import.tsx";
         if (id.startsWith("@/components/ui/")) return "\0proxy:ui";
         if (id === "lucide-react") return "\0proxy:icons";
         if (id === "sonner") return "\0proxy:toast";
@@ -84,11 +86,13 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
   });
   const fixture = { ...loaded.module, clipboardWrites };
   Object.assign(fixture.api.handlers, {
+    isDesktop: () => true, isDemoMode: () => false,
     getProxyConfig: async () => config(), getProxyStatus: async () => structuredClone(status),
     getProxyUsage: async () => structuredClone(usage),
     getAccounts: async () => ({ accounts: [{ id: "d1", uid: "d1", nickname: "Domestic account", edition: "domestic", group: "proxy" }] }),
     saveProxyConfig: async () => ({ ok: true, endpoints: [{ edition: "domestic", ok: true }] }),
-    saveProxyEditionConfig: async () => ({ ok: true, endpoints: [{ edition: "domestic", ok: true }] }),
+    saveProxyEditionConfig: async (edition) => ({ ok: true, importRevision: edition + "-r2", endpoints: [{ edition, ok: true }] }),
+    importAgentModel: async () => ({ path: "fixture/agent.json", backup: null }),
     resetProxyUsage: async () => ({ ok: true }), getProxyModels: async () => ({ editions: [], models: [] }),
     ...overrides,
   });
@@ -100,9 +104,9 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     if (Array.isArray(node)) return node.map((child, index) => expand(child, `${path}.${index}`));
     if (typeof node.type === "function") {
       let child = children.get(path);
-      if (!child || child.type !== node.type) {
+      if (!child || child.type !== node.type || child.key !== node.key) {
         child?.driver.unmount();
-        child = { type: node.type, props: node.props };
+        child = { type: node.type, key: node.key, props: node.props };
         child.driver = fixture.hooks.createHookDriver(() => child.type(child.props));
         children.set(path, child);
       }
@@ -114,6 +118,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
   };
   t.after(() => { fixture.driver.unmount(); for (const child of children.values()) child.driver.unmount(); });
   fixture.render = () => { const tree = fixture.driver.render(); fixture.driver.commit(); fixture.tree = expand(tree); return fixture.tree; };
+  fixture.setEdition = (next) => { edition = next; fixture.render(); };
   fixture.render();
   await settle();
   fixture.render();
@@ -165,7 +170,8 @@ export function text(node) {
   return Array.isArray(node) ? node.map(text).join("") : text(node.props?.children);
 }
 export function button(tree, label) {
-  const node = all(tree, (n) => n.type === "Button" && text(n).includes(label))[0];
+  const buttons = all(tree, (n) => n.type === "Button");
+  const node = buttons.find(n => text(n).trim() === label) ?? buttons.find(n => text(n).includes(label));
   assertNode(node, `Button ${label}`);
   return node;
 }

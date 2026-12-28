@@ -725,7 +725,12 @@ pub fn set_launch_at_login_enabled(_app: tauri::AppHandle, enabled: bool) -> Res
 /// 读取反代配置（国内版 / 国际版双入口 + 账号白名单）。
 #[tauri::command]
 pub fn get_proxy_config() -> Result<Value, String> {
-    serde_json::to_value(proxy::load_proxy_config()).map_err(|e| e.to_string())
+    let config = proxy::load_proxy_config();
+    let mut payload = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+    for edition in wb_switch_core::modules::edition::Edition::ALL {
+        payload[edition.key()]["importRevision"] = json!(config.endpoint(edition).import_revision(edition));
+    }
+    Ok(payload)
 }
 
 /// 保存反代配置并立即生效（启用/停用、改地址、改 key 都在这里完成）。
@@ -750,7 +755,7 @@ pub fn save_proxy_edition_config(request: tauri::ipc::Request<'_>) -> Result<Val
         Some("international") => wb_switch_core::modules::edition::Edition::International,
         _ => return Err("版本必须是 domestic 或 international".to_string()),
     };
-    let endpoint: proxy::Endpoint = serde_json::from_value(
+    let mut endpoint: proxy::Endpoint = serde_json::from_value(
         body.get("endpoint").cloned().ok_or("缺少 endpoint 配置")?
     ).map_err(|e| format!("配置格式不正确：{e}"))?;
     let upstream = body.get("upstream_proxy").map(|value| {
@@ -758,7 +763,14 @@ pub fn save_proxy_edition_config(request: tauri::ipc::Request<'_>) -> Result<Val
             value.as_str().map(|v| Some(v.to_string())).ok_or_else(|| "出网代理必须是字符串或 null".to_string())
         }
     }).transpose()?;
-    proxy_save_response(proxy::save_proxy_edition_config_with_upstream(edition, endpoint, upstream)?)
+    endpoint.normalize_listen(edition)?;
+    let listen = endpoint.listen.clone();
+    let revision = endpoint.import_revision(edition);
+    let outcomes = proxy::save_proxy_edition_config_with_upstream(edition, endpoint, upstream)?;
+    let mut payload = proxy_save_response(outcomes)?;
+    payload["importRevision"] = json!(revision);
+    payload["listen"] = json!(listen);
+    Ok(payload)
 }
 
 fn proxy_save_response(results: Vec<(wb_switch_core::modules::edition::Edition, Result<(), String>)>) -> Result<Value, String> {

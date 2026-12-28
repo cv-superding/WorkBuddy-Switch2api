@@ -243,6 +243,8 @@ export interface ProxyApiKey {
 /** OpenAI 兼容反代的配置。 */
 /** 一个版本的接入点：开关、监听地址、API Key、账号名单**全部独立**。 */
 export interface ProxyEndpoint {
+  /** Desktop-only change detector for model imports. */
+  importRevision?: string;
   enabled: boolean;
   /** `host:port`。 */
   listen: string;

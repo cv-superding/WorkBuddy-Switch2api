@@ -5,6 +5,7 @@ import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } 
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { AgentImport } from "@/components/agent-import";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -97,7 +98,7 @@ function groupAccounts(accounts: AccountMeta[]): AccountGroup[] {
  * 刻意**不带自己的外框** —— 它渲染在页面那张 `Card` 里面，再套一层边框只会
  * 显得嵌套。分隔线由各行自己给，和页面里其它设置行保持一致。
  */
-type EndpointDraft = Omit<ProxyEndpoint, "aliases" | "extra_models" | "api_keys"> & {
+type EndpointDraft = Omit<ProxyEndpoint, "aliases" | "extra_models" | "api_keys" | "importRevision"> & {
   aliases: string;
   extra_models: string;
   api_keys: Array<{ key: string; note: string; models: string }>;
@@ -106,9 +107,10 @@ type ConfigDraft = Omit<ProxyConfig, "domestic" | "international"> & {
   domestic: EndpointDraft;
   international: EndpointDraft;
 };
-function endpointDraft(ep: ProxyEndpoint): EndpointDraft {
-  return { ...ep, aliases: formatAliases(ep.aliases), extra_models: ep.extra_models.join(", "),
-    api_keys: (ep.api_keys ?? []).map((key) => ({ ...key, models: key.models.join(", ") })) };
+function endpointDraft({ importRevision: _revision, ...ep }: ProxyEndpoint): EndpointDraft {
+  // Only the saved endpoint owns the import revision. Never send it back in a save request.
+  return { ...ep, aliases: formatAliases(ep.aliases), extra_models: (ep.extra_models ?? []).join(", "),
+    api_keys: (ep.api_keys ?? []).map((key) => ({ ...key, models: (key.models ?? []).join(", ") })) };
 }
 
 function EndpointSection({
@@ -504,6 +506,11 @@ export default function ApiProxyPage({
   /** 当前选中的页签：配置 / 客户端连接 / 用量 */
   const [tab, setTab] = useState<"settings" | "client" | "usage">("usage");
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [importModel, setImportModel] = useState("");
+  const [saved, setSaved] = useState<{ edition: typeof edition; endpoint: ProxyEndpoint } | null>(null);
+  const savedEndpoint = saved?.edition === edition ? saved.endpoint : null;
+  const [modelsFailed, setModelsFailed] = useState(false);
+  const modelsEpoch = useRef(0);
   const [loadingModels, setLoadingModels] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -511,17 +518,10 @@ export default function ApiProxyPage({
     lifecycle.current += 1;
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
     setLoadErrors({}); setClearOpen(false);
+    setModels(null); setModelsOpen(false); setImportModel(""); setSaved(null); setCopied(null);
     void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
     // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示估算倍率。
-    void (async () => {
-      const life = lifecycle.current;
-      try {
-        const res = await api.getProxyModels(edition);
-        if (life === lifecycle.current) setModels(res);
-      } catch { /* 静默忽略，不打扰现有流程 */ }
-    })();
-    // 截图/演示用：?models=1 直接展开模型列表（和迁移页的 ?tab=import 一个路子）
-    if (params.get("models") === "1") void fetchModels();
+    void fetchModels(params.get("models") === "1");
     // 🔴 依赖 `edition`，不能是空数组。
     //
     // 国内版与国际版是**同一个组件**（只换 `edition` prop）挂在两个路由上：
@@ -540,21 +540,14 @@ export default function ApiProxyPage({
     const acc = accounts.find((a) => (a.uid && a.uid === uid) || a.id === uid);
     return acc ? displayName(acc) : nickname || uid.slice(0, 8);
   }
-  const modelMetaById = useMemo(() => {
-    const map: Record<string, ProxyModelMeta> = {};
-    for (const g of models?.editions ?? []) {
-      Object.assign(map, g.modelsMeta ?? {});
-    }
-    return map;
-  }, [models]);
+  const catalog = models?.editions.find(group => group.edition === edition);
+  const modelMetaById = catalog?.modelsMeta ?? {};
   /** 上游 credits == "x0.00" 的免费模型 ID；历史用量里还出现过旧名，一并兼容。 */
   const freeModelIds = useMemo(() => {
     const set = new Set<string>();
-    for (const g of models?.editions ?? []) {
-      for (const [id, meta] of Object.entries(g.modelsMeta ?? {})) {
-        if (meta.free) set.add(id);
-        if (meta.alias_of) set.add(meta.alias_of);
-      }
+    for (const [id, meta] of Object.entries(catalog?.modelsMeta ?? {})) {
+      if (meta.free) set.add(id);
+      if (meta.alias_of) set.add(meta.alias_of);
     }
     // 未点「获取模型ID」时也能标出当前与历史零扣费模型（仅展示，不参与转发/计费）。
     for (const id of [
@@ -564,7 +557,7 @@ export default function ApiProxyPage({
       set.add(id);
     }
     return set;
-  }, [models]);
+  }, [catalog]);
   function isFreeModel(id: string) {
     return freeModelIds.has(id);
   }
@@ -574,6 +567,7 @@ export default function ApiProxyPage({
       const c = await api.getProxyConfig(true);
       if (life !== lifecycle.current || run !== configEpoch.current) return;
       setCfg({ ...c, domestic: endpointDraft(c.domestic), international: endpointDraft(c.international) });
+      setSaved({ edition, endpoint: c[edition] });
       setAccountMode(c[edition].accounts.length ? "selected" : "all");
       setUpstreamDirty(false); loadError("config");
     } catch (e) { if (life === lifecycle.current && run === configEpoch.current) loadError("config", e); }
@@ -583,7 +577,9 @@ export default function ApiProxyPage({
     try {
       const value = await api.getProxyStatus();
       if (life === lifecycle.current && run === statusEpoch.current) { setSt(value); loadError("status"); }
-    } catch (e) { if (life === lifecycle.current && run === statusEpoch.current) loadError("status", e); }
+    } catch (e) {
+      if (life === lifecycle.current && run === statusEpoch.current) { setSt(null); loadError("status", e); }
+    }
   }
   async function loadAccounts() {
     const run = ++accountsEpoch.current, life = lifecycle.current;
@@ -624,7 +620,12 @@ export default function ApiProxyPage({
       if (life !== lifecycle.current) return;
       const outcome = res.endpoints?.find((ep) => ep.edition === edition);
       if (!res.ok || !outcome) throw new Error(t("保存结果缺少当前版本的生效状态，请刷新状态确认"));
-      setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(snapshot) } : prev);
+      const applied = { ...snapshot, listen: res.listen ?? snapshot.listen, importRevision: res.importRevision };
+      setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(applied) } : prev);
+      setSaved({ edition, endpoint: applied });
+      setImportModel("");
+      setModels(null);
+      void fetchModels(false);
       setUpstreamDirty(false);
       const failed = res.endpoints.filter((ep) => !ep.ok);
       if (failed.length) {
@@ -647,18 +648,26 @@ export default function ApiProxyPage({
   }
 
   /** 拉一次可用模型列表：优先问本机反代，拿不到再直连上游。 */
-  async function fetchModels() {
+  async function fetchModels(open = true) {
+    const run = ++modelsEpoch.current, life = lifecycle.current;
+    const current = () => life === lifecycle.current && run === modelsEpoch.current;
     setLoadingModels(true);
-    setMsg(null);
+    setModelsFailed(false);
+    if (open) setMsg(null);
     try {
       // 只拉本页这一版的模型 —— 另一版的模型在这个入口上用不了，列出来只会误导。
       const res = await api.getProxyModels(edition);
+      if (!current()) return;
       setModels(res);
-      setModelsOpen(true);
+      setModelsFailed(!!res.editions.find(group => group.edition === edition)?.error);
+      if (open) setModelsOpen(true);
     } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
+      if (!current()) return;
+      setModels(null);
+      setModelsFailed(true);
+      if (open) setMsg({ type: "err", text: api.asError(e) });
     } finally {
-      setLoadingModels(false);
+      if (current()) setLoadingModels(false);
     }
   }
 
@@ -676,6 +685,7 @@ export default function ApiProxyPage({
   /** 本页服务的那一个入口。 */
   const ep = cfg?.[edition];
   const epStatus = st?.endpoints.find((e) => e.edition === edition);
+  const desktopImport = api.isDesktop() && !api.isDemoMode();
   /** 本页只关心**这一版**的账号 —— 另一版的号在这个入口上根本用不了。 */
   const editionAccounts = accounts.filter((a) => (a.edition ?? "domestic") === edition);
   const allAccounts = accountMode === "all";
@@ -943,7 +953,22 @@ export default function ApiProxyPage({
       </Card>
         </TabsContent>
 
-        <TabsContent value="client">
+        <TabsContent value="client" className="space-y-4">
+          {savedEndpoint && ep && (
+            <AgentImport
+              key={JSON.stringify([edition, savedEndpoint.importRevision, importModel])}
+              edition={edition}
+              endpoint={savedEndpoint}
+              catalog={catalog}
+              initialModel={importModel}
+              running={!!epStatus?.running && epStatus.listen === savedEndpoint.listen && savedEndpoint.enabled}
+              dirty={busy || upstreamDirty || (!allAccounts && !ep.accounts.length) || JSON.stringify(ep) !== JSON.stringify(endpointDraft(savedEndpoint))}
+              loading={loadingModels}
+              refresh={() => { void fetchModels(false); void loadStatus(); }}
+              configure={() => setTab("settings")}
+            />
+          )}
+          {modelsFailed && <p role="alert" className="text-xs text-destructive">{t("获取模型失败，请刷新模型。")}</p>}
       <section aria-labelledby={`proxy-client-settings-${edition}`}>
         <Card className="min-w-0 rounded-xl shadow-none">
           <CardContent className="p-4 sm:p-5">
@@ -1133,59 +1158,44 @@ export default function ApiProxyPage({
       ) : null}
 
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t("可用模型 ID（按版本分开）")}</DialogTitle>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] min-w-0 overflow-y-auto p-4 sm:max-w-2xl sm:p-6">
+          <DialogHeader className="pr-6 text-left">
+            <DialogTitle>{t("{edition}可用模型 ID", { edition: t(label) })}</DialogTitle>
             <DialogDescription>
-              国内版和国际版是两套上游，模型列表不一样，所以分档列。客户端里的{" "}
-              <code className="rounded bg-muted px-1">model</code> 字段填下面任意一个 ——
-              反代会按这个 ID 自动挑对应版本的账号。
+              {t("只显示当前入口的模型。复制 ID 后，填入客户端的 model 字段。")}
             </DialogDescription>
           </DialogHeader>
 
-          <div className="max-h-[52vh] space-y-3 overflow-y-auto">
-            {(models?.editions ?? []).map((g) => (
-              <div key={g.edition} className="overflow-hidden rounded-lg border border-border/60">
+          <div className="max-h-[52vh] min-w-0 overflow-y-auto">
+            {catalog ? (
+              <div className="overflow-hidden rounded-lg border border-border/60">
                 <div className="flex items-center justify-between gap-2 border-b border-border/40 bg-muted/40 px-3 py-1.5">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    {g.label}
-                    {g.source ? ` · ${g.source}` : ""}
+                  <span className="truncate text-xs font-medium text-muted-foreground">
+                    {catalog.source || t(label)}
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground/60">{g.models.length} 个</span>
-                    {g.models.length > 0 ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-1.5 text-[11px]"
-                        onClick={() => void copyText(g.models.join("\n"), `__all__${g.edition}`)}
-                      >
-                        {copied === `__all__${g.edition}` ? (
-                          <Check className="size-3" />
-                        ) : (
-                          <Copy className="size-3" />
-                        )}
-                        复制
-                      </Button>
-                    ) : null}
-                  </div>
+                  <span className="shrink-0 text-xs text-muted-foreground">{t("{p0} 个模型", { p0: catalog.models.length })}</span>
                 </div>
-                {g.models.length > 0 ? (
+                {catalog.models.length > 0 ? (
                   <div className="divide-y divide-border/40">
-                    {g.models.map((id) => (
-                      <div key={`${g.edition}-${id}`} className="flex items-center justify-between gap-3 px-3 py-2">
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                          <code className="min-w-0 truncate text-[13px]">{id}</code>
-                          <CreditTag meta={g.modelsMeta?.[id]} fallbackFree={isFreeModel(id)} />
+                    {catalog.models.map((id) => (
+                      <div key={id} className="flex flex-wrap items-center justify-end gap-2 px-3 py-2">
+                        <span className="flex min-w-0 flex-1 basis-40 items-center gap-1.5">
+                          <code className="min-w-0 break-all text-[13px]">{id}</code>
+                          <CreditTag meta={catalog.modelsMeta?.[id]} fallbackFree={isFreeModel(id)} />
                         </span>
+                        {desktopImport && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!savedEndpoint}
+                          aria-label={t("导入 {model} 到 Agent", { model: id })}
+                          onClick={() => { setImportModel(id); setModelsOpen(false); setTab("client"); }}>
+                          {t("导入到 Agent")}
+                        </Button>}
                         <Button
                           variant="ghost"
                           size="sm"
                           className="h-7 shrink-0 px-2"
-                          onClick={() => void copyText(id, `${g.edition}-${id}`)}
+                          onClick={() => void copyText(id, `${edition}-${id}`)}
                           aria-label={t("复制 {p0}", { p0: (id) })}
                         >
-                          {copied === `${g.edition}-${id}` ? (
+                          {copied === `${edition}-${id}` ? (
                             <Check className="size-3.5" />
                           ) : (
                             <Copy className="size-3.5" />
@@ -1196,33 +1206,33 @@ export default function ApiProxyPage({
                   </div>
                 ) : (
                   <div className="px-3 py-2.5 text-xs leading-5 text-amber-600">
-                    {g.error ?? t("没拉到")}
+                    {catalog.error ?? t("没拉到")}
                   </div>
                 )}
-                {g.sourceUrl ? (
+                {catalog.sourceUrl ? (
                   <div className="border-t border-border/40 px-3 py-1.5 text-[11px] text-muted-foreground/70">
-                    {t("数据来自")} <code className="break-all">{g.sourceUrl}</code>
+                    {t("数据来自")} <code className="break-all">{catalog.sourceUrl}</code>
                   </div>
                 ) : null}
               </div>
-            ))}
-            {models && (models.editions?.length ?? 0) === 0 ? (
+            ) : models ? (
               <div className="px-3 py-2 text-xs text-muted-foreground">{t("没有拉到任何模型。")}</div>
             ) : null}
           </div>
 
-          <p className="text-xs leading-5 text-muted-foreground">
-            {t("列表外的 ID 也能直接发（上游支持就行）。两版都会各问一次上游，所以国际版账号缺失时那一档会标出原因。")}
-          </p>
+          {desktopImport && <p className="text-xs leading-5 text-muted-foreground">
+            {t("选择模型后，在客户端连接中确认 Agent 和 Key。")}
+          </p>}
 
           <DialogFooter>
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void copyText((models?.models ?? []).join("\n"), "__all__")}
+              disabled={!catalog?.models.length}
+              onClick={() => void copyText((catalog?.models ?? []).join("\n"), "__all__")}
             >
               {copied === "__all__" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-              复制全部（两版并集）
+              {t("复制全部")}
             </Button>
             <Button size="sm" onClick={() => setModelsOpen(false)}>
               {t("关闭")}

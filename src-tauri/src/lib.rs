@@ -1,4 +1,6 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[cfg(desktop)]
+mod agent_import;
 mod commands;
 mod companion_star;
 #[cfg(desktop)]
@@ -220,6 +222,8 @@ pub fn run() {
             commands::get_proxy_usage,
             commands::reset_proxy_usage,
             commands::get_proxy_models,
+            #[cfg(desktop)]
+            agent_import::import_agent_model,
             commands::transfer_scan,
             commands::transfer_export,
             commands::transfer_preview,

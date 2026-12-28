@@ -1300,7 +1300,7 @@ fn save_proxy_edition_config_at<R>(
     apply: impl FnOnce(&ProxyConfig) -> R,
 ) -> Result<R, String> {
     // Validate before even reading/migrating configuration: invalid input has no disk/runtime effects.
-    endpoint.listen = proxy_config::normalize_listen(&endpoint.listen, default_listen_of(edition))?;
+    endpoint.normalize_listen(edition)?;
     proxy_config::update(
         || load_proxy_config_unlocked(path, false, read),
         |cfg| {
@@ -3277,6 +3277,35 @@ fn auth_key<'a>(headers: &HeaderMap, ep: &'a Endpoint) -> Option<Option<&'a ApiK
 /// 校验请求头里的 key（本入口自己的，不是全局的）。
 fn check_auth(headers: &HeaderMap, ep: &Endpoint) -> bool {
     auth_key(headers, ep).is_some()
+}
+
+impl Endpoint {
+    pub fn normalize_listen(&mut self, edition: Edition) -> Result<(), String> {
+        self.listen = proxy_config::normalize_listen(&self.listen, default_listen_of(edition))?;
+        Ok(())
+    }
+
+    /// Process-local change detector for the desktop model picker. Keep key order,
+    /// but sort the alias map so re-reading the same JSON gives the same revision.
+    pub fn import_revision(&self, edition: Edition) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        static STATE: OnceLock<RandomState> = OnceLock::new();
+        let mut aliases: Vec<_> = self.aliases.iter().collect();
+        aliases.sort_unstable();
+        let keys: Vec<_> = self.api_keys.iter()
+            .map(|entry| (&entry.key, &entry.note, &entry.models))
+            .collect();
+        let revision = STATE.get_or_init(RandomState::new).hash_one((
+            edition.key(), self.enabled, &self.listen, &self.api_key,
+            keys, aliases, &self.extra_models,
+        ));
+        format!("{revision:016x}")
+    }
+
+    /// Agent 导入与请求鉴权使用同一套别名解析和通配规则。
+    pub fn extra_key_allows(&self, entry: &ApiKeyEntry, model: &str) -> bool {
+        model_allowed(Some(entry), &resolve_model_alias(&self.aliases, model))
+    }
 }
 
 /// 模型是否在这把 key 的允许范围内。`entry` 为 None 表示主 key / 匿名 → 不限。
@@ -5945,6 +5974,7 @@ pub fn spawn_from_config() {
 
 /// 一个入口的运行态。
 struct EndpointRuntime {
+    import_revision: String,
     /// 记下来是为了状态查询 / 日志能说出「哪个地址在跑」。
     listen: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -5979,6 +6009,15 @@ pub fn running_endpoints() -> Vec<(Edition, String)> {
     v
 }
 
+/// An edited config file need not match the listener still running on the same port.
+pub fn running_with_revision(edition: Edition, revision: &str) -> bool {
+    runtimes().lock().is_ok_and(|map| {
+        map.get(&edition).is_some_and(|rt| {
+            rt.import_revision == revision && rt.thread.as_ref().is_some_and(|th| !th.is_finished())
+        })
+    })
+}
+
 /// 起一个入口（非阻塞）。
 fn start_endpoint(
     edition: Edition,
@@ -5998,6 +6037,7 @@ fn start_endpoint(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let listen = endpoint.listen.clone();
+    let import_revision = endpoint.import_revision(edition);
 
     let thread = std::thread::Builder::new()
         .name(format!("wb-api-proxy-{}", edition.key()))
@@ -6030,6 +6070,7 @@ fn start_endpoint(
                     edition,
                     EndpointRuntime {
                         listen,
+                        import_revision,
                         shutdown: Some(shutdown_tx),
                         thread: Some(thread),
                     },

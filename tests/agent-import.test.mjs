@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { all, button, calls, change, config, deferred, input, loadProxyApi, loadProxyPage, settle, status, text } from "./helpers/proxy-fixture.mjs";
+
+const catalog = { editions: [
+  { edition: "domestic", label: "国内版", models: ["cn-1", "cn-2"] },
+  { edition: "international", label: "国际版", models: ["intl-1", "intl-2"] },
+], models: ["cn-1", "cn-2", "intl-1", "intl-2"] };
+const running = { ...status, running: true, endpoints: status.endpoints.map(ep => ({ ...ep, enabled: true, running: true })) };
+function configured() {
+  const cfg = config();
+  for (const ep of Object.values(cfg)) ep.enabled = true;
+  cfg.domestic.api_keys = [{ key: "", note: "", models: [] }, { key: "mock-value", note: "Limited", models: ["cn-*"] }];
+  cfg.domestic.extra_models = ["cn-2", "own-model"];
+  cfg.domestic.aliases = { fast: "cn-2" };
+  return cfg;
+}
+const page = (t, overrides = {}, edition) => loadProxyPage(t, {
+  getProxyConfig: async () => configured(), getProxyStatus: async () => running, getProxyModels: async () => catalog,
+  ...overrides,
+}, edition);
+const select = (f, name) => all(f.tree, n => n.type === "select" && n.props["aria-label"] === name)[0];
+const activeTab = (f) => all(f.tree, n => n.type === "Tabs")[0].props.value;
+const write = (f) => button(f.tree, "一键导入").props.onClick();
+const requests = (f) => calls(f, "importAgentModel").map(c => c.args[0]);
+const refresh = async (f) => { await settle(); f.render(); };
+const visibleActions = (f, label) => all(f.tree, n => n.type === "Button" && text(n).trim() === label);
+
+for (const [edition, model, listen] of [["domestic", "cn-2", "127.0.0.1:18080"], ["international", "intl-2", "127.0.0.1:18081"]]) {
+  test(edition + " model dialog copies only its own IDs and opens the selected model without writing", async t => {
+    const f = await page(t, {}, edition);
+    button(f.tree, "获取模型ID").props.onClick(); await refresh(f);
+    const dialog = all(f.tree, n => n.type === "Dialog" && n.props.open)[0];
+    const group = catalog.editions.find(g => g.edition === edition);
+    assert.match(text(dialog), new RegExp(group.label + "可用模型 ID"));
+    assert.doesNotMatch(text(dialog), edition === "domestic" ? /intl-/ : /cn-/);
+    button(dialog, "复制全部").props.onClick(); await refresh(f);
+    assert.deepEqual(f.clipboardWrites, [group.models.join("\n")]);
+    all(dialog, n => n.props["aria-label"] === "导入 " + model + " 到 Agent")[0].props.onClick(); f.render();
+    assert.equal(activeTab(f), "client");
+    assert.equal(all(f.tree, n => n.type === "Dialog" && n.props.open).length, 0);
+    assert.equal(select(f, "模型 ID").props.value, model);
+    assert.deepEqual(requests(f), []);
+    await write(f); f.render();
+    assert.deepEqual(requests(f), [{ agent: "opencode", model, edition, listen, keyIndex: null, revision: edition + "-r1" }]);
+  });
+}
+
+test("Claude import keeps original key indices, blocks duplicate writes and copies only a scoped launch command", async t => {
+  const pending = deferred();
+  const f = await page(t, { importAgentModel: () => pending.promise });
+  assert.deepEqual(all(select(f, "模型 ID"), n => n.type === "option").map(text), ["cn-1", "cn-2", "own-model", "fast"]);
+  change(select(f, "模型 ID"), "fast"); change(select(f, "API Key"), "1");
+  all(f.tree, n => n.type === "button" && text(n).includes("Claude Code"))[0].props.onClick(); f.render();
+  assert.doesNotMatch(text(f.tree), /mock-value|domestic-key/);
+  const started = write(f); await write(f); f.render();
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  assert.equal(select(f, "API Key").props.disabled, true);
+  assert.deepEqual(requests(f), [{ agent: "claude", model: "fast", edition: "domestic", listen: "127.0.0.1:18080", keyIndex: 1, revision: "domestic-r1" }]);
+  pending.resolve({ path: "fixture/claude.json", backup: "fixture/claude.bak" }); await started; f.render();
+  assert.ok(text(f.tree).includes("fixture/claude.bak"));
+  await button(f.tree, "复制启动命令").props.onClick();
+  assert.deepEqual(f.clipboardWrites, ['claude --settings "$HOME/.wb-switch/agents/claude-domestic.json"']);
+});
+
+test("dirty endpoint blocks import until save, clears stale key choice and sends the new revision only on import", async t => {
+  const f = await page(t);
+  change(select(f, "API Key"), "1"); f.render(); await write(f); f.render();
+  assert.match(text(f.tree), /已导入/);
+  change(input(f.tree, "proxy-key-domestic"), "new-test-value"); f.render();
+  assert.equal(visibleActions(f, "一键导入").length, 0);
+  button(f.tree, "前往配置").props.onClick(); f.render(); assert.equal(activeTab(f), "settings");
+  await button(f.tree, "保存").props.onClick(); await refresh(f);
+  const [, snapshot] = calls(f, "saveProxyEditionConfig")[0].args;
+  assert.equal(snapshot.api_key, "new-test-value");
+  assert.equal("importRevision" in snapshot, false);
+  assert.doesNotMatch(text(f.tree), /已导入/);
+  assert.equal(select(f, "API Key").props.value, "main");
+  await write(f);
+  assert.equal(requests(f).at(-1).revision, "domestic-r2");
+  assert.equal(requests(f).at(-1).keyIndex, null);
+});
+
+test("immediate import uses the listener address normalized by the backend", async t => {
+  const listen = "[::1]:7863";
+  const f = await page(t, {
+    getProxyStatus: async () => ({ ...running, endpoints: [{ ...running.endpoints[0], listen }] }),
+    saveProxyEditionConfig: async () => ({
+      ok: true, listen, importRevision: "ipv6", endpoints: [{ edition: "domestic", ok: true }],
+    }),
+  });
+  change(input(f.tree, "proxy-listen-domestic"), "[0:0:0:0:0:0:0:1]:07863");
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  assert.equal(input(f.tree, "proxy-listen-domestic").props.value, listen);
+  await write(f);
+  assert.equal(requests(f)[0].listen, listen);
+  assert.equal(requests(f)[0].revision, "ipv6");
+});
+
+test("a previous edition's slow request cannot replace the active catalog or its revision", async t => {
+  const slow = deferred();
+  const f = await page(t, { getProxyModels: edition => edition === "domestic" ? slow.promise : Promise.resolve(catalog) });
+  f.setEdition("international");
+  assert.equal(select(f, "模型 ID"), undefined);
+  await refresh(f);
+  slow.resolve({ editions: [catalog.editions[0]] }); await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, "intl-1");
+  assert.doesNotMatch(text(f.tree), /own-model|Limited/);
+  await write(f);
+  assert.equal(requests(f)[0].revision, "international-r1");
+});
+
+test("catalog refresh failure drops stale models and retry recovers", async t => {
+  const f = await page(t, {}, "international");
+  f.api.handlers.getProxyModels = async () => { throw new Error("Failed to load"); };
+  button(f.tree, "刷新模型").props.onClick(); await refresh(f);
+  assert.match(text(f.tree), /获取模型失败/);
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  assert.doesNotMatch(text(f.tree), /intl-1/);
+  f.api.handlers.getProxyModels = async () => catalog;
+  button(f.tree, "刷新模型").props.onClick(); await refresh(f);
+  assert.doesNotMatch(text(f.tree), /获取模型失败/);
+  assert.equal(button(f.tree, "一键导入").props.disabled, false);
+});
+
+test("write errors are actionable, redact unexpected diagnostics and allow retry", async t => {
+  const f = await page(t);
+  for (const [reason, message] of [["restricted", /无权使用/], ["changed", /配置已变更/], ["mock-value", /写入失败/]]) {
+    f.api.handlers.importAgentModel = async () => { throw new Error(reason); };
+    await write(f); f.render();
+    assert.match(text(f.tree), message);
+    assert.doesNotMatch(text(f.tree), /已导入|mock-value/);
+  }
+  f.api.handlers.importAgentModel = async () => ({ path: "fixture/opencode.json", backup: null });
+  await write(f); f.render();
+  assert.match(text(f.tree), /已导入/);
+  assert.doesNotMatch(text(f.tree), /写入失败/);
+});
+
+for (const [label, overrides] of [["Web", { isDesktop: () => false }], ["Demo", { isDemoMode: () => true }]]) {
+  test(label + " keeps copy available but exposes no import actions", async t => {
+    const f = await page(t, overrides);
+    button(f.tree, "获取模型ID").props.onClick(); await refresh(f);
+    assert.equal(visibleActions(f, "导入到 Agent").length, 0);
+    assert.equal(visibleActions(f, "一键导入").length, 0);
+    assert.match(text(f.tree), /请在桌面版导入/);
+    assert.equal(button(f.tree, "复制全部").props.disabled, false);
+    assert.deepEqual(requests(f), []);
+  });
+}
+
+test("a failed status refresh or changed listener suppresses writes until the saved address is running", async t => {
+  const f = await page(t);
+  f.api.handlers.getProxyStatus = async () => { throw new Error("Status failed"); };
+  button(f.tree, "刷新模型").props.onClick(); await refresh(f);
+  assert.equal(visibleActions(f, "一键导入").length, 0);
+  f.api.handlers.getProxyStatus = async () => ({ ...running, endpoints: [{ ...running.endpoints[0], listen: "127.0.0.1:18082" }] });
+  button(f.tree, "刷新模型").props.onClick(); await refresh(f);
+  assert.equal(visibleActions(f, "一键导入").length, 0);
+  f.api.handlers.getProxyStatus = async () => running;
+  button(f.tree, "刷新模型").props.onClick(); await refresh(f);
+  assert.equal(button(f.tree, "一键导入").props.disabled, false);
+});
+
+test("an old desktop configuration without an import revision cannot start a write", async t => {
+  const cfg = configured(); delete cfg.domestic.importRevision;
+  const f = await page(t, { getProxyConfig: async () => cfg });
+  const [action] = visibleActions(f, "一键导入");
+  if (action) {
+    assert.equal(action.props.disabled, true);
+    await action.props.onClick();
+  }
+  assert.deepEqual(requests(f), []);
+});
+
+test("Web API never sends an import request to the HTTP transport", async t => {
+  const web = await loadProxyApi(t, false);
+  await assert.rejects(web.api.importAgentModel({}), /unavailable/);
+  assert.deepEqual(web.calls, []);
+});
