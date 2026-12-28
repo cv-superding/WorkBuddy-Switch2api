@@ -40,7 +40,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     window: { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1 },
     navigator: { clipboard: { writeText: async (value) => clipboardWrites.push(value) } },
   });
-  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels"];
+  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels", "getProxyExpiryPriorityPreview", "getProxyExpiryPrioritySnapshot", "scanProxyExpiryPriority"];
   const modules = new Map([
     ["proxy:entry", `
       export { default as Page } from ${JSON.stringify(`${source}/pages/ApiProxyPage.tsx`)};
@@ -54,7 +54,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
       ${methods.map((name) => `export const ${name} = (...args) => { calls.push({ name: ${JSON.stringify(name)}, args }); return handlers[${JSON.stringify(name)}](...args); };`).join("\n")}
     `],
     ["proxy:ui", `export const ${["Alert", "AlertDescription", "Badge", "Button", "Card", "CardContent", "Dialog", "DialogContent", "DialogDescription", "DialogFooter", "DialogHeader", "DialogTitle", "Input", "Label", "Switch"].map((name) => `${name} = ${JSON.stringify(name)}`).join(",")};`],
-    ["proxy:icons", `export const ${["Check", "Copy", "ListPlus", "Loader2", "Plus", "RefreshCw", "Save", "Trash2", "Users"].map((name) => `${name} = ${JSON.stringify(`icon:${name}`)}`).join(",")};`],
+    ["proxy:icons", `export const ${["ArrowRight", "CalendarClock", "Check", "Copy", "ListPlus", "Loader2", "Plus", "RefreshCw", "Save", "Trash2", "Users"].map((name) => `${name} = ${JSON.stringify(`icon:${name}`)}`).join(",")};`],
     ["proxy:toast", `export const messages = []; export const toast = { success: (...args) => messages.push({ kind: "success", args }), error: (...args) => messages.push({ kind: "error", args }) };`],
     ["proxy:i18n", "export const t = (s, values = {}) => s.replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all));"],
     ["proxy:utils", "export const cn = (...s) => s.filter(Boolean).join(' ');"],
@@ -90,6 +90,9 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     saveProxyConfig: async () => ({ ok: true, endpoints: [{ edition: "domestic", ok: true }] }),
     saveProxyEditionConfig: async () => ({ ok: true, endpoints: [{ edition: "domestic", ok: true }] }),
     resetProxyUsage: async () => ({ ok: true }), getProxyModels: async () => ({ editions: [], models: [] }),
+    getProxyExpiryPriorityPreview: async () => ({ ok: true, edition: "domestic", enabled: false, deadline: "", active: [], frozen: {}, current_uid: null, next_uid: null, order: [], active_window_ms: 90000 }),
+    getProxyExpiryPrioritySnapshot: async () => ({ ok: false, edition: "domestic", deadline: "", scanned_at: 0, accounts: [] }),
+    scanProxyExpiryPriority: async () => ({ ok: false, edition: "domestic", deadline: "", scanned_at: 0, accounts: [] }),
     ...overrides,
   });
   fixture.hooks.setLocation({ search: "?tab=domestic" });

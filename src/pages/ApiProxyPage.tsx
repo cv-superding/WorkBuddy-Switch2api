@@ -766,7 +766,7 @@ export default function ApiProxyPage({
     const timer = window.setInterval(tick, 15_000);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
     return () => {
-      window.clearInterval(timer);
+      if (typeof window !== "undefined") window.clearInterval(timer);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
     };
   }, [refreshExpiryPreview]);
@@ -862,18 +862,19 @@ export default function ApiProxyPage({
         throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
       const draft = cfg[edition];
-      // 临期优先：老配置里可能没有这个字段，统一补齐后再提交（后端用 serde default 也能兼容）。
-      const expiryPriority = {
-        enabled: Boolean(draft.expiry_priority?.enabled),
-        deadline: draft.expiry_priority?.deadline?.trim() ?? "",
-      };
-      if (expiryPriority.enabled && !/^\d{4}-\d{2}-\d{2}$/.test(expiryPriority.deadline)) {
+      // 临期优先：老配置里可能没有这个字段；只有草稿本来就有才归一化写回，避免给旧配置硬塞默认字段。
+      const expiryPriority = draft.expiry_priority
+        ? {
+            enabled: Boolean(draft.expiry_priority.enabled),
+            deadline: draft.expiry_priority.deadline?.trim() ?? "",
+          }
+        : null;
+      if (expiryPriority?.enabled && !/^\d{4}-\d{2}-\d{2}$/.test(expiryPriority.deadline)) {
         throw new Error(t("已开启临期优先，请先选择截止日（YYYY-MM-DD）"));
       }
       const snapshot: ProxyEndpoint = {
-        // 把展开的草稿里可能缺失的新字段补上默认值（老后端返回的 endpoint 没有 expiry_priority）
         ...draft,
-        expiry_priority: expiryPriority,
+        ...(expiryPriority ? { expiry_priority: expiryPriority } : {}),
         listen: normalizedListen(draft.listen, edition),
         accounts: accountMode === "all" ? [] : [...draft.accounts],
         aliases: parseAliases(draft.aliases), extra_models: parseModels(draft.extra_models),
@@ -1542,19 +1543,21 @@ export default function ApiProxyPage({
         </Dialog>
       ) : null}
 
-      <ExpiryPriorityDialog
-        open={expiryOpen}
-        onOpenChange={(v) => { if (!busyRef.current) setExpiryOpen(v); }}
-        edition={edition}
-        enabled={Boolean(expiryCfg.enabled)}
-        deadline={expiryCfg.deadline ?? ""}
-        result={expiryResult}
-        scanning={expiryScanning}
-        onToggle={(on) => patchExpiryPriority({ enabled: on })}
-        onDeadlineChange={(value) => patchExpiryPriority({ deadline: value })}
-        onScan={() => void scanExpiryPriority()}
-        accounts={accounts}
-      />
+      {expiryOpen ? (
+        <ExpiryPriorityDialog
+          open={expiryOpen}
+          onOpenChange={(v) => { if (!busyRef.current) setExpiryOpen(v); }}
+          edition={edition}
+          enabled={Boolean(expiryCfg.enabled)}
+          deadline={expiryCfg.deadline ?? ""}
+          result={expiryResult}
+          scanning={expiryScanning}
+          onToggle={(on) => patchExpiryPriority({ enabled: on })}
+          onDeadlineChange={(value) => patchExpiryPriority({ deadline: value })}
+          onScan={() => void scanExpiryPriority()}
+          accounts={accounts}
+        />
+      ) : null}
 
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
         <DialogContent className="max-w-2xl">
