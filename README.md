@@ -12,14 +12,22 @@
 </p>
 
 <p align="center">
-  <strong>WorkBuddy / CodeBuddy 多账号切换 + 本地 OpenAI 兼容反代</strong>
+  <strong>WorkBuddy / CodeBuddy 多账号管理 · 用量统计 · 本地 OpenAI 兼容反代</strong>
   <br />
   <a href="https://cv-superding.github.io/WorkBuddy-Switch2api/">在线试用</a> · <a href="https://github.com/cv-superding/WorkBuddy-Switch2api/releases/latest">下载桌面版</a> · <a href="#快速开始">本地构建</a>
 </p>
 
 <p align="center">
-  <sub>顶部横幅为 AI 生成的手绘风插画，非软件界面截图。</sub>
+  <sub>顶部横幅为 AI 生成的手绘风插画。下方为演示版实机截图，使用示例数据。</sub>
 </p>
+
+## 从概览开始
+
+打开应用就能看到国内版和国际版的账号数、积分余额快照以及今日消耗。选择统计来源，切换近 7 天或 30 天的 Token 趋势。右上角的「生成编程报告」可以把用量汇总成一张分享卡片。
+
+![概览页展示账号、积分和最近 7 天的 Token 趋势](docs/images/overview-light.png)
+
+[查看全部界面](#界面预览) · [领取彗星猫](#彗星猫陪你看积分和周报) · [安装与升级](#桌面-app)
 
 WorkBuddy / CodeBuddy CLI / CodeBuddy CN IDE 账号切换桌面 App（Tauri），并在同一个进程里内置了一个
 OpenAI 兼容的本地网关：多账号池轮转、按分组挑选出站账号、请求用量一目了然。
@@ -67,13 +75,6 @@ OpenAI 兼容的本地网关：多账号池轮转、按分组挑选出站账号�
 
 Star 验证通过后，可在「设置 → 彗星猫 → 桌面宠物」打开独立窗口。拖动可以换位置，双击返回主窗口，右键可以设置置顶或关闭桌宠。设置里可调大小、透明度和休息提醒。
 
-### 概览、编程报告与环境诊断
-
-- **概览**展示账号状态、积分余额快照和近 7 天或 30 天的 Token 用量。
-- **编程报告**按时间和用量来源聚合本地统计，可保存匿名 PNG 分享卡片。
-- **隐私模式**可用侧栏按钮或 `Ctrl/⌘ + Shift + H` 开关。账号与侧栏资料匿名显示，积分数字默认隐藏。
-- **环境诊断**检查账号状态与本地数据，可预览和复制报告。GitHub 网络检查可单独开启。
-
 ## 快速开始
 
 ### npm / webui（本地构建）
@@ -89,12 +90,7 @@ workbuddy-switch serve --no-open      # 只起服务、不开浏览器（服务�
 workbuddy-switch status               # 终端查看当前账号
 ```
 
-webui 界面与桌面 App 一致：WorkBuddy / CodeBuddy CLI / CodeBuddy IDE 账号切换、积分到期监控、自动签到、会话复制与共享、API 反代、Token 统计与 token 保活。
-
-前端是**同一份 `dist/`** 分别嵌进桌面 App 与 CLI 二进制的，所以两边观感与功能一致；
-只有「迁移」和「缓存迁移」依赖系统文件对话框 / NTFS 目录联接，在 webui 里会整页提示只在桌面端可用。
-
-<img src="docs/images/webui-accounts.png" alt="webui：浏览器里的账号管理页，与桌面 App 同一套界面" />
+WebUI 与桌面版共用前端。可以在浏览器里查看概览、管理账号、生成编程报告和使用隐私模式。跨机器迁移、缓存迁移和彗星猫需要桌面版。
 
 ### Docker（常驻部署）
 
@@ -273,8 +269,6 @@ export ANTHROPIC_AUTH_TOKEN=<你的 API Key>
 **按分组挑号**：关掉「使用全部账号」后可按「反代API / 桌面端 / 未分组」分区勾选，或用「只选反代API 分组」一键把标记过的号全部选入。
 **额外放行模型**：上游给的模型列表**是不完整的** —— 有模型实测能调通却没列出来（如国际版的 `deepseek-v4.1-flash`）。填进这一栏就会进 `/v1/models`，并跳过版本校验，不再被判成「属于另一版」。
 
-![API 反代页：接口开关、监听地址、API Key、额外放行模型](docs/images/api-proxy-extra-models.png)
-
 推荐用法：给日常聊天的 1~2 个号标「桌面端」，其余标「反代API」，反代页点「只选反代API 分组」——
 这样桌面端和 API 出站互不抢号。
 
@@ -294,7 +288,23 @@ export ANTHROPIC_AUTH_TOKEN=<你的 API Key>
 
 ## 界面预览
 
-> 以下均为**实际运行截图**。账号名、邮箱与用量数字已做模糊处理。
+> 截图来自 v1.9.0 只读演示版。账号、积分和用量均为示例数据。点击图片可查看大图。
+
+### AI 编程报告
+
+在侧栏打开「编程报告」，选择日期和 Token 数据来源。分享卡片支持横版、竖版和三种配色。默认匿名，也可以在保存 PNG 前添加分享昵称和头像。
+
+![深色模式下的 AI 编程报告，可选择报告周期、来源、卡片方向和配色](docs/images/coding-report-dark.png)
+
+### 隐私模式与环境诊断
+
+共享屏幕时，点侧栏的眼睛图标，或按 `Ctrl/⌘ + Shift + H`。账号和侧栏资料会匿名显示，积分数字默认隐藏，编程报告的预览和导出也会切换为匿名。
+
+遇到问题时，打开「工具 → 环境诊断」，点击「一键诊断」。可以先预览报告，再复制给维护者。GitHub 连通性检查默认关闭，在线演示只展示检查流程。
+
+| 隐私模式下的账号列表 | 环境诊断结果 |
+| --- | --- |
+| ![匿名账号和当前状态](docs/images/privacy-light.png) | ![环境诊断和预览报告入口](docs/images/diagnostics-light.png) |
 
 ### 管理 WorkBuddy 与 CodeBuddy 账号
 
@@ -309,8 +319,8 @@ export ANTHROPIC_AUTH_TOKEN=<你的 API Key>
   </thead>
   <tbody>
     <tr>
-      <td><img src="docs/images/accounts-overview-light.png" alt="账号管理页面（浅色模式，账号信息已脱敏）" /></td>
-      <td><img src="docs/images/accounts-overview-dark.png" alt="账号管理页面（深色模式，账号信息已脱敏）" /></td>
+      <td><img src="docs/images/accounts-overview-light.png" alt="浅色模式下的账号卡片和积分余额" /></td>
+      <td><img src="docs/images/accounts-overview-dark.png" alt="深色模式下的账号卡片和积分余额" /></td>
     </tr>
   </tbody>
 </table>
@@ -319,17 +329,13 @@ export ANTHROPIC_AUTH_TOKEN=<你的 API Key>
 
 打开开关并**保存**即生效，之后每次启动 Switch 都会自动拉起本地网关。同页可按分组勾选参与轮转的账号，并查看经过反代的请求用量。
 
-<img src="docs/images/api-proxy-light.png" alt="API 反代页面：接口开关、监听地址、API Key、按分组挑选账号与反代用量" />
+<img src="docs/images/api-proxy-light.png" alt="国内版 API 反代的用量、配置和客户端连接选项卡" />
 
 ### Token 统计
 
 Token 统计页按来源展示 Token 总览和每日趋势，覆盖 WorkBuddy、CodeBuddy CLI 与 CodeBuddy IDE：输入、输出、缓存读写使用 K/M/B 紧凑单位，趋势图用堆叠柱表示每日 Token 总量与构成，用虚线表示调用次数；同时提供 Token 构成占比、活跃热力图、项目/模型 Top 10 和会话排行，帮助快速定位主要消耗来源。
 
 <img src="docs/images/token-statistics-light.png" alt="Token 统计页面：总览指标、每日 Token 构成与调用次数趋势" />
-
-再往下是活跃热力图和用量分布 —— 按项目（或按模型）排出消耗榜，直接看出钱花在哪：
-
-<img src="docs/images/token-activity-light.png" alt="Token 统计页面下半：近一年活跃热力图与按项目的用量分布 Top 10" />
 
 ### 积分统计
 
@@ -341,7 +347,7 @@ Token 统计页按来源展示 Token 总览和每日趋势，覆盖 WorkBuddy、
 
 主题、macOS 授权引导、自动签到与保活参数集中在这一页，下方是最近 30 天的签到日志。
 
-<img src="docs/images/settings-light.png" alt="设置页：外观、权限检测、自动签到配置与签到日志" />
+<img src="docs/images/settings-light.png" alt="设置页中的外观、语言和彗星猫选项" />
 
 ### 自动轮换策略
 
@@ -409,10 +415,6 @@ Token 统计页按来源展示 Token 总览和每日趋势，覆盖 WorkBuddy、
 
 <img src="docs/images/cache-move-status.png" alt="缓存迁移页：当前占用、每个目录的联接状态、要迁的目录与目标位置、被占用提示" />
 
-<img src="docs/images/cache-move-pick.png" alt="缓存迁移页：勾选要迁移的目录，可给单个目录单独指定位置" />
-
-<img src="docs/images/cache-move-linked.png" alt="缓存迁移页：已迁移的目录显示为「已是联接」，可直接打开真实位置" />
-
 ### 更新防护
 
 WorkBuddy 的更新缓存是**按用户放的、不分产品**：
@@ -439,7 +441,7 @@ WorkBuddy 的更新缓存是**按用户放的、不分产品**：
 选好要带的项目、勾上包内容（配置 / 插件缓存 / 文件改动历史 / 工作区快照 / 账号凭证），打包成 zip；
 到另一台机器上选这个包，**先看差异预览**再决定导入哪些 —— 界面会告诉你哪些会话是新的、本地缺多少附件、配置会新增什么。
 
-<img src="docs/images/transfer-export.png" alt="迁移页：项目勾选列表（含体积与会话数）、包内容开关、体积估算与导出按钮" />
+在两台机器上分别打开桌面版「工具 → 迁移」，用系统文件对话框选择导出或导入位置。
 
 ## 致谢
 

@@ -8,6 +8,7 @@ import type {
   UpdateGuardStatus,
 } from "./types";
 import { demoModeEnabled } from "./demo-mode";
+import { homepage, version } from "../../package.json";
 
 export const screenshotDemoEnabled = demoModeEnabled;
 
@@ -725,13 +726,14 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
   const demoAccounts = hydratedAccounts();
   const demoDomesticCurrent = demoAccounts.find((account) => account.edition !== "international") ?? demoAccounts[0];
   const demoInternationalCurrent = demoAccounts.find((account) => account.edition === "international");
-  const appStatus: AppStatus = { running: true, authFile: "/demo/workbuddy/auth.json", current: { uid: demoDomesticCurrent.uid, nickname: demoDomesticCurrent.nickname, email: demoDomesticCurrent.email }, currentInternational: demoInternationalCurrent ? { uid: demoInternationalCurrent.uid, nickname: demoInternationalCurrent.nickname, email: demoInternationalCurrent.email } : null, appPath: "/demo/WorkBuddy.app", version: "0.1.24" };
+  const appStatus: AppStatus = { running: true, authFile: "/demo/workbuddy/auth.json", current: { uid: demoDomesticCurrent.uid, nickname: demoDomesticCurrent.nickname, email: demoDomesticCurrent.email }, currentInternational: demoInternationalCurrent ? { uid: demoInternationalCurrent.uid, nickname: demoInternationalCurrent.nickname, email: demoInternationalCurrent.email } : null, appPath: "/demo/WorkBuddy.app", version };
   const activeIndex = Math.max(0, demoAccounts.findIndex((account) => account.id === demoActiveCliAccountId));
   const activeAccount = demoAccounts[activeIndex] ?? demoAccounts[0];
   const cliStatus: CodeBuddyCliStatus = { configured: true, settingsPresent: true, helperPresent: true, helperSupportsAccountIds: true, activeIndex, activeAccountId: activeAccount.id, activeAccountName: activeAccount.nickname, accountCount: demoAccounts.length, statePath: "/demo/codebuddy-cli-state.json" };
   const config = rotateConfig();
   const rotateStatus: RotateStatus = { config, cliConfigured: true, activeAccountId: demoAccounts[0].id, activeAccountName: demoAccounts[0].nickname, lastCheckAt: atLocalTime(0, 9, 30), lastSwitchAt: atLocalTime(1, 16, 20) };
-  const githubConfig: GithubConfig = { owner: "zhangjia", repo: "wb-switch", proxy: "" };
+  const [, owner, repo] = new URL(homepage).pathname.split("/");
+  const githubConfig: GithubConfig = { owner, repo, proxy: "" };
   switch (command) {
     case "get_status": return appStatus;
     case "get_accounts": return { accounts: demoAccounts };
@@ -754,7 +756,10 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "rotate_status": return rotateStatus;
     case "get_rotate_logs": return { logs: rotateLogs() };
     case "get_github_config": return githubConfig;
-    case "check_update": return { ok: true, current: "0.1.24", latest: "0.1.25", latestTag: "v0.1.25", hasUpdate: true, releaseName: "更新提示演示", releaseUrl: "https://github.com/cv-superding/WorkBuddy-Switch2api/releases/tag/v0.1.25" };
+    case "check_update": return {
+      ok: true, current: version, latest: version, latestTag: "v" + version,
+      hasUpdate: false, releaseName: "v" + version, releaseUrl: homepage + "/releases/latest",
+    };
     case "get_launch_at_login_enabled": return true;
     case "switch_progress": return { running: false, progress: null };
     case "get_proxy_config": return structuredClone(demoProxyConfig ?? proxyConfig());

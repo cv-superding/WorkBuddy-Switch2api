@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runnerImport } from "vite";
 
@@ -9,6 +10,19 @@ const { module: { screenshotDemoResponse } } = await runnerImport("./src/lib/scr
 const { officialUsage } = screenshotDemoResponse("get_credit_statistics");
 const cents = (value) => Math.round(value * 100);
 const sum = (rows, field) => rows.reduce((total, row) => total + row[field], 0);
+
+test("the demo shows the build version without prompting for a fictional update", () => {
+  const { version, homepage } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const update = screenshotDemoResponse("check_update");
+  const { owner, repo } = screenshotDemoResponse("get_github_config");
+  assert.equal(screenshotDemoResponse("get_status").version, version);
+  assert.equal(update.current, version);
+  assert.equal(update.latest, version);
+  assert.equal(update.latestTag, "v" + version);
+  assert.equal(update.hasUpdate, false);
+  assert.equal(update.releaseUrl, homepage + "/releases/latest");
+  assert.equal("https://github.com/" + owner + "/" + repo, homepage);
+});
 
 test("demo credits only occur on request days and keep the original model totals", () => {
   const expected = [
