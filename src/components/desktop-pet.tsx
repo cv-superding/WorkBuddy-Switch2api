@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Heart, House, Pin, PinOff, X } from "lucide-react";
 import { COMPANION_KEY, parseCompanion } from "@/lib/companion";
 import { LANGS, setLang, t, useLang } from "@/lib/i18n";
-import { savePetPosition, syncPetPreferences, updatePet, useDesktopPet } from "@/stores/desktop-pet";
+import { closeDesktopPet, savePetPosition, syncPetPreferences, updatePet, useDesktopPet } from "@/stores/desktop-pet";
 import { CometCat } from "./comet-cat";
 import "./desktop-pet.css";
 
@@ -13,7 +13,7 @@ function readOutfit() {
   catch { return null; }
 }
 
-function action(action: "ready" | "open" | "close") {
+function action(action: "ready" | "open") {
   return invoke<void>("desktop_pet_action", { action });
 }
 
@@ -123,7 +123,7 @@ export default function DesktopPet() {
       <button onClick={() => { updatePet({ pinned: !prefs.pinned }); setMenu(false); cat.current?.focus(); }}>
         {prefs.pinned ? <PinOff /> : <Pin />}{prefs.pinned ? t("取消置顶") : t("窗口置顶")}
       </button>
-      <button onClick={() => { void action("close").catch(() => updatePet({ enabled: false })); }}><X />{t("关闭桌宠")}</button>
+      <button onClick={() => { void closeDesktopPet(); }}><X />{t("关闭桌宠")}</button>
     </div>}
   </div>;
 }

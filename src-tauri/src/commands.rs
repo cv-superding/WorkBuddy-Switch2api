@@ -79,12 +79,9 @@ fn build_app_status() -> AppStatus {
 
 /// GET /api/accounts —— 账号列表（account_meta，不含 token）。
 #[tauri::command]
-pub fn get_accounts() -> Value {
-    let metas: Vec<Value> = account::load_accounts()
-        .iter()
-        .map(account::account_meta)
-        .collect();
-    json!({ "accounts": metas })
+pub fn get_accounts() -> Result<Value, String> {
+    let metas = account::load_account_metas()?;
+    Ok(json!({ "accounts": metas }))
 }
 
 /// GET /api/codebuddy-cli/status —— CodeBuddy CLI helper 轮换状态（不含 token）。

@@ -39,6 +39,7 @@ import { ImportAccountsDialog } from "@/components/import-accounts-dialog";
 import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
 import { SwitchAccountDialog } from "@/components/switch-account-dialog";
 import * as api from "@/lib/api";
+import { subscribeWorkbuddyRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
 import { displayName } from "@/lib/account-display";
 import { refreshNotice } from "@/lib/account-access";
@@ -126,7 +127,6 @@ export default function AccountsPage() {
     loading,
     error,
     fetchAll,
-    refreshStatus,
     deleteAccount,
     importLocal,
     creditMap,
@@ -219,12 +219,6 @@ export default function AccountsPage() {
   useEffect(() => {
     void fetchAll();
   }, [fetchAll]);
-
-  // 定期刷新免费额度恢复状态。
-  useEffect(() => {
-    const timer = window.setInterval(() => void refreshStatus(), 30_000);
-    return () => window.clearInterval(timer);
-  }, [refreshStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -331,18 +325,18 @@ export default function AccountsPage() {
     }
   }
 
-  // 账号列表变化后并行查询旅行状态；后台领取后每 60 秒再拉一次，避免卡片停在「旅行中」。
+  // 与主窗口状态共用前台轮询，回到前台或切换账号列表时立即更新。
   useEffect(() => {
     if (!accounts.length) return;
-    let cancelled = false;
     const ids = accounts.map((account) => account.id);
-    void loadTravelMap(ids, () => cancelled);
-    const timer = window.setInterval(() => {
-      void loadTravelMap(ids, () => cancelled);
-    }, 60_000);
+    let generation = 0;
+    const unsubscribe = subscribeWorkbuddyRefresh(signal => {
+      const current = ++generation;
+      void loadTravelMap(ids, () => signal.aborted || current !== generation);
+    });
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+      generation++;
+      unsubscribe();
     };
   }, [accounts]);
 

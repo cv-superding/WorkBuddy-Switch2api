@@ -1201,7 +1201,7 @@ export default function TokenStatsPage() {
     setLoading(true);
     setError(null);
     api
-      .getTokenStatistics()
+      .getTokenStatistics(undefined, reload > 0)
       .then((result) => {
         if (!disposed) setStats(result);
       })

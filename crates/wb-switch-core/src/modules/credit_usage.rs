@@ -576,6 +576,8 @@ fn build_statistics(
 
     json!({
         "generatedAt": at_ms,
+        "generatedDate": today_key,
+        "utcOffsetMinutes": Local.timestamp_millis_opt(at_ms).single().map(|dt| dt.offset().local_minus_utc() / 60),
         "retentionDays": CREDIT_SNAPSHOT_RETENTION_DAYS,
         "coverageStartAt": coverage_start_at,
         "summary": {

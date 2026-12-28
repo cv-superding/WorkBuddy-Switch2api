@@ -39,7 +39,7 @@ function AnonymousAccounts() {
   const { search } = useLocation();
   const edition = accountEdition(search);
   const { accounts, status, fetchAll, loading, error } = useAccountsStore();
-  useEffect(() => { void fetchAll(); }, [fetchAll]);
+  useEffect(() => { void fetchAll(true); }, [fetchAll]);
   const rows = accounts.filter(a => (a.edition === "international") === (edition === "international"));
   return <section className="mx-auto max-w-5xl space-y-5 p-4 sm:p-7">
     <h1 className="text-2xl font-semibold">{t("nav.accounts")}</h1>
@@ -61,7 +61,7 @@ function AnonymousAccounts() {
 // Only mount audited views. Dialogs, tooltips and raw error messages disappear with their owner.
 export function PrivateWorkspace({ path }: { path: string }) {
   useLang();
-  if (["/", "/report", "/diagnostics"].includes(path)) return <Outlet />;
+  if (["/", "/diagnostics"].includes(path)) return <Outlet />;
   if (path === "/accounts") return <AnonymousAccounts />;
   if (path === "/token-stats" || path === "/credit-stats") return <OverviewPage focus={path === "/token-stats" ? "tokens" : "credits"} />;
   return <div className="mx-auto flex min-h-[60vh] max-w-md flex-col items-center justify-center gap-4 p-6 text-center">

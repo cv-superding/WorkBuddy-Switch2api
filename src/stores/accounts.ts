@@ -72,7 +72,7 @@ interface AccountsState {
   clientStatus: ClientStatusState;
   /** 局部更新客户端状态，避免为一路状态重设另外几路。 */
   setClientStatus: (patch: Partial<ClientStatusState>) => void;
-  fetchAll: () => Promise<void>;
+  fetchAll: (fresh?: boolean) => Promise<void>;
   refreshStatus: (signal?: AbortSignal) => Promise<void>;
   deleteAccount: (id: string) => Promise<void>;
   /** 本地就地更新账号分组（不重新拉列表，避免整页 loading）。 */
@@ -143,12 +143,12 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     set((s) => ({ clientStatus: { ...s.clientStatus, ...patch } }));
   },
 
-  async fetchAll() {
+  async fetchAll(fresh = false) {
     const version = ++accountsLoadVersion;
     set({ loading: true, error: null });
     const previousStatus = get().status;
     try {
-      const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts()]);
+      const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts(fresh)]);
       if (version !== accountsLoadVersion) return;
       // 等列表期间，独立的状态轮询可能已提交更新的当前账号。
       const state = get();

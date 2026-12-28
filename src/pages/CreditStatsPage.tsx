@@ -1,7 +1,7 @@
 import { getLang, t, useLang } from "@/lib/i18n";
 import { creditSelection, type CreditChartPoint } from "@/lib/credit-trend";
-import { createCreditStatsLoader, type CreditStatsAction } from "@/lib/credit-stats-loader";
-import { rangeBounds, type RangeKey } from "@/lib/stats-range";
+import { createCreditStatsLoader, isCreditScanCurrent, officialUsageForScan, type CreditStatsAction } from "@/lib/credit-stats-loader";
+import { rangeBounds, scanDateKey, type RangeKey } from "@/lib/stats-range";
 import { StatsDateRange, StatsRangePicker } from "@/components/stats-range";
 import { StatMetric, StatMetrics } from "@/components/stats-metrics";
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
@@ -261,7 +261,8 @@ function CreditBarShape({
 function useCreditFilter(source: CreditStatistics | CreditOfficialUsage) {
   const [accountId, setAccountId] = useState<string | null>(null);
   const [range, setRange] = useState<RangeKey>("30d");
-  const bounds = rangeBounds(range);
+  const day = "generatedAt" in source ? scanDateKey(source) : source.rangeEnd;
+  const bounds = rangeBounds(range, new Date(day + "T12:00:00"));
   const selection = creditSelection(source, accountId, bounds);
   const accountProps = {
     accounts: source.accounts,
@@ -977,7 +978,7 @@ const statistics = createCreditStatsLoader(async (refresh) => {
   if (refresh && accounts.length > 0) {
     await refreshCredits(accounts.map((account) => account.id));
   }
-  return api.getCreditStatistics(refresh);
+  return api.getCreditStatistics(refresh, true);
 }, api.isDemoMode() ? Infinity : 30 * 60 * 1000);
 
 export default function CreditStatsPage() {
@@ -1003,7 +1004,22 @@ export default function CreditStatsPage() {
     void load("open");
   }, [load]);
 
-  const officialUsage = stats?.officialUsage;
+  useEffect(() => {
+    if (!stats || loading) return;
+    const checkDay = () => {
+      if (isCreditScanCurrent(stats)) return;
+      setStats(null);
+      void load("open");
+    };
+    const timer = window.setInterval(checkDay, 60_000);
+    window.addEventListener("focus", checkDay);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", checkDay);
+    };
+  }, [stats, loading, load]);
+
+  const officialUsage = stats ? officialUsageForScan(stats) : undefined;
   const official = isOfficialUsageAvailable(officialUsage) ? officialUsage : undefined;
 
   return (
@@ -1054,6 +1070,14 @@ export default function CreditStatsPage() {
               <CircleAlert />
               <AlertTitle>{t("暂无当前账号")}</AlertTitle>
               <AlertDescription>{t("请先在账号管理中导入或登录账号。")}</AlertDescription>
+            </Alert>
+          )}
+
+          {stats.officialUsage && !officialUsage && (
+            <Alert variant="warning">
+              <CircleAlert />
+              <AlertTitle>{t("官方用量截至 {p0}", { p0: stats.officialUsage.rangeEnd })}</AlertTitle>
+              <AlertDescription>{t("当前显示本地观察数据。点击“刷新统计”可同步最新官方用量。")}</AlertDescription>
             </Alert>
           )}
 

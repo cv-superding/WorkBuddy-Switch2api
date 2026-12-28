@@ -1,9 +1,9 @@
 import { codingReport, type ReportSnapshot, type ReportSource } from "./coding-report";
-import { dateKey, rangeBounds } from "./stats-range";
+import { dateKey, rangeBounds, scanDateKey, statsDateKey } from "./stats-range";
 import type { AccountMeta, CreditStatistics } from "./types";
 
 export function activityTrend(snapshot: ReportSnapshot, source: ReportSource, days: 7 | 30) {
-  const now = new Date(snapshot.generatedAt);
+  const now = new Date(scanDateKey(snapshot) + "T12:00:00");
   const range = rangeBounds(days === 7 ? "7d" : "30d", now);
   const report = codingReport(snapshot, source, range);
   if (!report) return null;
@@ -30,7 +30,7 @@ export function accountSummary(accounts: AccountMeta[]) {
 
 // Only retain aggregate figures. A missing observation is different from a recorded zero.
 export function creditSnapshot(stats: CreditStatistics, now: Date) {
-  const today = dateKey(now);
+  const today = statsDateKey(now.getTime(), stats.utcOffsetMinutes);
   const official = stats.officialUsage;
   const useOfficial = official?.status === "complete" && official.rangeStart <= today && official.rangeEnd >= today;
   const usage = (useOfficial ? official.daily : stats.daily).find(day => day.date === today)?.usage;

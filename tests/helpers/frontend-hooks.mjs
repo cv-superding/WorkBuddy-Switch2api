@@ -59,6 +59,9 @@ export function useEffect(effect, dependencies) {
   }
 }
 
+export const useLayoutEffect = useEffect;
+export const useSyncExternalStore = (_subscribe, snapshot) => snapshot();
+
 export function createHookDriver(Component) {
   const driver = { slots: [], cursor: 0, pending: [] };
   return {
@@ -105,6 +108,7 @@ export function useSearchParams() {
 
 export const BrowserRouter = () => null;
 export const HashRouter = BrowserRouter;
+export const Link = BrowserRouter;
 export const Navigate = BrowserRouter;
 export const NavLink = BrowserRouter;
 export const Outlet = BrowserRouter;

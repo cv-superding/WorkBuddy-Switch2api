@@ -6,7 +6,6 @@ import {
   ExternalLink, FileText, Folder, Terminal, Info, Laptop, Monitor, Network,
   Package, RefreshCw, ShieldCheck, Stethoscope, UsersRound, type LucideIcon,
 } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -58,16 +57,24 @@ function CheckRow({ id, check, busy }: { id: CheckId; check?: Check; busy: boole
 
 function ReportPreview({ checks }: { checks: Checks }) {
   const report = diagnosticReport(checks);
-  async function copy() {
+  const [feedback, setFeedback] = useState<"copied" | "copyFailed" | "openFailed">();
+  const revision = useRef(0);
+  async function perform(action: "copy" | "open") {
+    const id = ++revision.current;
+    setFeedback(undefined);
     try {
-      await copyToClipboard(report);
-      toast.success(t("已复制诊断报告"));
+      if (action === "open") {
+        await openReleaseUrl(GITHUB_REPOSITORY_URL + "/issues/new");
+      } else {
+        await copyToClipboard(report);
+        if (id === revision.current) setFeedback("copied");
+      }
     } catch {
-      toast.error(t("无法写入剪贴板，请手动选取报告内容。"));
+      if (id === revision.current) setFeedback(action === "copy" ? "copyFailed" : "openFailed");
     }
   }
   return (
-    <Dialog>
+    <Dialog onOpenChange={() => { revision.current++; setFeedback(undefined); }}>
       <DialogTrigger asChild>
         <Button variant="outline"><FileText aria-hidden />{t("预览报告")}</Button>
       </DialogTrigger>
@@ -77,11 +84,14 @@ function ReportPreview({ checks }: { checks: Checks }) {
           <DialogDescription>{t("报告不含账号标识、文件路径或日志。反馈时请手动粘贴需要的内容。")}</DialogDescription>
         </DialogHeader>
         <pre tabIndex={0} className="max-h-[45dvh] min-w-0 overflow-y-auto rounded-lg bg-muted p-4 font-sans text-sm leading-6 break-words whitespace-pre-wrap select-text">{report}</pre>
+        {feedback && <p role={feedback === "copied" ? "status" : "alert"} className={cn("text-sm", feedback === "copied" ? "text-primary" : "text-destructive")}>
+          {t(feedback === "copied" ? "已复制诊断报告" : feedback === "copyFailed" ? "无法写入剪贴板，请手动选取报告内容。" : "无法打开 GitHub 反馈页")}
+        </p>}
         <DialogFooter className="flex-wrap">
-          <Button variant="outline" onClick={() => void openReleaseUrl(GITHUB_REPOSITORY_URL + "/issues/new").catch(() => toast.error(t("无法打开 GitHub 反馈页")))}>
+          <Button variant="outline" onClick={() => void perform("open")}>
             <ExternalLink aria-hidden />{t("前往 GitHub 反馈")}
           </Button>
-          <Button onClick={() => void copy()}><Copy aria-hidden />{t("复制报告")}</Button>
+          <Button onClick={() => void perform("copy")}><Copy aria-hidden />{t("复制报告")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -92,6 +102,7 @@ export default function DiagnosticsPage() {
   const host: DiagnosticHost = isDemoMode() ? "demo" : isDesktop() ? "desktop" : isWebui() ? "web" : "mobile";
   const [checks, setChecks] = useState<Checks>();
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [network, setNetwork] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => {
@@ -104,12 +115,14 @@ export default function DiagnosticsPage() {
     const controller = new AbortController();
     active.current = controller;
     setBusy(true);
+    setFailed(false);
+    setChecks(undefined);
     try {
       const result = await runDiagnostics(host, network, controller,
         () => invoke("get_environment_diagnostics"), useAccountsStore.getState);
       if (active.current === controller) setChecks(result);
     } catch {
-      if (active.current === controller) toast.error(t("检查未完成，请稍后重试。"));
+      if (active.current === controller) setFailed(true);
     } finally {
       if (active.current === controller) {
         active.current = null;
@@ -147,6 +160,7 @@ export default function DiagnosticsPage() {
             </Button>
           </div>
         </div>
+        {failed && <p role="alert" className="border-b px-4 py-3 text-sm text-destructive sm:px-5">{t("检查未完成，请稍后重试。")}</p>}
         {host !== "demo" && <div className="flex items-center justify-between gap-4 border-b px-4 py-3 sm:px-5">
           <label htmlFor="diagnostic-network" className="cursor-pointer text-sm font-medium">
             {t("同时检查网络连接")}

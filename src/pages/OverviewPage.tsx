@@ -6,7 +6,7 @@ import { t, useLang } from "@/lib/i18n";
 import { getTokenStatistics, getCreditStatistics } from "@/lib/api";
 import { reportSnapshot, REPORT_SOURCES, type ReportSnapshot, type ReportSource } from "@/lib/coding-report";
 import { accountSummary, activityTrend, creditSnapshot } from "@/lib/overview";
-import { dateKey } from "@/lib/stats-range";
+import { scanDateKey, statsDateKey } from "@/lib/stats-range";
 import { useAccountsStore } from "@/stores/accounts";
 import { useHiddenBalance } from "@/stores/privacy";
 import { cn } from "@/lib/utils";
@@ -15,14 +15,15 @@ type View = "tokens" | "credits" | "all";
 type Credits = ReturnType<typeof creditSnapshot>;
 const panel = "min-w-0 rounded-2xl border bg-card p-4 sm:p-6";
 
-function usageScan() {
-  return getTokenStatistics(30).then(reportSnapshot);
-}
-
 // Coalesce concurrent mounts and drop raw project and session details as soon as the scan finishes.
 let pending: Promise<ReportSnapshot> | undefined;
-function loadTokens() {
-  return pending ??= usageScan().finally(() => { pending = undefined; });
+function loadTokens(fresh: boolean) {
+  if (pending && !fresh) return pending;
+  const scan = getTokenStatistics(30, fresh).then(reportSnapshot).finally(() => {
+    if (pending === scan) pending = undefined;
+  });
+  pending = scan;
+  return scan;
 }
 
 export default function OverviewPage({ focus = "all" }: { focus?: View }) {
@@ -38,28 +39,39 @@ export default function OverviewPage({ focus = "all" }: { focus?: View }) {
   const summary = accountSummary(accounts);
   const showTokens = focus !== "credits";
   const showCredits = focus !== "tokens";
-  const [today, setToday] = useState(() => dateKey(new Date()));
+  const [creditDay, setCreditDay] = useState<{ date: string; offset?: number }>();
+  const today = snapshot?.generatedDate ?? creditDay?.date ?? statsDateKey(Date.now());
+  const offset = snapshot?.utcOffsetMinutes ?? creditDay?.offset;
   useEffect(() => {
-    const tick = () => setToday(dateKey(new Date()));
+    if (!snapshot && !creditDay) return;
+    const tick = () => {
+      if (statsDateKey(Date.now(), offset) !== today) setReload(n => n + 1);
+    };
     const timer = window.setInterval(tick, 60000);
     window.addEventListener("focus", tick);
     return () => { window.clearInterval(timer); window.removeEventListener("focus", tick); };
-  }, []);
+  }, [today, offset, snapshot, creditDay]);
   useEffect(() => {
     let live = true;
-    if (focus === "all") void fetchAll();
+    const fresh = reload > 0;
+    if (focus === "all") void fetchAll(fresh);
     if (showTokens) {
       setSnapshot(undefined);
-      void loadTokens().then(next => { if (live) setSnapshot(next); })
+      void loadTokens(fresh).then(next => { if (live) setSnapshot(next); })
         .catch(() => { if (live) setSnapshot(null); });
     }
     if (showCredits) {
       setCredits(undefined);
-      void getCreditStatistics(false).then(stats => { if (live) setCredits(creditSnapshot(stats, new Date())); })
+      setCreditDay(undefined);
+      void getCreditStatistics(false, fresh).then(stats => {
+        if (!live) return;
+        setCreditDay({ date: scanDateKey(stats), offset: stats.utcOffsetMinutes });
+        setCredits(creditSnapshot(stats, new Date()));
+      })
         .catch(() => { if (live) setCredits(null); });
     }
     return () => { live = false; };
-  }, [fetchAll, focus, reload, showCredits, showTokens, today]);
+  }, [fetchAll, focus, reload, showCredits, showTokens]);
 
   const trend = useMemo(() => snapshot && activityTrend(snapshot, source, days), [snapshot, source, days]);
   const compact = new Intl.NumberFormat(lang, { notation: "compact", maximumFractionDigits: 2 });

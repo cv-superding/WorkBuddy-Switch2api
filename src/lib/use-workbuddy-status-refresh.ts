@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -7,14 +7,22 @@ import { useAccountsStore } from "@/stores/accounts";
 
 export const WORKBUDDY_STATUS_REFRESH_INTERVAL_MS = 60 * 1000;
 
+// The layout owns the only timer. Pages mounted between ticks also need an initial refresh.
+const subscribers = new Set<(signal: AbortSignal) => void>();
+let activeSignal: AbortSignal | undefined;
+
+export function subscribeWorkbuddyRefresh(refresh: (signal: AbortSignal) => void) {
+  subscribers.add(refresh);
+  if (activeSignal) refresh(activeSignal);
+  return () => { subscribers.delete(refresh); };
+}
+
 /** Refresh WorkBuddy status only while the main window is visible and focused. */
 export function useWorkbuddyStatusRefresh() {
-  const activeRef = useRef(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  const abortControllerRef = useRef<AbortController | undefined>(undefined);
-
   useEffect(() => {
     let disposed = false;
+    let controller: AbortController | undefined;
+    let timer: number | undefined;
     let documentVisible = document.visibilityState !== "hidden";
     const webui = api.isWebui();
     // Tauri emits the startup visibility decision before the WebView may have
@@ -22,38 +30,31 @@ export function useWorkbuddyStatusRefresh() {
     // the authoritative initial value; later transitions arrive via the event.
     let mainWindowVisible = webui;
     let windowFocused = document.hasFocus();
+    let receivedVisibility = false;
 
-    function stopTimer() {
-      if (timerRef.current !== undefined) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = undefined;
-      }
-    }
-
-    function refreshStatus() {
-      if (disposed || !activeRef.current) return;
-      void useAccountsStore.getState().refreshStatus(abortControllerRef.current?.signal);
-    }
-
-    function startTimer() {
-      stopTimer();
-      timerRef.current = window.setInterval(refreshStatus, WORKBUDDY_STATUS_REFRESH_INTERVAL_MS);
+    function stop() {
+      if (!controller) return;
+      activeSignal = undefined;
+      controller.abort();
+      controller = undefined;
+      window.clearInterval(timer);
+      timer = undefined;
     }
 
     function syncActiveState() {
-      const nextActive = documentVisible && mainWindowVisible && windowFocused;
-      if (nextActive === activeRef.current) return;
-
-      activeRef.current = nextActive;
-      if (nextActive) {
-        abortControllerRef.current = new AbortController();
-        refreshStatus();
-        startTimer();
-      } else {
-        abortControllerRef.current?.abort();
-        abortControllerRef.current = undefined;
-        stopTimer();
-      }
+      if (disposed) return;
+      if (!documentVisible || !mainWindowVisible || !windowFocused) return stop();
+      if (controller) return;
+      controller = new AbortController();
+      const { signal } = controller;
+      activeSignal = signal;
+      const refresh = () => {
+        if (signal.aborted) return;
+        void useAccountsStore.getState().refreshStatus(signal);
+        for (const subscriber of subscribers) subscriber(signal);
+      };
+      timer = window.setInterval(refresh, WORKBUDDY_STATUS_REFRESH_INTERVAL_MS);
+      refresh();
     }
 
     const onVisibilityChange = () => {
@@ -79,6 +80,8 @@ export function useWorkbuddyStatusRefresh() {
       void (async () => {
         try {
           const fn = await listen<boolean>("main-window-visible", (event) => {
+            if (disposed) return;
+            receivedVisibility = true;
             mainWindowVisible = event.payload;
             syncActiveState();
           });
@@ -88,18 +91,16 @@ export function useWorkbuddyStatusRefresh() {
           }
           unlisten = fn;
 
-          try {
-            mainWindowVisible = await getCurrentWindow().isVisible();
-          } catch {
-            // Preserve the previous DOM-based behavior if the native query is
-            // unavailable; focus is still required before polling can start.
-            mainWindowVisible = documentVisible;
-          }
-          if (disposed) return;
+          if (receivedVisibility) return;
+          const visible = await getCurrentWindow().isVisible();
+          // The async snapshot may predate a hide/show event received during the query.
+          if (disposed || receivedVisibility) return;
+          mainWindowVisible = visible;
           syncActiveState();
         } catch {
-          if (!disposed) {
-            mainWindowVisible = documentVisible;
+          if (!disposed && !receivedVisibility) {
+            // With no native visibility information, keep following DOM visibility and focus.
+            mainWindowVisible = true;
             syncActiveState();
           }
         }
@@ -108,10 +109,7 @@ export function useWorkbuddyStatusRefresh() {
 
     return () => {
       disposed = true;
-      activeRef.current = false;
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = undefined;
-      stopTimer();
+      stop();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);

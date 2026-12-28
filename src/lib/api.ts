@@ -342,16 +342,20 @@ const LIVE_READS = new Set([
 
 type ReadCacheEntry = { at: number; value: unknown };
 const readCache = new Map<string, ReadCacheEntry>();
+// 刷新与旧请求可能乱序完成。只让最后发出的同键请求更新缓存。
+const latestRead = new Map<string, symbol>();
 // In-flight reads may outlive writes. Only the generation that started a read may publish it.
 let readGeneration = 0;
 
 function readCacheKey(cmd: string, args?: Record<string, unknown>): string {
+  if (cmd === "get_credit_statistics") return cmd;
   return args && Object.keys(args).length > 0 ? `${cmd}::${JSON.stringify(args)}` : cmd;
 }
 
 /** 手动让读缓存失效（一般不需要 —— 写命令会自动清）。 */
 export function invalidateApiCache(): void {
   readGeneration += 1;
+  latestRead.clear();
   readCache.clear();
 }
 
@@ -381,7 +385,6 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
     }
   }
 
-  const generation = readGeneration;
   const key = readCacheKey(cmd, args);
   const hit = readCache.get(key);
   const age = hit ? Date.now() - hit.at : Number.POSITIVE_INFINITY;
@@ -390,19 +393,20 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
 
   if (!forceFresh && hit && age <= FRESH_MS) return hit.value as T;
 
+  const request = Symbol();
+  latestRead.set(key, request);
+  const pending = dispatch<T>(cmd, args).then(value => {
+    if (latestRead.get(key) === request) readCache.set(key, { at: Date.now(), value });
+    return value;
+  }).finally(() => {
+    if (latestRead.get(key) === request) latestRead.delete(key);
+  });
   if (!forceFresh && hit && age <= STALE_MS) {
     // 先给页面旧数据（立刻渲染），后台刷新留给下一次。
-    void dispatch<T>(cmd, args)
-      .then((value) => {
-        if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
-      })
-      .catch(() => {});
+    void pending.catch(() => {});
     return hit.value as T;
   }
-
-  const value = await dispatch<T>(cmd, args);
-  if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
-  return value;
+  return pending;
 }
 
 // ---------------------------------------------------------------------------
@@ -674,11 +678,13 @@ export function getCreditExpiry(accountId: string): Promise<CreditExpiry> {
   return call("get_credit_expiry", { accountId });
 }
 
-export function getCreditStatistics(refresh = false): Promise<CreditStatistics> {
-  return call("get_credit_statistics", refresh ? { refresh: true } : undefined);
+export function getCreditStatistics(refresh = false, fresh = false): Promise<CreditStatistics> {
+  return call("get_credit_statistics", refresh ? { refresh: true } : undefined, fresh);
 }
 
-export function getTokenStatistics(days?: number): Promise<TokenStatistics> { return call("get_token_statistics", days ? { days } : undefined); }
+export function getTokenStatistics(days?: number, fresh = false): Promise<TokenStatistics> {
+  return call("get_token_statistics", days ? { days } : undefined, fresh);
+}
 
 export function checkin(accountId: string): Promise<CheckinResult> {
   return call("checkin", { accountId });

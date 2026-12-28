@@ -4,6 +4,14 @@ import { runnerImport } from "vite";
 
 const { module: stats } = await runnerImport("./src/lib/stats-range.ts", { configFile: false });
 
+test("statistics respect the server day and validate old and malformed responses", () => {
+  const generatedAt = Date.parse("2026-01-01T17:30:00Z");
+  assert.equal(stats.scanDateKey({ generatedAt, generatedDate: "2026-01-02", utcOffsetMinutes: 0 }), "2026-01-02");
+  assert.equal(stats.scanDateKey({ generatedAt, generatedDate: "2026-02-30", utcOffsetMinutes: 480 }), "2026-01-02");
+  assert.equal(stats.scanDateKey({ generatedAt }), stats.dateKey(new Date(generatedAt)));
+  assert.equal(stats.statsDateKey(Date.parse("2026-01-01T02:30:00Z"), -300), "2025-12-31");
+});
+
 for (const [range, localTime, start, end] of [
   ["today", "2026-01-01T00:03:00", "2026-01-01", "2026-01-01"],
   ["7d", "2026-01-03T23:59:00", "2025-12-28", "2026-01-03"],

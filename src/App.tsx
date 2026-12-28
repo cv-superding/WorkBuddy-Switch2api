@@ -308,6 +308,8 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
   }
 
   const page = NAV_GROUPS.flatMap((group) => group.items).find((item) => item.path === pathname);
+  // ReportPage clears identity and repaints before display. Keep its filters and layout mounted.
+  const privateWorkspace = privacy && pathname !== "/report";
   useLang(); // 语言切换时整棵树重渲染
   useEffect(() => {
     void useAccountsStore.getState().refreshStatus();
@@ -407,9 +409,9 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
         {windows && <WindowsTitleBar />}
         {privacy && <PrivacyNotice />}
         <main inert={compactOpen} className="isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
-          <PageErrorBoundary key={privacy ? "private:" + pathname : pathname} label={page && t(page.label)} privacy={privacy}>
+          <PageErrorBoundary key={privateWorkspace ? "private:" + pathname : pathname} label={page && t(page.label)} privacy={privacy}>
             <Suspense fallback={<RouteLoading />}>
-              {privacy ? <PrivateWorkspace path={pathname} /> : <Outlet />}
+              {privateWorkspace ? <PrivateWorkspace path={pathname} /> : <Outlet />}
             </Suspense>
           </PageErrorBoundary>
         </main>

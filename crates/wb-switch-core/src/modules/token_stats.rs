@@ -907,6 +907,9 @@ pub fn get_statistics(days: Option<i64>) -> Value {
 
 fn get_statistics_from_roots(home: &Path, extension_data: PathBuf, ide_data: Option<PathBuf>, days: Option<i64>) -> Value {
     let generated_at = crate::modules::config::now_ms();
+    let generated = chrono::DateTime::from_timestamp_millis(generated_at)
+        .map(|dt| dt.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
     let range_days = match days {
         Some(7) => Some(7),
         Some(30) => Some(30),
@@ -917,6 +920,8 @@ fn get_statistics_from_roots(home: &Path, extension_data: PathBuf, ide_data: Opt
     let ide_projects = ide_project_by_session(ide_data);
     json!({
         "generatedAt": generated_at,
+        "generatedDate": generated.date_naive().to_string(),
+        "utcOffsetMinutes": generated.offset().local_minus_utc() / 60,
         "rangeDays": range_days,
         "sources": [
             source(home.join(".workbuddy/projects"), "workbuddy", cutoff),

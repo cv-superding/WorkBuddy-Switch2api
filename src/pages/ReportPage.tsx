@@ -45,7 +45,7 @@ export default function ReportPage() {
   const [failed, setFailed] = useState(false);
   const [source, setSource] = useState<ReportSource>("all");
   const [period, setPeriod] = useState<ReportPeriod>("week");
-  const [custom, setCustom] = useState(() => reportBounds("week", new Date()));
+  const [selection, setCustom] = useState<ReturnType<typeof reportBounds>>();
   const [theme, setTheme] = useState<ReportStyle["theme"]>("mint");
   const [portrait, setPortrait] = useState(false);
   const [credit, setCredit] = useState(true);
@@ -53,6 +53,7 @@ export default function ReportPage() {
   const [avatar, setAvatar] = useState<HTMLImageElement | null>(null);
   const [decoding, setDecoding] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveResult, setSaveResult] = useState<"saved" | "requested" | "failed">();
   const [paintFailed, setPaintFailed] = useState(false);
   const upload = useRef<HTMLInputElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -64,7 +65,7 @@ export default function ReportPage() {
     setLoading(true);
     setFailed(false);
     // Use the full set of local calendar days: the API's rolling 7-day cutoff can omit part of last week.
-    getTokenStatistics().then(reportSnapshot).then(result => {
+    getTokenStatistics(undefined, scan > 0).then(reportSnapshot).then(result => {
       if (!cancelled) setSnapshot(result);
     }).catch(() => {
       if (!cancelled) setFailed(true);
@@ -83,15 +84,17 @@ export default function ReportPage() {
     return () => { photoRevision.current++; };
   }, [privacy]);
 
+  const today = snapshot?.generatedDate ?? dateKey(new Date());
+  const custom = useMemo(() => selection ?? reportBounds("week", new Date(today + "T12:00:00")), [selection, today]);
   const data = useMemo(() => {
     if (!snapshot) return null;
-    const bounds = period === "custom" ? custom : reportBounds(period, new Date(snapshot.generatedAt));
+    const bounds = period === "custom" ? custom : reportBounds(period, new Date(today + "T12:00:00"));
     return codingReport(snapshot, source, bounds);
-  }, [custom, period, snapshot, source]);
-  const today = dateKey(new Date(snapshot?.generatedAt ?? Date.now()));
+  }, [custom, period, snapshot, source, today]);
   const validAlias = !alias.trim() || !!reportAlias(alias);
 
   useLayoutEffect(() => {
+    setSaveResult(undefined);
     const preview = canvas.current;
     if (!preview || !data?.activeDays) return;
     try {
@@ -126,6 +129,7 @@ export default function ReportPage() {
     if (!canvas.current || !data?.activeDays || paintFailed || saving || !validAlias || decoding) return;
     const id = revision.current;
     const current = () => revision.current === id && privacy === isPrivacyMode();
+    setSaveResult(undefined);
     setSaving(true);
     try {
       if (isDesktop()) {
@@ -134,15 +138,17 @@ export default function ReportPage() {
         const bytes = canvas.current.toDataURL("image/png").split(",")[1];
         const png = Array.from(atob(bytes), byte => byte.charCodeAt(0));
         const year = Number(data.end.slice(0, 4));
-        if (await invoke<boolean>("save_companion_report", { year, png })) toast.success(t("图片已保存"));
+        const saved = await invoke<boolean>("save_companion_report", { year, png });
+        if (saved && current()) setSaveResult("saved");
       } else if (current()) {
         const link = document.createElement("a");
         link.href = canvas.current.toDataURL("image/png");
         link.download = "AI-" + data.start + "-" + data.end + ".png";
         link.click();
+        setSaveResult("requested");
       }
     } catch {
-      toast.error(t("保存失败，请选择 PNG 文件并重试"));
+      if (current()) setSaveResult("failed");
     } finally {
       setSaving(false);
     }
@@ -164,6 +170,9 @@ export default function ReportPage() {
           </Button>}
         </div>
       </header>
+      {saveResult && <p role={saveResult === "failed" ? "alert" : "status"} className={cn("mb-4 text-sm", saveResult === "failed" ? "text-destructive" : "text-primary")}>
+        {t(saveResult === "failed" ? "保存失败，请选择 PNG 文件并重试" : saveResult === "saved" ? "图片已保存" : "已请求下载 PNG 图片")}
+      </p>}
       {failed && <p role="alert" className="mb-4 text-sm text-destructive">{t("读取统计失败，请刷新重试。")}</p>}
       <div className="mb-5 grid gap-3 @min-[350px]:grid-cols-2 @min-[710px]:grid-cols-4">
         <ReportSelect<ReportPeriod> label={t("报告周期")} options={REPORT_PERIODS} value={period} onChange={setPeriod} />

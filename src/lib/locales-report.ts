@@ -25,6 +25,7 @@ export const reportEnglish = {
   "按本地日志统计 Token 用量": "Token usage from local logs",
   "保存中…": "Saving…",
   "保存 PNG": "Save PNG",
+  "已请求下载 PNG 图片": "PNG download requested",
   "读取统计失败，请刷新重试。": "Could not load usage. Refresh to retry.",
   "分享图预览": "Share card preview",
   "正在统计本地记录…": "Reading local usage…",

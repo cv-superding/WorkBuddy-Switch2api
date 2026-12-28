@@ -919,6 +919,8 @@ export const UI_EN: Record<string, string> = {
   "每个账号仅展示最近 {p0} 条请求明细，合计包含全部 {p1} 次请求。": "Showing the latest {p0} requests per account. Totals include all {p1} requests.",
   "部分账号官方用量未同步": "Some accounts could not sync official usage",
   "官方用量暂不可用": "Official usage is temporarily unavailable",
+  "官方用量截至 {p0}": "Official usage through {p0}",
+  "当前显示本地观察数据。点击“刷新统计”可同步最新官方用量。": "Showing local observations. Click “Refresh stats” to sync the latest official usage.",
   "请先在账号管理中导入或登录账号。": "Import or sign in to an account on the Accounts page.",
   "当前口径合计 {p0} 积分": "Total under current basis: {p0} credits",
   "恢复：{p0}": "Restore: {p0}",

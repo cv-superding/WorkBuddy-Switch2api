@@ -307,6 +307,7 @@ fn enter_lightweight<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
     }
+    crate::webview_guard::cancel_startup();
     apply_dock_visible(app, false);
     LIGHTWEIGHT_MODE.store(true, Ordering::Release);
     refresh_tray_menu(app);

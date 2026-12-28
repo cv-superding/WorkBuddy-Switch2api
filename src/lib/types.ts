@@ -591,8 +591,13 @@ export interface CreditOfficialUsage {
   errors: CreditOfficialUsageError[];
 }
 
-export interface CreditStatistics {
+interface StatisticsTime {
   generatedAt: number;
+  generatedDate?: string;
+  utcOffsetMinutes?: number;
+}
+
+export interface CreditStatistics extends StatisticsTime {
   retentionDays: number;
   coverageStartAt: number | null;
   summary: CreditStatsSummary;
@@ -606,7 +611,7 @@ export interface CreditStatistics {
 export interface TokenStatsTotals { total: number; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; records: number; cacheHitRate: number | null; }
 export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?: string | null; project?: string; sessionId?: string; }
 export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "codebuddy-ide"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
-export interface TokenStatistics { generatedAt: number; rangeDays?: number | null; sources: TokenStatsSource[]; }
+export interface TokenStatistics extends StatisticsTime { rangeDays?: number | null; sources: TokenStatsSource[]; }
 
 export interface CodeBuddyCliStatus {
   configured: boolean;

@@ -13,6 +13,23 @@ export function dateKey(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+/** The server groups records by its local day. Older servers omit the offset. */
+export function statsDateKey(atMs: number, utcOffsetMinutes?: number): string {
+  if (utcOffsetMinutes != null && Number.isInteger(utcOffsetMinutes) && Math.abs(utcOffsetMinutes) <= 14 * 60) {
+    const shifted = new Date(atMs + utcOffsetMinutes * 60_000);
+    if (Number.isFinite(shifted.getTime())) return shifted.toISOString().slice(0, 10);
+  }
+  return dateKey(new Date(atMs));
+}
+
+export function scanDateKey(stats: { generatedDate?: string; generatedAt: number; utcOffsetMinutes?: number }): string {
+  const key = stats.generatedDate;
+  if (typeof key === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(key) && dateKey(new Date(key + "T12:00:00")) === key) {
+    return key;
+  }
+  return statsDateKey(stats.generatedAt, stats.utcOffsetMinutes);
+}
+
 /** 本地自然日，首尾均包含。跨夏令时按日期回退，避免按 24 小时换算。 */
 export function rangeBounds(range: RangeKey, now = new Date()): DateBounds {
   const start = new Date(now);

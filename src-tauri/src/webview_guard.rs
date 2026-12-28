@@ -54,8 +54,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, Runtime};
 
-/// 前端挂载成功后置位。
-static UI_READY: AtomicBool = AtomicBool::new(false);
+/// 只监控首次启动。主窗口主动销毁后，重建窗口不能重新激活旧计时器。
+static STARTUP_PENDING: AtomicBool = AtomicBool::new(true);
 
 /// 应用标识（= `%LOCALAPPDATA%` 下的目录名 / WebView2 profile 的父目录）。
 /// 由 [`preflight`] 在最早时机写入，之后的 [`mark_ready`] 直接复用。
@@ -195,22 +195,38 @@ fn kill_orphan_webviews(_identifier: &str) -> usize {
 
 /// 由 `commands::ui_ready` 调用；同时清掉失败标记。
 pub fn mark_ready() {
-    if !UI_READY.swap(true, Ordering::AcqRel) {
+    if cancel_startup() {
         eprintln!("[webview-guard] 前端已就绪");
-    }
-    // 这次起来了，把"上次失败"的痕迹擦掉（写标记的是上一次进程）。
-    if let Some(identifier) = IDENTIFIER.get() {
-        if let Some(dir) = state_dir(identifier) {
-            let _ = std::fs::remove_file(dir.join(MARKER));
-        }
     }
 }
 
-fn write_marker(identifier: &str) {
-    if let Some(dir) = state_dir(identifier) {
-        let _ = std::fs::create_dir_all(&dir);
+pub fn cancel_startup() -> bool {
+    let dir = IDENTIFIER.get().and_then(|id| state_dir(id));
+    finish_startup(&STARTUP_PENDING, dir.as_deref())
+}
+
+fn finish_startup(pending: &AtomicBool, dir: Option<&std::path::Path>) -> bool {
+    let was_pending = pending.swap(false, Ordering::AcqRel);
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_file(dir.join(MARKER));
+    }
+    was_pending
+}
+
+fn prepare_reload(pending: &AtomicBool, dir: Option<&std::path::Path>) -> bool {
+    if !pending.load(Ordering::Acquire) {
+        return false;
+    }
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join(MARKER), now_secs().to_string());
     }
+    // 前端握手可能恰好在文件写入期间到达。
+    if !pending.load(Ordering::Acquire) {
+        finish_startup(pending, dir);
+        return false;
+    }
+    true
 }
 
 fn cooldown_active(identifier: &str) -> bool {
@@ -228,13 +244,11 @@ fn cooldown_active(identifier: &str) -> bool {
 
 /// 手动重载主界面（托盘菜单用）。
 pub fn reload_main<R: Runtime>(app: &AppHandle<R>) {
-    match app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL) {
-        Some(window) => {
-            eprintln!("[webview-guard] 手动重载主界面");
-            let _ = window.show();
-            let _ = window.reload();
-        }
-        None => eprintln!("[webview-guard] 主窗口不存在，无法重载"),
+    let existing = app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL);
+    crate::tray::show_main_window(app);
+    // 轻量模式退出时刚创建的窗口已经在加载。
+    if let Some(window) = existing {
+        let _ = window.reload();
     }
 }
 
@@ -313,7 +327,7 @@ fn take_show_request(identifier: &str) -> bool {
 pub fn spawn_watchdog<R: Runtime>(app: AppHandle<R>) {
     let identifier = app.config().identifier.clone();
     tauri::async_runtime::spawn(async move {
-        if !wait_ready(FIRST_WAIT).await {
+        if startup_timed_out(FIRST_WAIT).await {
             eprintln!(
                 "[webview-guard] 主界面 {}s 内没有就绪信号，先尝试重载",
                 FIRST_WAIT.as_secs()
@@ -322,12 +336,7 @@ pub fn spawn_watchdog<R: Runtime>(app: AppHandle<R>) {
             // 而不是「重载也没救」。这样即使用户在这之后手动关掉进程，
             // 下次启动 preflight 仍能看到标记并重置 profile。
             // 若 reload 后恢复正常，mark_ready() 会把标记清掉。
-            write_marker(&identifier);
-            reload_main(&app);
-
-            if wait_ready(SECOND_WAIT).await {
-                eprintln!("[webview-guard] 重载后已恢复");
-            } else {
+            if retry_startup(&app).await && startup_timed_out(SECOND_WAIT).await {
                 eprintln!("[webview-guard] 重载无效 ⇒ 判定 WebView2 用户数据目录已损坏");
                 if cooldown_active(&identifier) {
                     eprintln!(
@@ -337,7 +346,14 @@ pub fn spawn_watchdog<R: Runtime>(app: AppHandle<R>) {
                 } else {
                     eprintln!("[webview-guard] 重启进程，下次启动会自动重建 profile");
                     // `restart()` 返回 `!`，这里之后不会再往下走。
-                    app.restart();
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if STARTUP_PENDING.load(Ordering::Acquire)
+                            && handle.get_webview_window(crate::tray::MAIN_WINDOW_LABEL).is_some()
+                        {
+                            handle.restart();
+                        }
+                    });
                 }
             }
         }
@@ -354,23 +370,63 @@ pub fn spawn_watchdog<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
-/// 轮询等待前端置位；已就绪立即返回 true。
-async fn wait_ready(limit: Duration) -> bool {
+/// 与托盘操作串行，避免已排队的超时回调在轻量模式中重建主窗口。
+async fn retry_startup<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let handle = app.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let queued = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window(crate::tray::MAIN_WINDOW_LABEL) else {
+            cancel_startup();
+            return;
+        };
+        let dir = state_dir(&handle.config().identifier);
+        if !prepare_reload(&STARTUP_PENDING, dir.as_deref()) {
+            return;
+        }
+        let _ = window.reload();
+        let _ = send.send(());
+    });
+    queued.is_ok() && receive.await.is_ok()
+}
+
+/// 前端握手成功或主动进入轻量模式都会终止等待。
+async fn startup_timed_out(limit: Duration) -> bool {
     let step = Duration::from_millis(250);
     let mut waited = Duration::ZERO;
     while waited < limit {
-        if UI_READY.load(Ordering::Acquire) {
-            return true;
+        if !STARTUP_PENDING.load(Ordering::Acquire) {
+            return false;
         }
         tokio::time::sleep(step).await;
         waited += step;
     }
-    UI_READY.load(Ordering::Acquire)
+    STARTUP_PENDING.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_startup_cancels_queued_reloads_and_clears_any_marker() {
+        let dir = std::env::temp_dir().join(format!("wb-startup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join(MARKER);
+        for timed_out in [false, true] {
+            let pending = AtomicBool::new(true);
+            if timed_out {
+                assert!(prepare_reload(&pending, Some(&dir)));
+                assert!(marker.is_file());
+            }
+            assert!(finish_startup(&pending, Some(&dir)));
+            assert!(!marker.exists());
+            // A callback queued before the tray action may run after window recreation.
+            assert!(!prepare_reload(&pending, Some(&dir)));
+            assert!(!marker.exists());
+            assert!(!finish_startup(&pending, Some(&dir)));
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn cooldown_secs_is_not_zero() {

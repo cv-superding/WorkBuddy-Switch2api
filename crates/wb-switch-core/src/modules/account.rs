@@ -123,6 +123,20 @@ pub fn load_accounts() -> Vec<Value> {
     load_accounts_from_path(&accounts_file())
 }
 
+/// 仅供界面展示。首次使用没有账号库时返回空列表，读取或解析失败必须通知界面。
+pub fn load_account_metas() -> Result<Vec<Value>, String> {
+    account_metas_from_path(&accounts_file())
+}
+
+fn account_metas_from_path(path: &Path) -> Result<Vec<Value>, String> {
+    let rows = read_account_rows(path)?;
+    let metas: Vec<_> = rows.iter().filter(|row| row.is_object()).map(account_meta).collect();
+    if !rows.is_empty() && metas.is_empty() {
+        return Err("账号库中没有有效的账号对象".to_string());
+    }
+    Ok(metas)
+}
+
 /// 写回账号库（原子写），保持原 JSON 数组结构。
 pub fn save_accounts(accounts: &[Value]) -> std::io::Result<()> {
     let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -1227,6 +1241,29 @@ mod tests {
         assert!(delete_account_from_path(&path, "target").is_err());
         assert_eq!(load_accounts_from_path(&path), original);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn display_read_distinguishes_missing_or_empty_store_from_failure() {
+        let root = std::env::temp_dir().join(format!("wb-display-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("accounts.json");
+        assert!(account_metas_from_path(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(account_metas_from_path(&root).is_err());
+        std::fs::write(&path, "[]").unwrap();
+        assert!(account_metas_from_path(&path).unwrap().is_empty());
+        for invalid in ["[", "{}", "[null]"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(account_metas_from_path(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+        std::fs::write(&path, r#"[null,{"id":"demo","access_token":"fixture"}]"#).unwrap();
+        let metas = account_metas_from_path(&path).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0]["id"], "demo");
+        assert!(metas[0].get("access_token").is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

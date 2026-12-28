@@ -491,6 +491,28 @@ test("closing the desktop pet persists opt-out and a recheck cannot reopen it", 
   assert.equal(f.commands[1], null);
 });
 
+test("the pet saves its close before IPC even if the main window is still reloading", async t => {
+  // desktopFixture has imported the main store, but no listener is mounted yet.
+  const f = await desktopFixture(t);
+  const { module: pet } = await runnerImport("./src/stores/desktop-pet.ts", { configFile: false, envFile: false });
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const closes = [];
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    if (cmd === "desktop_pet_action") closes.push([args.action, JSON.parse(f.values.get(petKey)).enabled]);
+    return invoke(cmd, args);
+  };
+  // The main window just changed the size. The child has not received a storage event.
+  f.values.set(petKey, JSON.stringify({ enabled: true, size: 128, pinned: false }));
+  await pet.closeDesktopPet();
+  assert.deepEqual(closes, [["close", false]]);
+  assert.equal(JSON.parse(f.values.get(petKey)).size, 128);
+  document.hidden = false;
+  await f.start();
+  await f.next("starred");
+  assert.equal(f.checks(), 2);
+  assert.deepEqual(f.commands, [], "the fresh main window must not recreate the closed pet");
+});
+
 test("pause closes the desktop pet even while a positive recheck is pending", async t => {
   const f = await desktopFixture(t);
   await f.start();

@@ -67,7 +67,10 @@ export function paintReport(canvas: HTMLCanvasElement, data: CodingReport, style
   line(150);
 
   const span = data.start === data.end ? data.start : data.start + "  —  " + data.end;
-  text(span, left, wide ? 230 : 265, wide ? 34 : 39, muted);
+  const dateY = wide ? 230 : 265;
+  text(span, left, dateY, wide ? 34 : 39, muted, 500, data.partial ? inner * .64 : inner);
+  // Keep the data warning outside the customizable footer, including in the exported PNG.
+  if (data.partial) text(t("部分本地记录"), right, dateY, 31, accent, 600, inner * .33, "right");
   text(data.total.toLocaleString("en-US"), left - 5, wide ? 385 : 446, wide ? 124 : 138, ink, 750, wide ? 965 : inner);
   if (wide) text("Tokens", right, 382, 54, accent, 650, 250, "right");
   else text("Tokens", left, 516, 48, accent, 650);
@@ -113,7 +116,7 @@ export function paintReport(canvas: HTMLCanvasElement, data: CodingReport, style
     ctx.drawImage(avatar, left, height - 94, 64, 64);
     ctx.restore();
   }
-  const footer = name || (avatar ? "" : data.partial ? t("部分本地记录") : t("本地用量统计"));
+  const footer = name || (avatar ? "" : t("本地用量统计"));
   text(footer, left + (avatar ? 82 : 0), height - 50, 31, ink, 600, inner - (style.credit ? 430 : 0) - 82);
   if (style.credit) text(GITHUB_REPO, right, height - 50, 31, accent, 650, 410, "right");
 }

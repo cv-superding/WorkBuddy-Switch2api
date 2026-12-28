@@ -26,13 +26,20 @@ function readPreferences(): Preferences {
 export const useDesktopPet = create(() => ({ prefs: readPreferences(), failed: false }));
 
 export function updatePet(changes: Partial<Preferences>) {
-  const prefs = { ...useDesktopPet.getState().prefs, ...changes };
+  // A change made in the other window may still be waiting for its storage event.
+  const prefs = { ...readPreferences(), ...changes };
   let saved = true;
   try { localStorage.setItem(PET_PREFS, JSON.stringify(prefs)); }
   catch { saved = false; }
   // The child reads preferences independently. Do not open an unsynchronised window.
   if (saved || changes.enabled === false) useDesktopPet.setState({ prefs, failed: false });
   return saved;
+}
+
+export function closeDesktopPet() {
+  // The main WebView may be reloading and miss the native close event entirely.
+  updatePet({ enabled: false });
+  return invoke<void>("desktop_pet_action", { action: "close" }).catch(() => undefined);
 }
 
 export function syncPetPreferences(event: StorageEvent) {
@@ -90,13 +97,15 @@ export function watchDesktopPet(store: GateStore) {
     if (next.star !== prev.star || next.companion.enabled !== prev.companion.enabled ||
         (prev.checking && !next.checking && next.star === "starred")) sync();
   });
+  window.addEventListener("storage", syncPetPreferences);
+  // Cover changes between module initialization and mounting the main window.
+  useDesktopPet.setState({ prefs: readPreferences() });
   const unsubscribePrefs = useDesktopPet.subscribe(({ prefs }, { prefs: old }) => {
     if (old.enabled !== prefs.enabled || old.size !== prefs.size || old.pinned !== prefs.pinned) sync();
   });
   const closed = listen("desktop-pet-closed", () => {
     if (!stopped) updatePet({ enabled: false });
   }).catch(() => undefined);
-  window.addEventListener("storage", syncPetPreferences);
   resetPosition = () => sync(true);
   sync();
   return () => {

@@ -1,4 +1,4 @@
-import { dateKey, inRange, type DateBounds } from "./stats-range";
+import { dateKey, inRange, scanDateKey, type DateBounds } from "./stats-range";
 import type { TokenStatistics, TokenStatsSource, TokenStatsTotals } from "./types";
 
 export const REPORT_SOURCES = {
@@ -68,13 +68,18 @@ export function reportSnapshot(stats: TokenStatistics) {
   if (!Number.isSafeInteger(stats.generatedAt) || !Number.isFinite(new Date(stats.generatedAt).getTime())) {
     throw new Error("Invalid statistics date");
   }
-  return { generatedAt: stats.generatedAt, sources };
+  return {
+    generatedAt: stats.generatedAt,
+    generatedDate: scanDateKey(stats),
+    utcOffsetMinutes: stats.utcOffsetMinutes,
+    sources,
+  };
 }
 
 export type ReportSnapshot = ReturnType<typeof reportSnapshot>;
 
 export function codingReport(snapshot: ReportSnapshot, selected: ReportSource, bounds: DateBounds) {
-  if (!validBounds(bounds, dateKey(new Date(snapshot.generatedAt)))) return null;
+  if (!validBounds(bounds, scanDateKey(snapshot))) return null;
   const sources = snapshot.sources.filter(({ source }) => selected === "all" || source === selected);
   const totals = { ...zero };
   const byDate = new Map<string, number>();

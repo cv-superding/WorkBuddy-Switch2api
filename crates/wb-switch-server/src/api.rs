@@ -261,11 +261,12 @@ async fn api_status() -> Response {
 }
 
 async fn api_accounts() -> Response {
+    let metas = match account::load_account_metas() {
+        Ok(metas) => metas,
+        Err(error) => return json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
+    };
     json_ok(json!({
-        "accounts": account::load_accounts()
-            .iter()
-            .map(account::account_meta)
-            .collect::<Vec<_>>(),
+        "accounts": metas,
         "current": auth_file::read_auth_file()
             .and_then(|a| a.get("account").and_then(|x| x.get("uid")).and_then(|x| x.as_str()).map(String::from)),
     }))

@@ -294,6 +294,7 @@ function buildStatistics(): CreditStatistics {
 
   return {
     generatedAt,
+    generatedDate: localDate(0),
     retentionDays: 90,
     coverageStartAt: atLocalTime(29, 0, 0),
     summary: { currentRemaining: Number(totalRemaining.toFixed(2)), currentCapacity: totalCapacity, usageToday, usage7Days, usageThisMonth, todayCheckedInAccounts: 3, todaySuccess: 2, todayAlready: 1, todayFailed: 0 },
