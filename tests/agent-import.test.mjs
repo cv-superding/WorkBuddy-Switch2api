@@ -142,6 +142,37 @@ test("a previous edition's slow request cannot replace the active catalog or its
   assert.equal(requests(f)[0].revision, "international-r1");
 });
 
+test("refreshing a routed catalog requires a new selection when the selected model disappears", async t => {
+  const cfg = configured();
+  cfg.domestic.model_routing = { mode: "local", ollama: true, lmstudio: false, free_only: false, local_model: "" };
+  const local = models => ({ editions: [{ edition: "domestic", models }], models });
+  const f = await page(t, {
+    getProxyConfig: async () => cfg,
+    getProxyModels: async () => local(["ollama/first", "ollama/removed"]),
+  });
+  change(select(f, "模型 ID"), "ollama/removed");
+  f.render();
+  assert.equal(select(f, "模型 ID").props.value, "ollama/removed");
+
+  const pending = deferred();
+  f.api.handlers.getProxyModels = () => pending.promise;
+  button(f.tree, "刷新模型").props.onClick();
+  f.render();
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  pending.resolve(local(["ollama/first", "ollama/replacement"]));
+  await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, "");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.deepEqual(requests(f), []);
+
+  change(select(f, "模型 ID"), "ollama/replacement");
+  f.render();
+  await write(f);
+  assert.deepEqual(requests(f).map(request => request.model), ["ollama/replacement"]);
+});
+
 test("catalog refresh failure drops stale models and retry recovers", async t => {
   const f = await page(t, {}, "international");
   f.api.handlers.getProxyModels = async () => { throw new Error("Failed to load"); };
