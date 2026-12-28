@@ -16,6 +16,8 @@ import type {
   CheckinResult,
   CreditExpiry,
   CreditStatistics,
+  ExpiryPriorityPreview,
+  ExpiryPriorityScanResult,
   TokenStatistics,
   CopyResult,
   GithubConfig,
@@ -136,6 +138,8 @@ const DEMO_READ_COMMANDS = new Set([
   "get_travel_status", "get_auto_travel_config",
   // 反代页：演示/Pages 里也要能渲染，否则整页只显示一条「演示模式下不可操作」
   "get_proxy_config", "get_proxy_status", "get_proxy_usage", "get_proxy_models",
+  // 临期积分扫描、只读快照与预览：演示/Pages 里也要能渲染，否则整页只显示一条「演示模式下不可操作」
+  "scan_proxy_expiry_priority", "get_proxy_expiry_priority_snapshot", "get_proxy_expiry_priority_preview",
   // 缓存迁移页：体检 / 验证 / 备份列表是只读的
   "cache_move_plan", "cache_move_verify", "cache_move_backups",
   // 更新防护页：状态是只读的（开关本身在演示模式下不可用）
@@ -227,6 +231,9 @@ const ROUTES: Record<string, Route> = {
   get_proxy_usage: { method: "GET", path: "/api/proxy/usage" },
   reset_proxy_usage: { method: "POST", path: "/api/proxy/usage/reset" },
   get_proxy_models: { method: "GET", path: "/api/proxy/models" },
+  scan_proxy_expiry_priority: { method: "POST", path: "/api/proxy/expiry-priority/scan" },
+  get_proxy_expiry_priority_snapshot: { method: "GET", path: "/api/proxy/expiry-priority/snapshot" },
+  get_proxy_expiry_priority_preview: { method: "GET", path: "/api/proxy/expiry-priority/preview" },
   restart_proxy: { method: "POST", path: "/api/proxy/restart" },
 };
 
@@ -331,6 +338,8 @@ const LIVE_READS = new Set([
   "get_codebuddy_cn_ide_status",
   "detect_codebuddy_cn_ide_account",
   "get_proxy_models",
+  "get_proxy_expiry_priority_snapshot",
+  "get_proxy_expiry_priority_preview",
   // 🔴 反代用量**必须实时**：它每个请求都在变。放进可缓存名单会让「进页面看到的
   // 还是 60 秒前的旧值」，用户得手点刷新 —— 这正是要修的症状。
   // 放这里 = 既不缓存、也不清缓存（不会把同一次挂载里其它的缓存白刷掉）。
@@ -793,6 +802,36 @@ export interface AgentImportResult {
 export async function importAgentModel(request: AgentImportRequest): Promise<AgentImportResult> {
   if (isDemoMode() || !isDesktop()) throw new Error("unavailable");
   return invoke("import_agent_model", { request });
+}
+
+/**
+ * 临期积分扫描：对指定入口当前参与反代的账号跑一次「到期查询」，返回临期排行榜。
+ *
+ * 与「到期查询」走同一条 `get_credit_expiry` 链路（按其既有行为按需刷新 token），
+ * 不新增刷新/写入路径；结果同时落盘为快照供选号使用。
+ */
+export function scanProxyExpiryPriority(
+  edition: "domestic" | "international",
+  deadline: string,
+  accounts: string[],
+  lowCreditThreshold: number,
+): Promise<ExpiryPriorityScanResult> {
+  return call("scan_proxy_expiry_priority", { edition, deadline, accounts, lowCreditThreshold });
+}
+
+/** 只读读取已落盘的临期优先快照（弹窗打开时展示上次扫描结果），不触发扫描或刷新。 */
+export function getProxyExpiryPrioritySnapshot(
+  edition: "domestic" | "international",
+  deadline: string,
+): Promise<ExpiryPriorityScanResult | null> {
+  return call("get_proxy_expiry_priority_snapshot", { edition, deadline });
+}
+
+/** 只读预览：反代页参与轮转账号池显示「反代在用」与「下一个优选」两个标，不触发扫描或刷新。 */
+export function getProxyExpiryPriorityPreview(
+  edition: "domestic" | "international",
+): Promise<ExpiryPriorityPreview> {
+  return call("get_proxy_expiry_priority_preview", { edition });
 }
 
 /** 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。 */

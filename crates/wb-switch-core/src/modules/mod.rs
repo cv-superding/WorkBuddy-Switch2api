@@ -11,6 +11,7 @@ pub mod credit_usage;
 pub mod credits;
 pub mod device_token;
 pub mod edition;
+pub mod expiry_priority;
 pub mod export_import;
 #[cfg(target_os = "linux")]
 pub mod linux_keyring;

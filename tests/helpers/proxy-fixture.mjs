@@ -36,12 +36,16 @@ function globals(t, values) {
 
 export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
   const clipboardWrites = [];
+  const children = new Map();
+  let fixture;
+  // Unmount while the mocked window and its timer APIs still exist.
+  t.after(() => { fixture?.driver?.unmount(); for (const child of children.values()) child.driver.unmount(); });
   globals(t, {
     fetch: () => { throw new Error("No network in proxy page tests"); },
-    window: { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1 },
+    window: { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} },
     navigator: { clipboard: { writeText: async (value) => clipboardWrites.push(value) } },
   });
-  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels", "importAgentModel", "isDesktop", "isDemoMode"];
+  const methods = ["getProxyConfig", "getProxyStatus", "getProxyUsage", "getAccounts", "saveProxyConfig", "saveProxyEditionConfig", "resetProxyUsage", "getProxyModels", "importAgentModel", "isDesktop", "isDemoMode", "getProxyExpiryPriorityPreview", "getProxyExpiryPrioritySnapshot", "scanProxyExpiryPriority"];
   const modules = new Map([
     ["proxy:entry", `
       export { default as Page } from ${JSON.stringify(`${source}/pages/ApiProxyPage.tsx`)};
@@ -55,9 +59,9 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
       ${methods.map((name) => `export const ${name} = (...args) => { calls.push({ name: ${JSON.stringify(name)}, args }); return handlers[${JSON.stringify(name)}](...args); };`).join("\n")}
     `],
     ["proxy:ui", `export const ${["Alert", "AlertDescription", "Badge", "Button", "Card", "CardContent", "Dialog", "DialogContent", "DialogDescription", "DialogFooter", "DialogHeader", "DialogTitle", "Input", "Label", "Switch", "Tabs", "TabsList", "TabsTrigger", "TabsContent"].map((name) => `${name} = ${JSON.stringify(name)}`).join(",")};`],
-    ["proxy:icons", `export const ${["Check", "Copy", "ListPlus", "Loader2", "Plus", "RefreshCw", "Save", "Trash2", "Users"].map((name) => `${name} = ${JSON.stringify(`icon:${name}`)}`).join(",")};`],
+    ["proxy:icons", `export const ${["ArrowRight", "CalendarClock", "Check", "Copy", "ListPlus", "Loader2", "Plus", "RefreshCw", "Save", "Trash2", "Users"].map((name) => `${name} = ${JSON.stringify(`icon:${name}`)}`).join(",")};`],
     ["proxy:toast", `export const messages = []; export const toast = { success: (...args) => messages.push({ kind: "success", args }), error: (...args) => messages.push({ kind: "error", args }) };`],
-    ["proxy:i18n", "export const t = (s, values = {}) => s.replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all));"],
+    ["proxy:i18n", "export const getLang = () => 'zh-CN'; export const t = (s, values = {}) => s.replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all));"],
     ["proxy:utils", "export const cn = (...s) => s.filter(Boolean).join(' ');"],
   ]);
   const loaded = await runnerImport("proxy:entry", {
@@ -84,7 +88,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
       },
     }],
   });
-  const fixture = { ...loaded.module, clipboardWrites };
+  fixture = { ...loaded.module, clipboardWrites };
   Object.assign(fixture.api.handlers, {
     isDesktop: () => true, isDemoMode: () => false,
     getProxyConfig: async () => config(), getProxyStatus: async () => structuredClone(status),
@@ -94,11 +98,13 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     saveProxyEditionConfig: async (edition) => ({ ok: true, importRevision: edition + "-r2", endpoints: [{ edition, ok: true }] }),
     importAgentModel: async () => ({ path: "fixture/agent.json", backup: null }),
     resetProxyUsage: async () => ({ ok: true }), getProxyModels: async () => ({ editions: [], models: [] }),
+    getProxyExpiryPriorityPreview: async (edition) => ({ ok: true, edition, enabled: false, deadline: "", selected_uids: [], low_credit_threshold: 50, active: [], frozen: {}, current_uid: null, next_uid: null, order: [], active_window_ms: 90000 }),
+    getProxyExpiryPrioritySnapshot: async () => null,
+    scanProxyExpiryPriority: async (edition, deadline, selected_uids, low_credit_threshold) => ({ ok: true, key: edition + ":" + deadline, deadline, selected_uids, low_credit_threshold, scanned_at: Date.now(), accounts: [] }),
     ...overrides,
   });
   fixture.hooks.setLocation({ search: "?tab=domestic" });
   fixture.driver = fixture.hooks.createHookDriver(() => fixture.Page({ edition }));
-  const children = new Map();
   const expand = (node, path = "root") => {
     if (!node || typeof node !== "object") return node;
     if (Array.isArray(node)) return node.map((child, index) => expand(child, `${path}.${index}`));
@@ -116,7 +122,6 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
     }
     return { ...node, props: { ...node.props, children: expand(node.props?.children, `${path}.children`) } };
   };
-  t.after(() => { fixture.driver.unmount(); for (const child of children.values()) child.driver.unmount(); });
   fixture.render = () => { const tree = fixture.driver.render(); fixture.driver.commit(); fixture.tree = expand(tree); return fixture.tree; };
   fixture.setEdition = (next) => { edition = next; fixture.render(); };
   fixture.render();

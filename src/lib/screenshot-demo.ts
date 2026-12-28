@@ -3,10 +3,11 @@ import type {
   CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CreditExpiry, CreditOfficialUsageModel, CreditOfficialUsageRequest, CreditStatistics,
   GithubConfig, ProxyConfig, ProxyEndpoint, ProxyModels, ProxyStatus, ProxyUsage, RotateLog, RotateStatus,
   TokenStatistics, TokenStatsGroup, TokenStatsSource, TokenStatsTotals, TravelConfig, TravelStatus,
-  UsageBucket,
+  UsageBucket, ExpiryPriorityScanResult, ExpiryPriorityBucket,
   CacheMovePlan, CacheVerifyResult,
   UpdateGuardStatus,
 } from "./types";
+import { DEFAULT_EXPIRY_THRESHOLD, EXPIRY_SNAPSHOT_TTL_MS } from "./types";
 import { demoModeEnabled } from "./demo-mode";
 import { homepage, version } from "../../package.json";
 
@@ -388,6 +389,66 @@ function proxyConfig(): ProxyConfig {
 
 // Demo saves live only in this module's browser session, never in real user config.
 let demoProxyConfig: ProxyConfig | null = null;
+
+// 读取快照、预览都不能生成新扫描。每个演示入口仅保留最近一份成功的扫描。
+const demoExpiry = new Map<string, ExpiryPriorityScanResult>();
+function demoExpirySettings(ep: ProxyEndpoint) {
+  return {
+    enabled: Boolean(ep.expiry_priority?.enabled),
+    deadline: ep.expiry_priority?.deadline.trim() ?? "",
+    selected_uids: [...new Set(ep.accounts)].sort(),
+    low_credit_threshold: ep.expiry_priority?.low_credit_threshold ?? DEFAULT_EXPIRY_THRESHOLD,
+  };
+}
+
+function demoExpiryPriorityScan(edition: string, settings: ReturnType<typeof demoExpirySettings>): ExpiryPriorityScanResult {
+  const { deadline, selected_uids, low_credit_threshold } = settings;
+  const offset = 8 * 3600 * 1000;
+  const deadlineEnd = Date.parse(`${deadline}T23:59:59.999+08:00`);
+  if (!settings.enabled || !Number.isFinite(deadlineEnd) || deadlineEnd < Date.now() ||
+      !Number.isFinite(low_credit_threshold) || low_credit_threshold < 0) throw new Error("临期设置无效");
+  const dayStart = (ts: number) => Math.floor((ts + offset) / 86400000) * 86400000 - offset;
+  const list = accounts
+    .filter((a) => (a.edition ?? "domestic") === edition && a.uid && (!selected_uids.length || selected_uids.includes(a.uid)))
+    .map((a) => {
+      const buckets = new Map<number, ExpiryPriorityBucket>();
+      for (const resource of creditExpiry(a.id).resources ?? []) {
+        const { remaining, expireAt, packageName } = resource;
+        if (!expireAt || expireAt <= Date.now() || expireAt > deadlineEnd || remaining <= low_credit_threshold) continue;
+        const day = dayStart(expireAt);
+        const bucket = buckets.get(day) ?? { day, earliest_expire_at: expireAt, total: 0, packages: [] };
+        bucket.total += remaining;
+        bucket.earliest_expire_at = Math.min(bucket.earliest_expire_at, expireAt);
+        bucket.packages.push({ name: packageName ?? "", remaining, expire_at: expireAt });
+        buckets.set(day, bucket);
+      }
+      const ordered = [...buckets.values()].sort((x, y) => x.day - y.day || y.total - x.total);
+      return {
+        account_id: a.uid!,
+        account_name: a.nickname ?? a.email ?? a.id,
+        buckets: ordered,
+        total_expiring: ordered.reduce((sum, b) => sum + b.total, 0),
+        earliest_expire_at: ordered[0]?.earliest_expire_at ?? null,
+      };
+    })
+    .sort((x, y) => {
+      const bx = x.buckets[0];
+      const by = y.buckets[0];
+      if (!bx && !by) return 0;
+      if (!bx) return 1;
+      if (!by) return -1;
+      return bx.day - by.day || by.total - bx.total || x.account_id.localeCompare(y.account_id);
+    });
+  return {
+    ok: true,
+    selected_uids,
+    low_credit_threshold,
+    scanned_at: Date.now(),
+    deadline,
+    key: `${edition}:${deadline}`,
+    accounts: list,
+  };
+}
 
 function proxyStatus(): ProxyStatus {
   const n = (ed: string) =>
@@ -785,6 +846,33 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "get_proxy_status": return proxyStatus();
     case "get_proxy_usage": return proxyUsage();
     case "get_proxy_models": return proxyModels();
+    case "scan_proxy_expiry_priority":
+    case "get_proxy_expiry_priority_snapshot":
+    case "get_proxy_expiry_priority_preview": {
+      const edition = args?.edition;
+      if (!args || (edition !== "international" && edition !== "domestic")) throw new Error("未知反代版本");
+      const settings = demoExpirySettings((demoProxyConfig ?? proxyConfig())[edition]);
+      const { enabled, deadline, low_credit_threshold, selected_uids } = settings;
+      if (command === "scan_proxy_expiry_priority") {
+        if (deadline !== args.deadline || args.lowCreditThreshold !== low_credit_threshold || !Array.isArray(args.accounts) ||
+            JSON.stringify([...new Set(args.accounts)].sort()) !== JSON.stringify(selected_uids)) {
+          throw new Error("临期设置或账号名单不匹配，请刷新页面。");
+        }
+        const result = demoExpiryPriorityScan(edition, settings);
+        demoExpiry.set(edition, result);
+        return structuredClone(result);
+      }
+      const scan = demoExpiry.get(edition);
+      const valid = enabled && scan && deadline === scan.deadline && low_credit_threshold === scan.low_credit_threshold &&
+        JSON.stringify(selected_uids) === JSON.stringify(scan.selected_uids) && Date.now() - scan.scanned_at < EXPIRY_SNAPSHOT_TTL_MS &&
+        Date.parse(`${deadline}T23:59:59.999+08:00`) >= Date.now();
+      if (command === "get_proxy_expiry_priority_snapshot") return valid && deadline === args.deadline ? structuredClone(scan) : null;
+      const order = valid ? scan.accounts.filter((a) => a.buckets.length).map((a) => a.account_id) : [];
+      return {
+        ok: true, edition, ...settings, current_uid: null, next_uid: order[0] ?? null,
+        order, active_window_ms: 90_000, active: [], frozen: {},
+      };
+    }
     case "cache_move_plan": return cacheMovePlan();
     case "cache_move_verify": return cacheVerify();
     case "cache_move_backups": return { backups: [] };

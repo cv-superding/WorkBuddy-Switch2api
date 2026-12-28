@@ -98,7 +98,7 @@ use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, config, credit_usage, credits,
     edition::{self, Edition},
     export_import, oauth, process, proxy, refresh, rotate, session, switch, token_stats, travel,
-    update, update_guard,
+    update, update_guard, expiry_priority,
 };
 
 /// WorkBuddy 运行状态缓存：Windows 上检测要跑 tasklist（慢），缓存几秒避免
@@ -225,6 +225,9 @@ pub fn router() -> Router {
         .route("/api/proxy/usage/reset", post(api_proxy_usage_reset))
         .route("/api/proxy/models", get(api_proxy_models))
         .route("/api/proxy/restart", post(api_proxy_restart))
+        .route("/api/proxy/expiry-priority/scan", post(api_proxy_expiry_priority_scan))
+        .route("/api/proxy/expiry-priority/preview", get(api_proxy_expiry_priority_preview))
+        .route("/api/proxy/expiry-priority/snapshot", get(api_proxy_expiry_priority_snapshot))
         .fallback(static_handler)
         // 🔴 必须在所有路由**之后**挂：layer 只对它之前注册的项生效。
         // 没设口令时这层是空操作，本机行为与以前一模一样。
@@ -1008,6 +1011,60 @@ async fn api_proxy_restart() -> Response {
     }
 }
 
+/// 临期积分扫描：对指定版本入口当前参与反代的账号执行一次「到期查询」，
+/// 按「到期日（Asia/Shanghai 自然日）升序 → 桶内临期总量降序」排出临期榜并落盘快照。
+///
+/// 传入已保存的名单和阈值，避免其他窗口更改设置后按错误的范围查询。
+/// 返回：`{ "ok": bool, "scannedAt": ms, "deadline": "...", "key": "...", "accounts": [...] }`
+/// —— 复用与「到期查询」完全相同的 `get_credit_expiry` 链路，不新增刷新路径。
+async fn api_proxy_expiry_priority_scan(Json(body): Json<Value>) -> Response {
+    let edition = match request_edition(&body, true) {
+        Ok(edition) => edition,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let deadline = body
+        .get("deadline")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if expiry_priority::deadline_end_ms(&deadline).is_none() {
+        return json_err("截止日格式应为 YYYY-MM-DD".to_string(), StatusCode::BAD_REQUEST);
+    }
+    let Ok(accounts) = serde_json::from_value::<Vec<String>>(body["accounts"].clone()) else {
+        return json_err("请提供已保存的账号名单".to_string(), StatusCode::BAD_REQUEST);
+    };
+    let Some(threshold) = body["lowCreditThreshold"].as_f64() else {
+        return json_err("请提供已保存的积分阈值".to_string(), StatusCode::BAD_REQUEST);
+    };
+    match expiry_priority::scan_for_edition(edition, &deadline, &accounts, threshold).await {
+        Ok(result) => json_ok(json!(result)),
+        Err(error) => json_err(error, StatusCode::CONFLICT),
+    }
+}
+
+/// 只读预览：反代页参与轮转账号池显示「反代在用」与「下一个优选」两个标，不触发扫描或刷新。
+async fn api_proxy_expiry_priority_preview(RawQuery(query): RawQuery) -> Response {
+    let key = query_param(query.as_deref(), "edition").unwrap_or_default();
+    let edition = match expiry_priority::require_edition(&key) {
+        Ok(edition) => edition,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    json_ok(proxy::selection_preview(edition))
+}
+
+/// 只读读取已落盘的临期优先快照（弹窗打开时展示上次扫描结果），不触发扫描或刷新。
+async fn api_proxy_expiry_priority_snapshot(RawQuery(query): RawQuery) -> Response {
+    let key = query_param(query.as_deref(), "edition").unwrap_or_default();
+    let edition = match expiry_priority::require_edition(&key) {
+        Ok(edition) => edition,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let deadline = query_param(query.as_deref(), "deadline").unwrap_or_default();
+    let snapshot = expiry_priority::load_snapshot(edition, deadline.trim());
+    json_ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
+}
+
 // ---------------------------------------------------------------------------
 // 自动轮换（CodeBuddy CLI）
 // ---------------------------------------------------------------------------
@@ -1198,6 +1255,16 @@ mod tests {
             let result =
                 import_local_request(&invalid, |_| panic!("invalid requests must not import"));
             assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_reads_require_a_known_edition() {
+        for query in [None, Some("edition=".to_string()), Some("edition=typo".to_string())] {
+            let preview = api_proxy_expiry_priority_preview(RawQuery(query.clone())).await;
+            let snapshot = api_proxy_expiry_priority_snapshot(RawQuery(query)).await;
+            assert_eq!(preview.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(snapshot.status(), StatusCode::BAD_REQUEST);
         }
     }
 

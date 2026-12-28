@@ -964,6 +964,51 @@ pub struct Endpoint {
     /// 余额取「积分统计」的本地观察快照（`credit_usage_snapshots.json`），不实时查上游。
     #[serde(default)]
     pub min_credits: f64,
+    /// 临期积分优先：打开后，首次分配的轮转顺序改为「最先到期的桶 → 桶内临期总量降序」。
+    /// 默认关闭；关闭、快照过期、截止日非法时一律回退匀速轮转。
+    #[serde(default, skip_serializing_if = "ExpiryPriorityConfig::is_default")]
+    pub expiry_priority: ExpiryPriorityConfig,
+}
+
+/// 临期积分优先的配置（入口级）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExpiryPriorityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 截止日 `YYYY-MM-DD`（按 Asia/Shanghai 自然日）。空 = 未设置。
+    #[serde(default)]
+    pub deadline: String,
+    /// 当前反代在用账号的临期包剩余总量 ≤ 该值时，后台自动全量重扫临期榜；
+    /// 同时作为扫描时剔除低余量临期包的阈值（≤ 0 表示不启用）。
+    #[serde(
+        default = "default_low_credit_threshold",
+        skip_serializing_if = "is_default_low_credit_threshold"
+    )]
+    pub low_credit_threshold: f64,
+}
+
+fn default_low_credit_threshold() -> f64 {
+    crate::modules::expiry_priority::DEFAULT_LOW_CREDIT_THRESHOLD
+}
+
+fn is_default_low_credit_threshold(value: &f64) -> bool {
+    (*value - default_low_credit_threshold()).abs() < f64::EPSILON
+}
+
+impl ExpiryPriorityConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl Default for ExpiryPriorityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deadline: String::new(),
+            low_credit_threshold: default_low_credit_threshold(),
+        }
+    }
 }
 
 impl Default for Endpoint {
@@ -977,6 +1022,7 @@ impl Default for Endpoint {
             extra_models: Vec::new(),
             aliases: HashMap::new(),
             min_credits: 0.0,
+            expiry_priority: ExpiryPriorityConfig::default(),
         }
     }
 }
@@ -1197,6 +1243,16 @@ pub fn load_proxy_config() -> ProxyConfig {
                 eprintln!("[反代] {err}，使用默认配置");
                 ProxyConfig::default().resolved()
             })
+    })
+}
+
+/// Hold the configuration lock only for local reads and snapshot commits.
+pub(crate) fn with_proxy_config<R>(
+    f: impl FnOnce(&ProxyConfig) -> Result<R, String>,
+) -> Result<R, String> {
+    proxy_config::locked(|| {
+        let cfg = load_proxy_config_unlocked(&config_path(), false, |path| std::fs::read_to_string(path))?;
+        f(&cfg)
     })
 }
 
@@ -1437,6 +1493,211 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// 「反代在用」的判定窗口：最近 90 秒内有成功请求的「账号 × 模型」对视为在用。
+/// 并发时同一入口可能有多个账号、多个模型同时服务，所以返回的是列表而非单个 uid。
+const ACTIVE_WINDOW_MS: i64 = 90_000;
+
+/// 内存态的「账号 × 模型最近成功时间」表。
+///
+/// 为什么不只看 `proxy-usage.json` 的 `recent`：那份列表只保留最近 100 条
+/// （`USAGE_RECENT_MAX`），高并发时 90 秒内的记录可能被挤出去，导致在用账号漏标
+/// 甚至被误当成空闲账号当成「下一个优选」。这里每次成功请求顺手记一笔，
+/// key = (存储目录, 版本, uid, 模型)，只在进程内有效（重启后的 90 秒窗口由 `recent` 兜底）。
+fn recent_success_table() -> &'static Mutex<HashMap<(String, String, String, String), i64>> {
+    static T: OnceLock<Mutex<HashMap<(String, String, String, String), i64>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_recent_success(edition: Edition, uid: &str, model: &str, ts: i64) {
+    let home = home_dir().to_string_lossy().to_string();
+    let key = (
+        home.clone(),
+        edition.key().to_string(),
+        uid.to_string(),
+        model.to_string(),
+    );
+    if let Ok(mut table) = recent_success_table().lock() {
+        // 顺手清理该存储目录下已经过窗的旧条目，避免表无限增长。
+        table.retain(|k, v| k.0 != home || ts.saturating_sub(*v) <= ACTIVE_WINDOW_MS);
+        table.insert(key, ts);
+    }
+}
+
+/// 账号列表的「在用模型 / 冻结恢复 / 下一个优选」只读预览。
+///
+/// 只读配置、用量记录和临期榜快照，**不触发扫描、不刷新 token**。
+/// - `active`：最近 90 秒内成功请求过的「账号 × 模型」（按最近时间倒序、去重）；
+/// - `current_uid`：`active` 里最近使用的 uid（兼容旧字段）；
+/// - `next_uid`：临期优先生效且快照有效时，按快照顺序排除所有在用账号后的第一个账号；
+/// - `frozen`：内存态模型冻结（uid -> 模型 + 剩余时间 + 预计恢复时刻），重启即清空。
+pub fn selection_preview(edition: Edition) -> Value {
+    let cfg = load_proxy_config();
+    let ep = cfg.endpoint(edition);
+    let accounts = proxy_accounts_for_config(edition, &cfg);
+    let pool_uids: Vec<String> = accounts
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let now = now_ms();
+    let usage = load_usage_for(edition);
+    let recent = usage["recent"].as_array();
+    let mut active_items: Vec<(i64, String, String)> = recent
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return None;
+                    }
+                    let ts = r.get("ts").and_then(Value::as_i64)?;
+                    if ts > now + 5_000 || now - ts > ACTIVE_WINDOW_MS {
+                        return None;
+                    }
+                    let uid = r.get("uid").and_then(Value::as_str)?.to_string();
+                    if !pool_uids.iter().any(|u| u == &uid) {
+                        return None;
+                    }
+                    let model = r
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    Some((ts, uid, model))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 合并内存表中的成功记录：即使高并发把该条挤出了 recent 的 100 条上限，也不会漏标。
+    let home = home_dir().to_string_lossy().to_string();
+    let ed_key = edition.key().to_string();
+    if let Ok(table) = recent_success_table().lock() {
+        for ((h, e, uid, model), ts) in table.iter() {
+            if *h != home || *e != ed_key {
+                continue;
+            }
+            if *ts > now + 5_000 || now - *ts > ACTIVE_WINDOW_MS {
+                continue;
+            }
+            if !pool_uids.iter().any(|u| u == uid) {
+                continue;
+            }
+            active_items.push((*ts, uid.clone(), model.clone()));
+        }
+    }
+    active_items.sort_by(|a, b| b.0.cmp(&a.0));
+    // 同一「账号 × 模型」只保留最近一条；同一模型被不同账号并发使用时各自保留。
+    let mut seen: Vec<(String, String)> = Vec::new();
+    active_items.retain(|(_, uid, model)| {
+        let key = (uid.clone(), model.clone());
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    let active: Vec<Value> = active_items
+        .iter()
+        .map(|(ts, uid, model)| json!({ "uid": uid, "model": model, "ts": ts }))
+        .collect();
+    let active_uids: Vec<&str> = active
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str))
+        .collect();
+    let last_ok = recent.and_then(|arr| {
+        arr.iter().find(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+    });
+    let current_uid = active_uids
+        .first()
+        .map(|s| s.to_string())
+        .or_else(|| {
+            last_ok
+                .or_else(|| recent.and_then(|arr| arr.first()))
+                .and_then(|r| r.get("uid").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .filter(|uid| pool_uids.contains(uid));
+    let priority = crate::modules::expiry_priority::priority_order_for_config(edition, &cfg);
+    let slots: Vec<(String, Edition)> = pool_uids
+        .iter()
+        .map(|uid| (uid.clone(), edition))
+        .collect();
+    let order: Vec<String> = attempt_order(&slots, priority.as_deref(), 0)
+        .into_iter()
+        .map(|i| pool_uids[i].clone())
+        .collect();
+    let next_uid = priority.and_then(|ranked| {
+        ranked
+            .iter()
+            .find(|uid| !active_uids.contains(&uid.as_str()))
+            .cloned()
+    });
+    let mut frozen = serde_json::Map::new();
+    let pool = active_pool_for(edition);
+    for uid in &pool_uids {
+        let Some(pool) = &pool else { break };
+        let list: Vec<Value> = pool.model_cooldowns_for(uid, edition)
+            .into_iter()
+            .map(|(model, ms)| {
+                json!({
+                    "model": model,
+                    "remainingMs": ms,
+                    "resumeAtMs": now + ms,
+                })
+            })
+            .collect();
+        if !list.is_empty() {
+            frozen.insert(uid.clone(), Value::Array(list));
+        }
+    }
+    json!({
+        "ok": true,
+        "edition": edition.key(),
+        "enabled": ep.expiry_priority.enabled,
+        "deadline": ep.expiry_priority.deadline,
+        "selected_uids": ep.accounts,
+        "low_credit_threshold": ep.expiry_priority.low_credit_threshold,
+        "current_uid": current_uid,
+        "next_uid": next_uid,
+        "order": order,
+        "active_window_ms": ACTIVE_WINDOW_MS,
+        "active": active,
+        "frozen": frozen,
+    })
+}
+
+/// 根据临期优先顺序排出本轮尝试槽位的顺序（纯函数，便于单测）。
+///
+/// - `priority` 为 `None`：按 `cursor` 做原来的匀速轮转；
+/// - `priority` 为 `Some(order)`：先按 `order` 里出现的账号（uid 精确匹配，
+///   `slots` 按下标对应的池内槽位），再把没出现在 `order` 里的槽位按原轮转顺序
+///   补在后面兜底（扫描后新加的账号、该版本无临期包的账号）。
+fn attempt_order(
+    slots: &[(String, Edition)],
+    priority: Option<&[String]>,
+    cursor: usize,
+) -> Vec<usize> {
+    let count = slots.len();
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    if let Some(priority) = priority {
+        for uid in priority {
+            for (index, (slot_uid, _)) in slots.iter().enumerate() {
+                if slot_uid == uid && !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+        for step in 0..count {
+            let index = (cursor + step) % count;
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+        return order;
+    }
+    order.extend((0..count).map(|step| (cursor + step) % count));
+    order
+}
+
 struct Pool {
     leases: Vec<std::sync::Mutex<AccountLease>>,
     cursor: AtomicUsize,
@@ -1515,7 +1776,7 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
     ) -> Option<LeaseGuard> {
-        self.pick_excluding(want, model, session, floor, None)
+        self.pick_excluding(want, model, session, floor, None, None)
     }
 
     /// 同 [`Pool::pick`]，但可排除一个 uid。
@@ -1530,6 +1791,7 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
         exclude_uid: Option<&str>,
+        priority: Option<&[String]>,
     ) -> Option<LeaseGuard> {
         // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
         let balances = if floor > 0.0 {
@@ -1603,8 +1865,18 @@ impl Pool {
 
         // ② 健康过滤 + 轮转
         let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let order = priority.map(|uids| {
+            let slots: Vec<_> = self.leases.iter().map(|slot| {
+                let lease = slot.lock().unwrap_or_else(|err| err.into_inner());
+                (lease.uid.clone(), lease.edition)
+            }).collect();
+            attempt_order(&slots, Some(uids), start)
+        });
         for i in 0..self.leases.len() {
-            let idx = (start + i) % self.leases.len();
+            let idx = match &order {
+                Some(indices) => indices[i],
+                None => start.wrapping_add(i) % self.leases.len(),
+            };
             let (uid, edition) = {
                 let Ok(lease) = self.leases[idx].lock() else {
                     continue;
@@ -1814,6 +2086,28 @@ impl Pool {
         }
     }
 
+    /// 该账号被冻结的模型及剩余冷却毫秒数（仅未过期项，供界面展示）。
+    fn model_cooldowns_for(&self, uid: &str, edition: Edition) -> Vec<(String, i64)> {
+        let now = Instant::now();
+        for slot in &self.leases {
+            let Ok(lease) = slot.lock() else { continue };
+            if lease.uid != uid || lease.edition != edition {
+                continue;
+            }
+            let mut out: Vec<(String, i64)> = lease
+                .model_cooldowns
+                .iter()
+                .map(|(model, until)| {
+                    (model.clone(), until.saturating_duration_since(now).as_millis() as i64)
+                })
+                .filter(|(_, ms)| *ms > 0)
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            return out;
+        }
+        Vec::new()
+    }
+
     /// 该账号剩余冷却毫秒数：短冷却与**所有模型**长冷却里最晚的那个。
     /// 不在冷却中返回 None。
     fn cooling_for(&self, uid: &str, edition: Edition) -> Option<i64> {
@@ -1896,7 +2190,12 @@ async fn take_account(
     // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
     // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
     let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
-    let mut guard = pool.pick_excluding(want, model, session, floor, active_uid.as_deref());
+    let priority = want.and_then(|edition| {
+        crate::modules::expiry_priority::priority_order_for_config(edition, cfg)
+    });
+    let mut guard = pool.pick_excluding(
+        want, model, session, floor, active_uid.as_deref(), priority.as_deref(),
+    );
     if guard.is_none() {
         if let Some(active) = active_uid.as_deref() {
             // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
@@ -1913,7 +2212,7 @@ async fn take_account(
                     "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
                      不会主动刷新它的 refresh token）"
                 );
-                guard = pool.pick_excluding(want, model, session, floor, None);
+                guard = pool.pick_excluding(want, model, session, floor, None, priority.as_deref());
             }
         }
     }
@@ -4508,6 +4807,11 @@ fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
 
     bump(&mut doc["byEdition"][key]["total"], prompt, completion, credit, ok);
 
+    // 成功请求记入内存表：「在用」判定不受 recent 100 条截断影响。
+    if ok {
+        note_recent_success(meta.edition, &meta.uid, &meta.model, now_ms());
+    }
+
     if let Some(m) = doc["byEdition"][key]["byAccount"].as_object_mut() {
         let e = m.entry(meta.uid.clone()).or_insert_with(|| {
             json!({"nickname": meta.nickname, "requests": 0, "errors": 0,
@@ -5951,6 +6255,17 @@ fn eligible_accounts(cfg: &ProxyConfig) -> Vec<(String, Edition)> {
     out
 }
 
+/// 某一版入口当前参与反代的账号（按 `accounts.json` 顺序，已剔除需要重登 /
+/// 凭据加密 / 未勾选的号）。供「临期积分」扫描复用同一份名单，避免扫到
+/// 根本不会进池的账号。
+pub(crate) fn proxy_accounts_for_config(edition: Edition, cfg: &ProxyConfig) -> Vec<Value> {
+    let allowed = &cfg.endpoint(edition).accounts;
+    load_accounts()
+        .into_iter()
+        .filter(|a| proxy_ineligible_reason(edition, a, allowed).is_none())
+        .collect()
+}
+
 /// 供桌面端调用：读配置，把**已启用**的入口都在后台起起来。
 pub fn spawn_from_config() {
     let cfg = load_proxy_config();
@@ -5974,11 +6289,20 @@ pub fn spawn_from_config() {
 
 /// 一个入口的运行态。
 struct EndpointRuntime {
+    pool: Arc<Pool>,
     import_revision: String,
     /// 记下来是为了状态查询 / 日志能说出「哪个地址在跑」。
     listen: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 返回指定版本当前运行中的池（若尚未启动或已停止返回 None）。
+fn active_pool_for(edition: Edition) -> Option<Arc<Pool>> {
+    let map = runtimes().lock().ok()?;
+    let runtime = map.get(&edition)?;
+    runtime.thread.as_ref().filter(|thread| !thread.is_finished())?;
+    Some(Arc::clone(&runtime.pool))
 }
 
 fn runtimes() -> &'static Mutex<HashMap<Edition, EndpointRuntime>> {
@@ -6038,6 +6362,7 @@ fn start_endpoint(
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let listen = endpoint.listen.clone();
     let import_revision = endpoint.import_revision(edition);
+    let runtime_pool = Arc::clone(&pool);
 
     let thread = std::thread::Builder::new()
         .name(format!("wb-api-proxy-{}", edition.key()))
@@ -6069,6 +6394,7 @@ fn start_endpoint(
                 m.insert(
                     edition,
                     EndpointRuntime {
+                        pool: runtime_pool,
                         listen,
                         import_revision,
                         shutdown: Some(shutdown_tx),
@@ -6128,7 +6454,9 @@ fn apply_endpoint(cfg: &ProxyConfig, edition: Edition) -> Result<(), String> {
         if let Some(tx) = runtime.shutdown.take() { let _ = tx.send(()); }
         if let Some(thread) = runtime.thread.take() { let _ = thread.join(); }
     }
-    if !endpoint.enabled { return Ok(()); }
+    if !endpoint.enabled {
+        return Ok(());
+    }
     let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
     start_endpoint(edition, endpoint, pool, Arc::new(cfg.clone()))
 }
@@ -7805,7 +8133,7 @@ mod tests {
         ]));
         for _ in 0..2 {
             let guard = pool
-                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
                 .expect("应有备用号");
             assert_eq!(guard.uid(), "spare");
             drop(guard);
@@ -7813,7 +8141,7 @@ mod tests {
         // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
         let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
         assert!(only_active
-            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
             .is_none());
     }
 
@@ -7849,6 +8177,83 @@ mod tests {
                 .as_deref(),
             Some("u1")
         );
+    }
+
+    #[test]
+    fn expiry_priority_respects_existing_sessions_exclusions_and_model_cooldowns() {
+        let edition = Edition::Domestic;
+        let pool = Arc::new(Pool::new(vec![
+            ("regular".into(), edition),
+            ("early".into(), Edition::International),
+            ("early".into(), edition),
+        ]));
+        let ranked = ["early".to_string()];
+        let pick = |session: Option<&str>, excluded: Option<&str>| {
+            pool.pick_excluding(
+                Some(edition), Some("model-a"), session, 0.0, excluded, Some(&ranked),
+            ).unwrap()
+        };
+        let first = pick(None, None);
+        assert_eq!(first.uid(), "early");
+        assert_eq!(first.edition(), edition);
+        drop(first);
+        assert_eq!(pick(Some("existing"), Some("early")).uid(), "regular");
+        assert_eq!(pick(Some("existing"), None).uid(), "regular");
+        pool.mark_model_failed_until("early", edition, "model-a", now_ms_i64() + 60_000);
+        assert_eq!(pick(None, None).uid(), "regular");
+        assert_eq!(pool.model_cooldowns_for("early", edition)[0].0, "model-a");
+        assert!(pool.model_cooldowns_for("early", Edition::International).is_empty());
+    }
+
+    #[test]
+    fn expiry_priority_roundtrips_thresholds_without_rewriting_legacy_defaults() {
+        let mut endpoint: Endpoint = serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert_eq!(endpoint.expiry_priority.low_credit_threshold, 50.0);
+        assert!(serde_json::to_value(&endpoint).unwrap().get("expiry_priority").is_none());
+        for threshold in [0.0, 12.5, 50.0] {
+            endpoint.expiry_priority = ExpiryPriorityConfig {
+                enabled: true,
+                deadline: "2099-12-31".into(),
+                low_credit_threshold: threshold,
+            };
+            let saved = serde_json::to_vec(&endpoint).unwrap();
+            let restored: Endpoint = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.expiry_priority, endpoint.expiry_priority);
+        }
+    }
+
+    #[test]
+    fn attempt_order_uses_priority_then_rotates_the_rest() {
+        let slots = vec![
+            ("a".to_string(), Edition::Domestic),
+            ("b".to_string(), Edition::Domestic),
+            ("c".to_string(), Edition::Domestic),
+        ];
+        // 关闭临期优先：按 cursor 匀速轮转
+        assert_eq!(attempt_order(&slots, None, 0), vec![0, 1, 2]);
+        assert_eq!(attempt_order(&slots, None, 1), vec![1, 2, 0]);
+        // 开启：临期顺序在前；cursor 对应账号已在序列中，剩余账号按轮转补后面
+        let priority = vec!["c".to_string(), "a".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&priority), 0), vec![2, 0, 1]);
+        assert_eq!(attempt_order(&slots, Some(&priority), 1), vec![2, 0, 1]);
+        // 快照里没有的账号（如新加的）也能被兜底排进来，不会被漏掉
+        let stale = vec!["removed".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&stale), 2), vec![2, 0, 1]);
+        // 空池：返回空序列而不是 panic
+        assert!(attempt_order(&[], None, 3).is_empty());
+        assert!(attempt_order(&[], Some(&priority), 0).is_empty());
+    }
+
+    #[test]
+    fn attempt_order_keeps_same_uid_in_two_editions_distinct() {
+        // 两版可能同 uid：按 uid 匹配时两个槽位都要排在前面，且各自只出现一次
+        let slots = vec![
+            ("x".to_string(), Edition::Domestic),
+            ("x".to_string(), Edition::International),
+            ("y".to_string(), Edition::International),
+        ];
+        let order = attempt_order(&slots, Some(&["x".to_string()]), 0);
+        assert_eq!(order, vec![0, 1, 2]);
     }
 
     /// 复现线上的 400：客户端把附件当 `{"type":"file"}` 发过来，

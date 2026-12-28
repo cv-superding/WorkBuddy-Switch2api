@@ -19,7 +19,7 @@ mod api;
 use serde_json::json;
 
 use wb_switch_core::modules::{
-    account, auth_file, checkin, config, process, proxy, rotate, travel, update,
+    account, auth_file, checkin, config, expiry_priority, process, proxy, rotate, travel, update,
 };
 
 fn default_port() -> u16 {
@@ -99,7 +99,12 @@ fn guard_exposure(host: &str, token: &Option<String>) {
 }
 
 /// 后台任务：自动签到启动即核验、每 30 分钟补签；自动轮换按配置间隔执行。
+/// 另每 4 分钟检查一次临期优先当前在用账号的余量，低余量时自动重扫。
 fn spawn_background_loops() {
+    tokio::spawn(async move {
+        expiry_priority::run_auto_rescan_loop().await;
+    });
+
     tokio::spawn(async move {
         if let Err(error) = config::compact_checkin_logs() {
             eprintln!("[签到] 历史日志整理失败: {error}");
