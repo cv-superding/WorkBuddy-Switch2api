@@ -195,9 +195,20 @@ mod tests {
             assert_eq!(body["stream"], stream);
         }
         assert!(requests.try_recv().is_err());
+
+        // A previously advertised model must not fall back to cloud after the local service exits.
+        mock.abort();
+        assert!(mock.await.unwrap_err().is_cancelled());
+        for id in ["ollama/mini:latest", "workbuddy-local", "workbuddy-auto", "workbuddy-free"] {
+            let reply = chat(id, false).send().await.unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{id}");
+            let body = reply.json::<Value>().await.unwrap();
+            assert_eq!(body["error"]["type"], "model_routing");
+            assert!(body["error"]["message"].as_str().unwrap().contains("ollama"));
+        }
+
         drop(client);
         stop.send(()).unwrap();
         proxy.await.unwrap().unwrap();
-        mock.abort();
     }
 }
