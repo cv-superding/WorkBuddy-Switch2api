@@ -1,11 +1,12 @@
 import { getLang, t } from "@/lib/i18n";
-import { useEffect, useLayoutEffect, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useCallback, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ArrowRight, CalendarClock, Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { AgentImport } from "@/components/agent-import";
+import { ModelCenter } from "@/components/model-center";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -442,15 +443,16 @@ function bucketRow(key: string, name: string, b: UsageBucket, badge?: ReactNode)
 function FreeModelBadge() {
   return (
     <span className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none text-emerald-600 dark:text-emerald-400">
-      免费
+      {t("免费")}
     </span>
   );
 }
 
 /** 模型倍率标签：免费显示「免费」，官方系数估算倍率绿底，纯文案活动显示官方基础倍率并附说明。 */
 function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fallbackFree?: boolean }) {
-  const effective = meta?.effective_credits;
-  if (effective && effective !== "x0.00") {
+  if (fallbackFree) return <FreeModelBadge />;
+  const effective = meta?.effective_credits === "x0.00" ? meta.credits : meta?.effective_credits ?? meta?.credits;
+  if (effective) {
     const discounted = Boolean(meta?.credits && meta.credits !== effective);
     const prefix = meta?.promotion_label ? `${meta.promotion_label}：` : "";
     const hint = meta?.promotion_hint ? `${prefix}${meta.promotion_hint}` : "";
@@ -479,7 +481,6 @@ function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fall
       </span>
     );
   }
-  if (effective === "x0.00" || fallbackFree) return <FreeModelBadge />;
   return null;
 }
 
@@ -728,6 +729,8 @@ export default function ApiProxyPage({
   /** 当前选中的页签：配置 / 客户端连接 / 用量 */
   const [tab, setTab] = useState<"settings" | "client" | "usage">("usage");
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
+  const [modelFilter, setModelFilter] = useState("all");
   const [importModel, setImportModel] = useState("");
   const [saved, setSaved] = useState<{ edition: typeof edition; endpoint: ProxyEndpoint } | null>(null);
   const savedEndpoint = saved?.edition === edition ? saved.endpoint : null;
@@ -814,6 +817,22 @@ export default function ApiProxyPage({
   }
   const catalog = models?.editions.find(group => group.edition === edition);
   const modelMetaById = catalog?.modelsMeta ?? {};
+  const routingDirty = JSON.stringify(ep?.model_routing) !== JSON.stringify(savedEndpoint?.model_routing);
+  const search = modelSearch.trim().toLowerCase();
+  const filteredModels = (catalog?.models ?? []).filter(id => {
+    const meta = modelMetaById[id];
+    if (search && ![id, meta?.name, meta?.alias_of].some(value => value?.toLowerCase().includes(search))) return false;
+    switch (modelFilter) {
+      case "cloud": return !meta?.local && !meta?.virtual;
+      case "local": return meta?.local;
+      case "virtual": return meta?.virtual;
+      case "free": return meta?.free;
+      case "tools": return meta?.supports_tool_call;
+      case "images": return meta?.supports_images;
+      case "reasoning": return meta?.supports_reasoning;
+      default: return true;
+    }
+  });
   /** 冻结恢复时间：当天只显示 HH:mm，同年跨天补 MM-DD，跨年补完整日期。 */
   function formatResumeTime(ms: number) {
     const d = new Date(ms);
@@ -825,24 +844,8 @@ export default function ApiProxyPage({
     const sameDay = d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
     return sameDay ? clock : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
   }
-  /** 上游 credits == "x0.00" 的免费模型 ID；历史用量里还出现过旧名，一并兼容。 */
-  const freeModelIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const [id, meta] of Object.entries(catalog?.modelsMeta ?? {})) {
-      if (meta.free) set.add(id);
-      if (meta.alias_of) set.add(meta.alias_of);
-    }
-    // 未点「获取模型ID」时也能标出当前与历史零扣费模型（仅展示，不参与转发/计费）。
-    for (const id of [
-      "hy4flash-free", "hy4.1-flash", "hy4.1-flash-free", "hy4-flash-free",
-      "quick-answer", "wb-lite",
-    ]) {
-      set.add(id);
-    }
-    return set;
-  }, [catalog]);
   function isFreeModel(id: string) {
-    return freeModelIds.has(id);
+    return modelMetaById[id]?.free === true;
   }
   async function loadConfig() {
     const run = ++configEpoch.current, life = lifecycle.current;
@@ -891,6 +894,10 @@ export default function ApiProxyPage({
         throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
       const { expiry_priority: priority, ...draft } = cfg[edition];
+      const routing = draft.model_routing;
+      if (routing?.mode === "local" && !routing.ollama && !routing.lmstudio) {
+        throw new Error(t("纯本地模式请至少启用一项本机服务"));
+      }
       // 临期优先：老配置里可能没有这个字段；只有草稿本来就有才归一化写回，避免给旧配置硬塞默认字段。
       const expiryPriority = priority
         ? {
@@ -957,7 +964,11 @@ export default function ApiProxyPage({
       if (!current()) return;
       setModels(res);
       setModelsFailed(!!res.editions.find(group => group.edition === edition)?.error);
-      if (open) setModelsOpen(true);
+      if (open) {
+        setModelSearch("");
+        setModelFilter("all");
+        setModelsOpen(true);
+      }
     } catch (e) {
       if (!current()) return;
       setModels(null);
@@ -1143,6 +1154,16 @@ export default function ApiProxyPage({
                 endpoint={cfg[edition]}
                 status={epStatus}
                 onChange={patchEndpoint}
+              />
+              <ModelCenter
+                routing={cfg[edition].model_routing}
+                catalog={catalog}
+                busy={busy}
+                loading={loadingModels}
+                failed={modelsFailed}
+                dirty={routingDirty}
+                onChange={model_routing => patchEndpoint({ model_routing })}
+                onBrowse={() => void fetchModels()}
               />
 
               {/* 出网代理：反代请求上游时走它。留空 = 直连（且不跟随系统环境变量代理）。
@@ -1333,7 +1354,7 @@ export default function ApiProxyPage({
                         {g.items.length === 0 ? (
                           <div className="px-3 py-2 text-xs text-muted-foreground/70">
                             {g.byEdition
-                              ? t("账号库里没有这一档的号 —— 它那套模型也拉不到")
+                              ? t("当前版本没有云端账号。本机模型无需云端账号。")
                               : t("没有账号")}
                           </div>
                         ) : null}
@@ -1359,7 +1380,7 @@ export default function ApiProxyPage({
                     variant="outline"
                     size="sm"
                     onClick={() => void fetchModels()}
-                    disabled={busy || loadingModels}
+                    disabled={busy || loadingModels || routingDirty}
                     title={t("拉一次可用模型列表，客户端 model 字段照着填")}
                   >
                     {loadingModels ? (
@@ -1620,6 +1641,21 @@ export default function ApiProxyPage({
             </DialogDescription>
           </DialogHeader>
 
+          <div className="flex min-w-0 flex-wrap gap-2">
+            <Input className="min-w-0 flex-1 basis-36" value={modelSearch} disabled={busy}
+              aria-label={t("搜索模型")} placeholder={t("搜索模型")} onChange={event => setModelSearch(event.target.value)} />
+            <select className="h-9 max-w-full rounded-md border border-input bg-background px-2 text-sm"
+              aria-label={t("筛选模型")} value={modelFilter} onChange={event => setModelFilter(event.target.value)}>
+              <option value="all">{t("全部模型")}</option>
+              <option value="local">{t("本机模型")}</option>
+              <option value="cloud">{t("云端模型")}</option>
+              <option value="virtual">{t("虚拟入口")}</option>
+              <option value="free">{t("零价模型")}</option>
+              <option value="tools">{t("工具调用")}</option>
+              <option value="images">{t("图片理解")}</option>
+              <option value="reasoning">{t("推理能力")}</option>
+            </select>
+          </div>
           <div className="max-h-[52vh] min-w-0 overflow-y-auto">
             {catalog ? (
               <div className="overflow-hidden rounded-lg border border-border/60">
@@ -1627,15 +1663,22 @@ export default function ApiProxyPage({
                   <span className="truncate text-xs font-medium text-muted-foreground">
                     {catalog.source || t(label)}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">{t("{p0} 个模型", { p0: catalog.models.length })}</span>
+                  <span role="status" className="shrink-0 text-xs text-muted-foreground">{t("{p0} 个模型", { p0: filteredModels.length })}</span>
                 </div>
-                {catalog.models.length > 0 ? (
+                {filteredModels.length > 0 ? (
                   <div className="divide-y divide-border/40">
-                    {catalog.models.map((id) => (
+                    {filteredModels.map((id) => (
                       <div key={id} className="flex flex-wrap items-center justify-end gap-2 px-3 py-2">
-                        <span className="flex min-w-0 flex-1 basis-40 items-center gap-1.5">
+                        <span className="flex min-w-0 flex-1 basis-40 flex-wrap items-center gap-1.5">
                           <code className="min-w-0 break-all text-[13px]">{id}</code>
                           <CreditTag meta={catalog.modelsMeta?.[id]} fallbackFree={isFreeModel(id)} />
+                          <span className="basis-full break-all text-xs text-muted-foreground">{[
+                            modelMetaById[id]?.local ? t("本机模型") : modelMetaById[id]?.virtual ? t("虚拟入口") : t("云端模型"),
+                            modelMetaById[id]?.alias_of,
+                            modelMetaById[id]?.supports_tool_call && t("工具调用"),
+                            modelMetaById[id]?.supports_images && t("图片理解"),
+                            modelMetaById[id]?.supports_reasoning && t("推理能力"),
+                          ].filter(Boolean).join(" · ")}</span>
                         </span>
                         {desktopImport && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!savedEndpoint}
                           aria-label={t("导入 {model} 到 Agent", { model: id })}
@@ -1660,7 +1703,7 @@ export default function ApiProxyPage({
                   </div>
                 ) : (
                   <div className="px-3 py-2.5 text-xs leading-5 text-amber-600">
-                    {catalog.error ?? t("没拉到")}
+                    {catalog.error ?? t("没有匹配的模型")}
                   </div>
                 )}
                 {catalog.sourceUrl ? (
@@ -1682,11 +1725,11 @@ export default function ApiProxyPage({
             <Button
               variant="outline"
               size="sm"
-              disabled={!catalog?.models.length}
-              onClick={() => void copyText((catalog?.models ?? []).join("\n"), "__all__")}
+              disabled={!filteredModels.length}
+              onClick={() => void copyText(filteredModels.join("\n"), "__all__")}
             >
               {copied === "__all__" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-              {t("复制全部")}
+              {search || modelFilter !== "all" ? t("复制筛选结果") : t("复制全部")}
             </Button>
             <Button size="sm" onClick={() => setModelsOpen(false)}>
               {t("关闭")}

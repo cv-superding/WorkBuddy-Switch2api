@@ -40,6 +40,9 @@ use super::sse::SseDecoder;
 #[path = "proxy_config.rs"]
 mod proxy_config;
 
+mod local_inference;
+mod model_routing;
+
 const CONFIG_FILE: &str = "proxy.json";
 /// 国内版 **chat** 上游基址：官方桌面端 `product.json` 的 `endpoint` 与 5.8.3
 /// 真机抓包都是 `https://www.workbuddy.cn`。
@@ -968,6 +971,40 @@ pub struct Endpoint {
     /// 默认关闭；关闭、快照过期、截止日非法时一律回退匀速轮转。
     #[serde(default, skip_serializing_if = "ExpiryPriorityConfig::is_default")]
     pub expiry_priority: ExpiryPriorityConfig,
+    #[serde(default, skip_serializing_if = "ModelRouting::is_default")]
+    pub model_routing: ModelRouting,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    #[default]
+    Cloud,
+    Local,
+    Smart,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelRouting {
+    pub mode: RoutingMode,
+    pub free_only: bool,
+    pub ollama: bool,
+    pub lmstudio: bool,
+    pub local_model: String,
+    #[cfg(test)]
+    #[serde(skip)]
+    test_ollama_port: Option<u16>,
+}
+
+impl ModelRouting {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn has_local(&self) -> bool {
+        self.mode != RoutingMode::Cloud && (self.ollama || self.lmstudio)
+    }
 }
 
 /// 临期积分优先的配置（入口级）。
@@ -1023,6 +1060,7 @@ impl Default for Endpoint {
             aliases: HashMap::new(),
             min_credits: 0.0,
             expiry_priority: ExpiryPriorityConfig::default(),
+            model_routing: ModelRouting::default(),
         }
     }
 }
@@ -1309,6 +1347,7 @@ fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
         let ep = cfg.endpoint_mut(edition);
         ep.listen = proxy_config::normalize_listen(&ep.listen, default_listen_of(edition))?;
     }
+    local_inference::validate(&cfg)?;
     Ok(cfg)
 }
 
@@ -1362,7 +1401,7 @@ fn save_proxy_edition_config_at<R>(
         |cfg| {
             *cfg.endpoint_mut(edition) = endpoint;
             if let Some(upstream) = upstream_proxy { cfg.upstream_proxy = upstream; }
-            Ok(())
+            local_inference::validate(cfg)
         },
         |cfg| write_proxy_config_at(path, cfg),
         apply,
@@ -3596,7 +3635,7 @@ impl Endpoint {
             .collect();
         let revision = STATE.get_or_init(RandomState::new).hash_one((
             edition.key(), self.enabled, &self.listen, &self.api_key,
-            keys, aliases, &self.extra_models,
+            keys, aliases, &self.extra_models, &self.model_routing, &self.accounts,
         ));
         format!("{revision:016x}")
     }
@@ -4166,35 +4205,11 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
                 item["promotion_numeric"] = json!(promo.factor.is_some());
             }
         }
-        let is_free_credits = m
-            .credits
-            .as_deref()
-            .map(|s| {
-                let s = s.trim().trim_start_matches('x').trim_start_matches('X');
-                s == "0" || s == "0.0" || s == "0.00"
-            })
-            .unwrap_or(false);
-        if is_free_credits {
+        if model_routing::zero_price(m) {
             item["free"] = json!(true);
         }
     }
-    if is_known_free_model_id(id) {
-        item["free"] = json!(true);
-    }
     item
-}
-
-/// 历史上官方用量里出现过、但当前 `/v3/config` 目录未列出的零扣费模型 ID。
-/// 只用于给前端用量区补「免费」标，绝不影响转发、选号或计费口径。
-fn is_known_free_model_id(id: &str) -> bool {
-    matches!(
-        id.trim(),
-        "hy4-flash-free"
-            | "hy4.1-flash-free"
-            | "hy4flash-free"
-            | "quick-answer"
-            | "wb-lite"
-    )
 }
 
 async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -4202,22 +4217,10 @@ async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response
     if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
-    match fetch_edition_models(&st.cfg, st.edition).await {
+    match model_routing::catalog(&st.cfg, st.edition, false, None).await {
         Ok(catalog) => {
-            let mut all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
-            // 受限 key 只列它允许的模型（别名也按其解析后的真实 ID 判定）
             let key_entry = auth_key(&headers, &st.endpoint).flatten();
-            all.retain(|id| {
-                let real = resolve_model_alias(&st.endpoint.aliases, id);
-                model_allowed(key_entry, &real)
-            });
-            // 别名也列进目录：客户端下拉里能直接选到它写死的那个名字。
-            for alias in st.endpoint.aliases.keys() {
-                let alias = alias.trim();
-                if !alias.is_empty() && !all.iter().any(|x| x == alias) {
-                    all.push(alias.to_string());
-                }
-            }
+            let all = model_routing::visible_ids(&st.endpoint, &catalog, key_entry);
             let data: Vec<Value> = all
                 .iter()
                 .map(|id| model_list_item(id, st.edition, &catalog.meta, &st.endpoint.aliases))
@@ -4252,8 +4255,12 @@ fn merge_extra_models(mut upstream: Vec<String>, extra: &[String]) -> Vec<String
 
 /// 客户端模型别名 → 上游真实 ID。精确匹配（模型名大小写敏感），空目标视为没配。
 fn resolve_model_alias(aliases: &HashMap<String, String>, model: &str) -> String {
+    let model = model.trim();
+    if model_routing::reserved(model) {
+        return model.to_string();
+    }
     aliases
-        .get(model.trim())
+        .get(model)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(model)
@@ -4270,6 +4277,13 @@ fn model_list_item(
 ) -> Value {
     let target = resolve_model_alias(aliases, id);
     let mut item = model_json(id, edition, meta.get(&target));
+    if local_inference::is_local(&target) {
+        item["local"] = json!(true);
+        item["owned_by"] = json!("localhost");
+    } else if model_routing::is_virtual(&target) {
+        item["virtual"] = json!(true);
+        item["owned_by"] = json!("workbuddy-router");
+    }
     if target != id {
         item["alias_of"] = json!(target);
     }
@@ -4473,20 +4487,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
     // 两档并行拉，别串行等。「获取模型ID」是用户主动点的，绕过 15 分钟缓存真拉一次；
     // 但上游暂时挂了仍退回 24 小时内的缓存，免得按钮白点。
     let results = futures::future::join_all(
-        list.iter()
-            .map(|e| {
-                let cfg = cfg.clone();
-                async move {
-                    match fetch_edition_models_uncached(&cfg, *e).await {
-                        Ok(catalog) => {
-                            store_models_cache(*e, &catalog);
-                            Ok(catalog)
-                        }
-                        Err(err) => stale_models(*e).ok_or(err),
-                    }
-                }
-            })
-            .collect::<Vec<_>>(),
+        list.iter().map(|e| model_routing::catalog(&cfg, *e, true, None)),
     )
     .await;
 
@@ -4502,12 +4503,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
                 // 少了这一步，界面上「获取模型ID」显示的集合会和客户端实际拿到的不一致
                 // （上游那个列表不完整，见 `Endpoint::extra_models`）。
                 let endpoint_cfg = cfg.endpoint(*e);
-                let mut ids = merge_extra_models(catalog.ids, &endpoint_cfg.extra_models);
-                for alias in endpoint_cfg.aliases.keys() {
-                    if !alias.trim().is_empty() && !ids.iter().any(|x| x == alias) {
-                        ids.push(alias.trim().to_string());
-                    }
-                }
+                let ids = model_routing::visible_ids(endpoint_cfg, &catalog, None);
                 let mut meta = json!({});
                 for id in &ids {
                     meta[id.as_str()] = model_list_item(id, *e, &catalog.meta, &endpoint_cfg.aliases);
@@ -5461,18 +5457,20 @@ async fn chat_completions(
     // 🔴 别名必须先于版本防火墙 / 选号 / 出站改写：后续所有判断都认上游真实 ID。
     // 用法：客户端写 `gpt-4o`，入口配 `gpt-4o → deepseek-v4.1-flash`，
     // 到上游时就是真名；用量也记在真名上，便于按模型统计。
-    let mut model = incoming
+    let requested = incoming
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or("deepseek-v4-flash")
-        .to_string();
-    let resolved = resolve_model_alias(&st.endpoint.aliases, &model);
-    if resolved != model {
-        model = resolved;
-        if let Some(obj) = incoming.as_object_mut() {
-            obj.insert("model".into(), json!(&model));
-        }
+        .unwrap_or("deepseek-v4-flash");
+    let resolved = resolve_model_alias(&st.endpoint.aliases, requested);
+    let key = auth_key(&headers, &st.endpoint).flatten();
+    let (model, require_free) = match model_routing::select(&st.cfg, st.edition, key, &resolved, &incoming).await {
+        Ok(selection) => selection,
+        Err(error) => return model_routing::blocked(&error),
+    };
+    if local_inference::is_local(&model) {
+        return local_inference::chat(&st.endpoint.model_routing, &model, incoming).await;
     }
+    incoming["model"] = json!(&model);
 
     // 🔴 版本防火墙：本入口只服务一个版本。模型名能**唯一确定**属于另一版时，直接拦下并
     // 说清楚该连哪个端口 —— 放它过去只会拿错版本的号去打上游，换回来一句
@@ -5653,7 +5651,13 @@ async fn chat_completions(
         for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
         }
-        let r = match req.json(&upstream_body).send().await {
+        // 按本次请求的实际账号查价。重试、切换账号都必须重新验证。
+        let Some(result) = model_routing::send_chat(
+            req, &upstream_body, require_free, fetch_v3_catalog(&client, &acc),
+        ).await else {
+            return model_routing::blocked("无法确认当前账号的模型价格为零，已停止发送");
+        };
+        let r = match result {
             Ok(r) => r,
             Err(e) => {
                 // 🔴 连接层失败：**不冷却账号**（原因见 MAX_TRANSPORT_RETRY）。
@@ -6150,14 +6154,14 @@ async fn run_endpoint_until(
     pool: Arc<Pool>,
     cfg: Arc<ProxyConfig>,
     shutdown: tokio::sync::oneshot::Receiver<()>,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<SocketAddr, String>>,
 ) -> Result<(), String> {
     let addr: SocketAddr = endpoint
         .listen
         .parse()
         .map_err(|_| format!("监听地址无效: {}", endpoint.listen))?;
-    // 这一版一个号都没有就别起了 —— 起来了也只会每次请求都 503。
-    if !pool.has_edition(edition) {
+    // 本机推理独立于云端账号池，允许在空账号库上启动。
+    if !endpoint.model_routing.has_local() && !pool.has_edition(edition) {
         let msg = format!(
             "没有可用的{}账号：账号库为空、都需重新登录，或不在参与名单里",
             edition.label()
@@ -6179,11 +6183,12 @@ async fn run_endpoint_until(
             return Err(msg);
         }
     };
+    let addr = listener.local_addr().map_err(|error| error.to_string())?;
     println!(
         "[反代] {} 已启动 http://{addr}  (POST /v1/chat/completions)",
         edition.label()
     );
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(addr));
     axum::serve(listener, router(st))
         .with_graceful_shutdown(async {
             let _ = shutdown.await;
@@ -6200,7 +6205,7 @@ pub async fn run_proxy_server(cfg: ProxyConfig) -> Result<(), String> {
     let endpoint = cfg.endpoint(edition).clone();
     let pool = Arc::new(Pool::new(eligible_accounts(&cfg)));
     let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (ready_tx, _ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
     run_endpoint_until(edition, endpoint, pool, Arc::new(cfg), shutdown_rx, ready_tx).await
 }
 
@@ -6359,7 +6364,7 @@ fn start_endpoint(
         .map_err(|_| format!("监听地址无效: {}", endpoint.listen))?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let listen = endpoint.listen.clone();
     let import_revision = endpoint.import_revision(edition);
     let runtime_pool = Arc::clone(&pool);
@@ -6389,7 +6394,7 @@ fn start_endpoint(
         .map_err(|e| format!("无法启动反代线程: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => {
+        Ok(Ok(_)) => {
             if let Ok(mut m) = runtimes().lock() {
                 m.insert(
                     edition,
@@ -8846,7 +8851,7 @@ mod tests {
         assert!(rich.get("free").is_none());
     }
 
-    /// 免费标只来自上游 credits == "x0.00" 与已知零扣费历史 ID；收费模型不误标。
+    /// 仅目录明确零价时显示免费，历史模型名不代表当前价格。
     #[test]
     fn model_json_marks_free_models_without_changing_existing_fields() {
         let free_meta = model_entry_meta(&json!({
@@ -8867,9 +8872,9 @@ mod tests {
         assert_eq!(paid["credits"], "x0.03");
         assert!(paid.get("free").is_none());
 
-        // 历史零扣费 ID 即使目录没给 credits，也只补 free 标记，不伪造 credits。
         let legacy = model_json("hy4-flash-free", Edition::Domestic, None);
-        assert_eq!(legacy["free"], true);
+        assert!(legacy.get("free").is_none());
+        assert!(model_json("wb-lite", Edition::Domestic, Some(&paid_meta)).get("free").is_none());
         assert!(legacy.get("credits").is_none());
     }
 

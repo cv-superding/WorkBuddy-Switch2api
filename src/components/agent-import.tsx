@@ -53,10 +53,11 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
   const [pending, setPending] = useState(false);
   const writing = useRef(false);
   const desktop = api.isDesktop() && !api.isDemoMode();
-  const models = Array.from(new Set([
+  // A routed catalog already includes the allowed aliases and extra models.
+  // Reconstructing it locally could reintroduce paid or cloud-only entries.
+  const models = endpoint.model_routing ? (catalog?.models ?? []) : Array.from(new Set([
     ...(catalog?.models ?? []),
-    ...(endpoint.extra_models ?? []),
-    ...Object.keys(endpoint.aliases ?? {}),
+    ...(endpoint.extra_models ?? []), ...Object.keys(endpoint.aliases ?? {}),
   ]));
   const model = selected || models[0] || "";
   const validModel = models.includes(model);

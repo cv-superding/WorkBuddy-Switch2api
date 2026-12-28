@@ -75,6 +75,7 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
         if (id === "@/lib/i18n") return "\0proxy:i18n";
         if (id === "@/lib/utils") return "\0proxy:utils";
         if (id === "@/components/agent-import") return source + "/components/agent-import.tsx";
+        if (id === "@/components/model-center") return source + "/components/model-center.tsx";
         if (id.startsWith("@/components/ui/")) return "\0proxy:ui";
         if (id === "lucide-react") return "\0proxy:icons";
         if (id === "sonner") return "\0proxy:toast";

@@ -242,7 +242,16 @@ export interface ProxyApiKey {
 
 /** OpenAI 兼容反代的配置。 */
 /** 一个版本的接入点：开关、监听地址、API Key、账号名单**全部独立**。 */
+export interface ModelRouting {
+  mode: "cloud" | "local" | "smart";
+  free_only: boolean;
+  ollama: boolean;
+  lmstudio: boolean;
+  local_model: string;
+}
+
 export interface ProxyEndpoint {
+  model_routing?: ModelRouting;
   /** Desktop-only change detector for model imports. */
   importRevision?: string;
   enabled: boolean;
@@ -405,6 +414,8 @@ export interface ProxyStatus {
 /** 「获取模型ID」的结果：客户端 model 字段该填什么。 */
 /** 一档（国内版 / 国际版）的模型列表。两版的模型不一样，所以分开看。 */
 export interface ProxyModelMeta {
+  local?: boolean;
+  virtual?: boolean;
   id?: string;
   name?: string;
   alias_of?: string;

@@ -81,6 +81,36 @@ test("dirty endpoint blocks import until save, clears stale key choice and sends
   assert.equal(requests(f).at(-1).keyIndex, null);
 });
 
+test("saving local-only routing supersedes in-flight cloud results and filters legacy extras", async t => {
+  const old = deferred();
+  let reads = 0;
+  const local = { edition: "domestic", models: ["ollama/mini", "workbuddy-local"],
+    modelsMeta: { "ollama/mini": { local: true }, "workbuddy-local": { virtual: true } } };
+  const f = await page(t, {
+    getAccounts: async () => ({ accounts: [] }),
+    getProxyModels: async () => ++reads === 1 ? old.promise : { editions: [local], models: local.models },
+  });
+  all(f.tree, n => n.type === "button" && text(n) === "纯本地")[0].props.onClick();
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  f.render();
+  assert.equal(calls(f, "saveProxyEditionConfig").length, 0);
+  all(f.tree, n => n.type === "Switch" && n.props["aria-label"]?.includes("Ollama"))[0].props.onCheckedChange(true);
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  const [edition, snapshot] = calls(f, "saveProxyEditionConfig")[0].args;
+  assert.equal(edition, "domestic");
+  assert.equal(snapshot.model_routing.mode, "local");
+  assert.equal(snapshot.model_routing.ollama, true);
+  old.resolve(catalog);
+  await refresh(f);
+  assert.deepEqual(all(select(f, "模型 ID"), n => n.type === "option").map(text), local.models);
+  await write(f);
+  assert.equal(requests(f)[0].model, "ollama/mini");
+  assert.equal(requests(f)[0].revision, "domestic-r2");
+});
+
 test("immediate import uses the listener address normalized by the backend", async t => {
   const listen = "[::1]:7863";
   const f = await page(t, {
