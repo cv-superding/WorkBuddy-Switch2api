@@ -12,7 +12,7 @@ use tauri::Emitter;
 use wb_switch_core::modules::{
     account, auth_file, cache_move, checkin, client_ctl, codebuddy_cli, codebuddy_cn_ide,
     credit_usage, credits,
-    edition::{edition_of, parse_lenient, Edition}, export_import, oauth,
+    edition::{edition_of, parse_lenient, Edition}, expiry_priority, export_import, oauth,
     process, proxy, rate_limit, refresh, rotate, session, switch, token_stats, transfer, travel,
     update, update_guard,
 };
@@ -784,6 +784,17 @@ pub fn get_proxy_status() -> Value {
         .iter()
         .map(|&e| {
             let ep = cfg.endpoint(e);
+            let frozen: std::collections::BTreeMap<String, Vec<Value>> = account::load_accounts()
+                .into_iter()
+                .filter_map(|a| {
+                    let uid = a.get("uid").and_then(Value::as_str)?;
+                    let list: Vec<Value> = proxy::frozen_models_for(e, uid)
+                        .into_iter()
+                        .map(|(model, ms)| json!({ "model": model, "remainingMs": ms }))
+                        .collect();
+                    (!list.is_empty()).then_some((uid.to_string(), list))
+                })
+                .collect();
             json!({
                 "edition": e.key(),
                 "label": e.label(),
@@ -793,6 +804,8 @@ pub fn get_proxy_status() -> Value {
                 // 该入口自己的账号数（0 = 该版本的全部账号都参与）
                 "accountCount": ep.accounts.len(),
                 "running": proxy::is_running(e),
+                // 内存态模型冻结：uid -> [{ model, remainingMs }]，重启即清空
+                "frozenModels": frozen,
             })
         })
         .collect();
@@ -845,6 +858,41 @@ pub async fn get_proxy_models(edition: Option<String>) -> Result<Value, String> 
     // 不传 edition = 国内版 + 国际版各拉一次再分档返回；
     // 传 "domestic" / "international" 只拉那一档。两版模型列表不一样，必须分开看。
     proxy::fetch_models(edition).await
+}
+
+/// 临期积分扫描：对指定版本入口当前参与反代的账号执行一次「到期查询」，
+/// 按「到期日（Asia/Shanghai 自然日）升序 → 桶内临期总量降序」排出临期榜并落盘快照。
+///
+/// 复用与「到期查询」完全相同的 `get_credit_expiry` 链路，不新增刷新路径。
+#[tauri::command]
+pub async fn scan_proxy_expiry_priority(edition: Option<String>, deadline: String) -> Result<Value, String> {
+    let edition = parse_edition(edition.as_deref());
+    let deadline = deadline.trim().to_string();
+    if expiry_priority::deadline_end_ms(&deadline).is_none() {
+        return Err("截止日格式应为 YYYY-MM-DD".to_string());
+    }
+    let result = expiry_priority::scan_for_edition(edition, &deadline).await;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+/// 只读预览账号列表的「反代在用」与「下一个优选」两个标，不触发扫描或 token 刷新。
+#[tauri::command]
+pub fn get_proxy_expiry_priority_preview(edition: Option<String>) -> Result<Value, String> {
+    let edition = parse_edition(edition.as_deref());
+    serde_json::to_value(proxy::selection_preview(edition)).map_err(|e| e.to_string())
+}
+
+/// 只读读取已落盘的临期优先快照（供弹窗打开时展示上次扫描结果），不触发扫描或 token 刷新。
+#[tauri::command]
+pub fn get_proxy_expiry_priority_snapshot(
+    edition: Option<String>,
+    deadline: String,
+) -> Result<Option<Value>, String> {
+    let edition = parse_edition(edition.as_deref());
+    let snapshot = expiry_priority::load_snapshot(edition.key(), deadline.trim());
+    snapshot
+        .map(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------

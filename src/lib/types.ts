@@ -268,6 +268,94 @@ export interface ProxyEndpoint {
   aliases?: Record<string, string>;
   /** 积分保护阈值：账号剩余积分 ≤ 该值时不派发（0 = 关闭）。余额取本地观察快照。 */
   min_credits?: number;
+  /**
+   * 临期积分优先：打开后，首次分配的轮转顺序改为「最先到期的桶 → 桶内临期总量降序」。
+   * 只改轮转兜底，不动会话粘性、健康过滤与积分保护；快照缺失/过期时回退匀速轮转。
+   */
+  expiry_priority?: ProxyExpiryPriorityConfig;
+}
+
+/** 临期积分优先配置（随反代入口一起保存）。 */
+export interface ProxyExpiryPriorityConfig {
+  /** 是否开启临期优先。默认 false。 */
+  enabled: boolean;
+  /** 截止日 `YYYY-MM-DD`（按 Asia/Shanghai 自然日结束时刻计）。 */
+  deadline: string;
+  /** 当前在用账号临期余量 ≤ 该值时自动全量重扫（默认 50）。 */
+  low_credit_threshold?: number;
+}
+
+/** 一个临期积分资源包（仅用于临期榜展示）。 */
+export interface ExpiryPriorityPackage {
+  name: string;
+  remaining: number;
+  expire_at: number;
+}
+
+/** 某个账号的临期摘要：按到期日（Asia/Shanghai 自然日）分桶，桶内再按总量排序。 */
+export interface ExpiryPriorityBucket {
+  /** 该桶对应的自然日 0 点（毫秒时间戳）。 */
+  day: number;
+  /** 该桶内最早到期的时刻（毫秒时间戳）。 */
+  earliest_expire_at: number;
+  /** 该桶内临期资源包的剩余总量。 */
+  total: number;
+  packages: ExpiryPriorityPackage[];
+}
+
+/** 临期榜里的一行账号。 */
+export interface ExpiryPriorityAccountRank {
+  account_id: string;
+  account_name: string;
+  buckets: ExpiryPriorityBucket[];
+  total_expiring: number;
+  earliest_expire_at: number | null;
+}
+
+/** 临期积分扫描结果（同时作为排行榜数据）。 */
+export interface ExpiryPriorityScanResult {
+  ok: boolean;
+  /** 扫描完成时刻（毫秒时间戳）。 */
+  scanned_at: number;
+  deadline: string;
+  /** 快照键：`版本:截止日`，只有键匹配的快照才会被选号使用。 */
+  key: string;
+  accounts: ExpiryPriorityAccountRank[];
+}
+
+/** 正在使用中的「账号 × 模型」对（最近窗口内成功请求过）。 */
+export interface ExpiryPriorityActiveModel {
+  uid: string;
+  model: string;
+  /** 最近一次成功请求的时间戳（毫秒）。 */
+  ts: number;
+}
+
+/** 账号的模型冻结状态（内存态，重启清零）。 */
+export interface ExpiryPriorityFrozenModel {
+  model: string;
+  remainingMs: number;
+  /** 预计恢复时刻（毫秒时间戳）。 */
+  resumeAtMs: number;
+}
+
+/** 只读预览：反代页参与轮转账号池显示「账号 · 在用模型」「冻结 · 恢复时间」「下一个优选」。 */
+export interface ExpiryPriorityPreview {
+  ok: boolean;
+  edition: string;
+  enabled: boolean;
+  deadline: string;
+  /** 最近在用的账号 uid（= active[0].uid，兼容旧字段）。 */
+  current_uid: string | null;
+  /** 临期优先快照有效时，排除所有在用账号后的下一个优选 uid。 */
+  next_uid: string | null;
+  order: string[];
+  /** 「在用」判定窗口（毫秒）。 */
+  active_window_ms?: number;
+  /** 最近窗口内成功请求过的「账号 × 模型」，按最近时间倒序。 */
+  active?: ExpiryPriorityActiveModel[];
+  /** uid -> 被冻结的模型及恢复时间。 */
+  frozen?: Record<string, ExpiryPriorityFrozenModel[]>;
 }
 
 /** 反代配置：国内版与国际版各一个独立入口，互不影响。 */
@@ -297,6 +385,8 @@ export interface ProxyEndpointStatus {
   accountCount: number;
   /** 是否正在监听该端口。 */
   running: boolean;
+  /** 内存态模型冻结：uid -> [{ model, remainingMs }]，重启即清空。 */
+  frozenModels?: Record<string, Array<{ model: string; remainingMs: number }>>;
 }
 
 export interface ProxyStatus {

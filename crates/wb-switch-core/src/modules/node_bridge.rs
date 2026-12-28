@@ -68,6 +68,18 @@ pub async fn ensure() -> Option<BridgeInfo> {
     }
 }
 
+/// 仅测试用：把已启动的网络桥停掉并清空缓存，之后 `ensure()` 必须重新拉起。
+///
+/// 测试并行跑时会改 `WB_SWITCH_DISABLE_NODE_BRIDGE` 这类进程级环境变量；
+/// 如果不在用例边界清掉缓存，上一个用例留下的桥会被下一个用例直接复用，
+/// 结果「设了禁用变量却还是走了桥」。生产代码不调用它。
+pub async fn reset_for_test() {
+    let mut guard = BRIDGE.lock().await;
+    if let Some(mut bridge) = guard.take() {
+        let _ = bridge.child.kill().await;
+    }
+}
+
 async fn spawn() -> Result<Bridge, String> {
     use tokio::io::AsyncWriteExt;
 

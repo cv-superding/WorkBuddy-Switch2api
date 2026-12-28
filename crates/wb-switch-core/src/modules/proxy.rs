@@ -7,7 +7,7 @@
 //! - 账号选择：健康账号轮转，失败的号冷却一段时间后自动回到池子。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -964,6 +964,45 @@ pub struct Endpoint {
     /// 余额取「积分统计」的本地观察快照（`credit_usage_snapshots.json`），不实时查上游。
     #[serde(default)]
     pub min_credits: f64,
+    /// 临期积分优先：打开后，首次分配的轮转顺序改为「最先到期的桶 → 桶内临期总量降序」。
+    /// 默认关闭；关闭、快照过期、截止日非法时一律回退匀速轮转。
+    #[serde(default)]
+    pub expiry_priority: ExpiryPriorityConfig,
+}
+
+/// 临期积分优先的配置（入口级）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExpiryPriorityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 截止日 `YYYY-MM-DD`（按 Asia/Shanghai 自然日）。空 = 未设置。
+    #[serde(default)]
+    pub deadline: String,
+    /// 当前反代在用账号的临期包剩余总量 ≤ 该值时，后台自动全量重扫临期榜；
+    /// 同时作为扫描时剔除低余量临期包的阈值（≤ 0 表示不启用）。
+    #[serde(
+        default = "default_low_credit_threshold",
+        skip_serializing_if = "is_default_low_credit_threshold"
+    )]
+    pub low_credit_threshold: f64,
+}
+
+fn default_low_credit_threshold() -> f64 {
+    crate::modules::expiry_priority::DEFAULT_LOW_CREDIT_THRESHOLD
+}
+
+fn is_default_low_credit_threshold(value: &f64) -> bool {
+    (*value - default_low_credit_threshold()).abs() < f64::EPSILON
+}
+
+impl Default for ExpiryPriorityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deadline: String::new(),
+            low_credit_threshold: default_low_credit_threshold(),
+        }
+    }
 }
 
 impl Default for Endpoint {
@@ -977,6 +1016,7 @@ impl Default for Endpoint {
             extra_models: Vec::new(),
             aliases: HashMap::new(),
             min_credits: 0.0,
+            expiry_priority: ExpiryPriorityConfig::default(),
         }
     }
 }
@@ -1437,6 +1477,272 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// 取当前生效的临期优先顺序（uid 列表）。`None` = 关闭或快照不可用，回退匀速轮转。
+///
+/// 只读 `proxy.json` 的当前配置，避免把配置塞进池子里 —— 保存配置本来就会重建池子。
+/// 每次选号都要读一次小文件；文件不存在 / 关闭 / 失败都返回 `None`，不影响正常路径。
+fn priority_order_for(want: Option<Edition>) -> Option<Vec<String>> {
+    let edition = want?;
+    let cfg = load_proxy_config();
+    let ep = cfg.endpoint(edition);
+    if !ep.expiry_priority.enabled || ep.expiry_priority.deadline.trim().is_empty() {
+        return None;
+    }
+    let mut state = crate::modules::expiry_priority::load_state_for(edition.key())?;
+    normalize_snapshot_uids(&mut state);
+    let key = crate::modules::expiry_priority::cache_key(edition.key(), &ep.expiry_priority.deadline);
+    crate::modules::expiry_priority::priority_order(&state, &key, now_ms_i64())
+}
+
+/// 兼容早期快照：旧版曾把 `accounts.json` 的本地 `id` 误当作 `account_id` 落盘，
+/// 而选号池槽位用的是上游 `uid`，两边对不上会让临期顺序静默失效。
+/// 按账号库做一次 `id -> uid` 归一，已有旧快照无需重扫即可生效。
+fn normalize_snapshot_uids(state: &mut crate::modules::expiry_priority::ExpiryPriorityState) {
+    let accounts = crate::modules::account::load_accounts();
+    let mut id_to_uid = std::collections::HashMap::new();
+    let mut known_uids = std::collections::HashSet::new();
+    for acc in &accounts {
+        if let Some(uid) = acc
+            .get("uid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            known_uids.insert(uid.to_string());
+            if let Some(id) = acc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                id_to_uid.insert(id.to_string(), uid.to_string());
+            }
+        }
+    }
+    for rank in &mut state.accounts {
+        if !known_uids.contains(&rank.account_id) {
+            if let Some(uid) = id_to_uid.get(&rank.account_id) {
+                rank.account_id = uid.clone();
+            }
+        }
+    }
+}
+
+/// 「反代在用」的判定窗口：最近 90 秒内有成功请求的「账号 × 模型」对视为在用。
+/// 并发时同一入口可能有多个账号、多个模型同时服务，所以返回的是列表而非单个 uid。
+const ACTIVE_WINDOW_MS: i64 = 90_000;
+
+/// 内存态的「账号 × 模型最近成功时间」表。
+///
+/// 为什么不只看 `proxy-usage.json` 的 `recent`：那份列表只保留最近 100 条
+/// （`USAGE_RECENT_MAX`），高并发时 90 秒内的记录可能被挤出去，导致在用账号漏标
+/// 甚至被误当成空闲账号当成「下一个优选」。这里每次成功请求顺手记一笔，
+/// key = (存储目录, 版本, uid, 模型)，只在进程内有效（重启后的 90 秒窗口由 `recent` 兜底）。
+fn recent_success_table() -> &'static Mutex<HashMap<(String, String, String, String), i64>> {
+    static T: OnceLock<Mutex<HashMap<(String, String, String, String), i64>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_recent_success(edition: Edition, uid: &str, model: &str, ts: i64) {
+    let home = home_dir().to_string_lossy().to_string();
+    let key = (
+        home.clone(),
+        edition.key().to_string(),
+        uid.to_string(),
+        model.to_string(),
+    );
+    if let Ok(mut table) = recent_success_table().lock() {
+        // 顺手清理该存储目录下已经过窗的旧条目，避免表无限增长。
+        table.retain(|k, v| k.0 != home || ts.saturating_sub(*v) <= ACTIVE_WINDOW_MS);
+        table.insert(key, ts);
+    }
+}
+
+/// 账号列表的「在用模型 / 冻结恢复 / 下一个优选」只读预览。
+///
+/// 只读配置、用量记录和临期榜快照，**不触发扫描、不刷新 token**。
+/// - `active`：最近 90 秒内成功请求过的「账号 × 模型」（按最近时间倒序、去重）；
+/// - `current_uid`：`active` 里最近使用的 uid（兼容旧字段）；
+/// - `next_uid`：临期优先生效且快照有效时，按快照顺序排除所有在用账号后的第一个账号；
+/// - `frozen`：内存态模型冻结（uid -> 模型 + 剩余时间 + 预计恢复时刻），重启即清空。
+pub fn selection_preview(edition: Edition) -> Value {
+    let cfg = load_proxy_config();
+    let ep = cfg.endpoint(edition);
+    let accounts = proxy_accounts_for(edition);
+    let pool_uids: Vec<String> = accounts
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let now = now_ms();
+    let usage = load_usage_for(edition);
+    let recent = usage["recent"].as_array();
+    let mut active_items: Vec<(i64, String, String)> = recent
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return None;
+                    }
+                    let ts = r.get("ts").and_then(Value::as_i64)?;
+                    if ts > now + 5_000 || now - ts > ACTIVE_WINDOW_MS {
+                        return None;
+                    }
+                    let uid = r.get("uid").and_then(Value::as_str)?.to_string();
+                    if !pool_uids.iter().any(|u| u == &uid) {
+                        return None;
+                    }
+                    let model = r
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    Some((ts, uid, model))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 合并内存表中的成功记录：即使高并发把该条挤出了 recent 的 100 条上限，也不会漏标。
+    let home = home_dir().to_string_lossy().to_string();
+    let ed_key = edition.key().to_string();
+    if let Ok(table) = recent_success_table().lock() {
+        for ((h, e, uid, model), ts) in table.iter() {
+            if *h != home || *e != ed_key {
+                continue;
+            }
+            if *ts > now + 5_000 || now - *ts > ACTIVE_WINDOW_MS {
+                continue;
+            }
+            if !pool_uids.iter().any(|u| u == uid) {
+                continue;
+            }
+            active_items.push((*ts, uid.clone(), model.clone()));
+        }
+    }
+    active_items.sort_by(|a, b| b.0.cmp(&a.0));
+    // 同一「账号 × 模型」只保留最近一条；同一模型被不同账号并发使用时各自保留。
+    let mut seen: Vec<(String, String)> = Vec::new();
+    active_items.retain(|(_, uid, model)| {
+        let key = (uid.clone(), model.clone());
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    let active: Vec<Value> = active_items
+        .iter()
+        .map(|(ts, uid, model)| json!({ "uid": uid, "model": model, "ts": ts }))
+        .collect();
+    let active_uids: Vec<&str> = active
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str))
+        .collect();
+    let last_ok = recent.and_then(|arr| {
+        arr.iter().find(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+    });
+    let current_uid = active_uids
+        .first()
+        .map(|s| s.to_string())
+        .or_else(|| {
+            last_ok
+                .or_else(|| recent.and_then(|arr| arr.first()))
+                .and_then(|r| r.get("uid").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .filter(|uid| pool_uids.contains(uid));
+    let priority = priority_order_for(Some(edition));
+    let slots: Vec<(String, Edition)> = pool_uids
+        .iter()
+        .map(|uid| (uid.clone(), edition))
+        .collect();
+    let order: Vec<String> = attempt_order(&slots, priority.as_deref(), 0)
+        .into_iter()
+        .map(|i| pool_uids[i].clone())
+        .collect();
+    let next_uid = priority.and_then(|_| {
+        order
+            .iter()
+            .find(|uid| !active_uids.contains(&uid.as_str()))
+            .cloned()
+    });
+    let mut frozen = serde_json::Map::new();
+    for uid in &pool_uids {
+        let list: Vec<Value> = frozen_models_for(edition, uid)
+            .into_iter()
+            .map(|(model, ms)| {
+                json!({
+                    "model": model,
+                    "remainingMs": ms,
+                    "resumeAtMs": now + ms,
+                })
+            })
+            .collect();
+        if !list.is_empty() {
+            frozen.insert(uid.clone(), Value::Array(list));
+        }
+    }
+    json!({
+        "ok": true,
+        "edition": edition.key(),
+        "enabled": ep.expiry_priority.enabled,
+        "deadline": ep.expiry_priority.deadline,
+        "current_uid": current_uid,
+        "next_uid": next_uid,
+        "order": order,
+        "active_window_ms": ACTIVE_WINDOW_MS,
+        "active": active,
+        "frozen": frozen,
+    })
+}
+
+/// 根据临期优先顺序排出本轮尝试槽位的顺序（纯函数，便于单测）。
+///
+/// - `priority` 为 `None`：按 `cursor` 做原来的匀速轮转；
+/// - `priority` 为 `Some(order)`：先按 `order` 里出现的账号（uid 精确匹配，
+///   `slots` 按下标对应的池内槽位），再把没出现在 `order` 里的槽位按原轮转顺序
+///   补在后面兜底（扫描后新加的账号、该版本无临期包的账号）。
+fn attempt_order(
+    slots: &[(String, Edition)],
+    priority: Option<&[String]>,
+    cursor: usize,
+) -> Vec<usize> {
+    let count = slots.len();
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    if let Some(priority) = priority {
+        for uid in priority {
+            for (index, (slot_uid, _)) in slots.iter().enumerate() {
+                if slot_uid == uid && !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+        for step in 0..count {
+            let index = (cursor + step) % count;
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+        return order;
+    }
+    order.extend((0..count).map(|step| (cursor + step) % count));
+    order
+}
+
+/// 粘性表键：`edition:session[:model]`。带 model 让不同模型各自绑定账号，
+/// 同一模型仍保持 30 分钟会话粘性，避免单模型跨号跳。
+fn sticky_key_of(edition: &str, session: &str, model: Option<&str>) -> String {
+    match model {
+        Some(m) if !m.is_empty() => format!("{edition}:{session}:{m}"),
+        _ => format!("{edition}:{session}"),
+    }
+}
+
+fn sticky_suffix_of(session: &str, model: Option<&str>) -> String {
+    match model {
+        Some(m) if !m.is_empty() => format!(":{session}:{m}"),
+        _ => format!(":{session}"),
+    }
+}
+
 struct Pool {
     leases: Vec<std::sync::Mutex<AccountLease>>,
     cursor: AtomicUsize,
@@ -1515,10 +1821,10 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
     ) -> Option<LeaseGuard> {
-        self.pick_excluding(want, model, session, floor, None)
+        self.pick_excluding(want, model, session, floor, None, false)
     }
 
-    /// 同 [`Pool::pick`]，但可排除一个 uid。
+    /// 同 [`Pool::pick`]，但可排除一个 uid；`free_model` 为 true 时绕过临期优先与积分下限。
     ///
     /// 反代用它避开 WorkBuddy 客户端当前登录的号：同一个 token family 同时被
     /// 客户端和反代使用，任何一边刷新都会让另一边的 refresh token 变成旧值，
@@ -1530,9 +1836,11 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
         exclude_uid: Option<&str>,
+        free_model: bool,
     ) -> Option<LeaseGuard> {
-        // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
-        let balances = if floor > 0.0 {
+        // 积分保护：只有开了阈值且不是免费模型时才去读余额表（按文件 mtime 缓存，读一次很快）。
+        // 免费模型不消耗临期积分，只需关注每日用量是否限流。
+        let balances = if !free_model && floor > 0.0 {
             Some(crate::modules::credit_usage::remaining_by_account())
         } else {
             None
@@ -1546,8 +1854,10 @@ impl Pool {
         }
 
         // ① 粘性：该会话已绑定的号若仍健康，直接续期使用。
+        // 粘性键带 model：同一会话的两个模型互不截胡，各自按临期榜/健康状态选号；
+        // 同一模型仍粘 30 分钟，避免单模型在多个号之间跳。
         if let Some(key) = session {
-            let sticky_lookup = want.map(|edition| format!("{}:{key}", edition.key()));
+            let sticky_lookup = want.map(|edition| sticky_key_of(edition.key(), key, model));
             let bound = self
                 .sticky
                 .lock()
@@ -1556,7 +1866,7 @@ impl Pool {
                     if let Some(sticky_key) = &sticky_lookup {
                         m.get(sticky_key).cloned()
                     } else {
-                        let suffix = format!(":{key}");
+                        let suffix = sticky_suffix_of(key, model);
                         m.iter()
                             .find(|(sticky_key, _)| sticky_key.ends_with(&suffix))
                             .map(|(_, bound)| bound.clone())
@@ -1578,7 +1888,7 @@ impl Pool {
                     {
                         if let Ok(mut m) = self.sticky.lock() {
                             m.insert(
-                                format!("{}:{key}", edition.key()),
+                                sticky_key_of(edition.key(), key, model),
                                 (uid.clone(), Instant::now() + STICKY_TTL),
                             );
                         }
@@ -1594,7 +1904,7 @@ impl Pool {
                     if let Some(sticky_key) = &sticky_lookup {
                         m.remove(sticky_key);
                     } else {
-                        let suffix = format!(":{key}");
+                        let suffix = sticky_suffix_of(key, model);
                         m.retain(|sticky_key, _| !sticky_key.ends_with(&suffix));
                     }
                 }
@@ -1602,9 +1912,29 @@ impl Pool {
         }
 
         // ② 健康过滤 + 轮转
+        //
+        // 临期优先：当 `expiry_priority.enabled` 且快照有效时，先按临期快照给出的
+        // 顺序尝试（最先到期桶 → 桶内临期总量降序）；其余健康判断、并发上限、
+        // 积分保护与排除名单都照旧。快照缺失/过期/键不匹配时回退原来的匀速轮转。
+        // 免费模型不受临期优先约束：全池轮转，把每个账号的每日免费额度都用起来。
+        // 其余健康判断、并发上限与排除名单照旧。
+        let priority = if free_model {
+            None
+        } else {
+            priority_order_for(want)
+        };
         let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-        for i in 0..self.leases.len() {
-            let idx = (start + i) % self.leases.len();
+        let slots: Vec<(String, Edition)> = self
+            .leases
+            .iter()
+            .map(|slot| {
+                slot.lock()
+                    .map(|lease| (lease.uid.clone(), lease.edition))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let try_order = attempt_order(&slots, priority.as_deref(), start);
+        for idx in try_order {
             let (uid, edition) = {
                 let Ok(lease) = self.leases[idx].lock() else {
                     continue;
@@ -1626,8 +1956,8 @@ impl Pool {
             }
             if let Some(key) = session {
                 let sticky_key = match want {
-                    Some(wanted) => format!("{}:{key}", wanted.key()),
-                    None => key.to_string(),
+                    Some(wanted) => sticky_key_of(wanted.key(), key, model),
+                    None => sticky_suffix_of(key, model).trim_start_matches(':').to_string(),
                 };
                 if let Ok(mut m) = self.sticky.lock() {
                     m.insert(sticky_key, (uid.clone(), Instant::now() + STICKY_TTL));
@@ -1752,6 +2082,17 @@ impl Pool {
         })
     }
 
+    fn edition_len(&self, edition: Edition) -> usize {
+        self.leases
+            .iter()
+            .filter(|slot| {
+                slot.lock()
+                    .map(|l| l.edition == edition)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
     fn mark_failed(&self, uid: &str, edition: Edition) {
         for slot in &self.leases {
             let Ok(mut lease) = slot.lock() else { continue };
@@ -1812,6 +2153,28 @@ impl Pool {
                 lease.model_cooldowns.insert(model.to_string(), until);
             }
         }
+    }
+
+    /// 该账号被冻结的模型及剩余冷却毫秒数（仅未过期项，供界面展示）。
+    fn model_cooldowns_for(&self, uid: &str, edition: Edition) -> Vec<(String, i64)> {
+        let now = Instant::now();
+        for slot in &self.leases {
+            let Ok(lease) = slot.lock() else { continue };
+            if lease.uid != uid || lease.edition != edition {
+                continue;
+            }
+            let mut out: Vec<(String, i64)> = lease
+                .model_cooldowns
+                .iter()
+                .map(|(model, until)| {
+                    (model.clone(), until.saturating_duration_since(now).as_millis() as i64)
+                })
+                .filter(|(_, ms)| *ms > 0)
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            return out;
+        }
+        Vec::new()
     }
 
     /// 该账号剩余冷却毫秒数：短冷却与**所有模型**长冷却里最晚的那个。
@@ -1890,13 +2253,25 @@ async fn take_account(
     want: Option<Edition>,
     model: Option<&str>,
     session: Option<&str>,
+    free_model: bool,
 ) -> Option<(Value, LeaseGuard)> {
-    let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
+    let floor = if free_model {
+        0.0
+    } else {
+        want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0)
+    };
     // 让开 WorkBuddy 客户端当前登录的号：同一个 token family 被两边同时使用，
     // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
     // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
     let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
-    let mut guard = pool.pick_excluding(want, model, session, floor, active_uid.as_deref());
+    let mut guard = pool.pick_excluding(
+        want,
+        model,
+        session,
+        floor,
+        active_uid.as_deref(),
+        free_model,
+    );
     if guard.is_none() {
         if let Some(active) = active_uid.as_deref() {
             // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
@@ -1913,7 +2288,7 @@ async fn take_account(
                     "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
                      不会主动刷新它的 refresh token）"
                 );
-                guard = pool.pick_excluding(want, model, session, floor, None);
+                guard = pool.pick_excluding(want, model, session, floor, None, free_model);
             }
         }
     }
@@ -1965,7 +2340,22 @@ fn chat_endpoint(acc: &Value) -> &'static str {
     }
 }
 
+/// 仅测试用：把 chat 出站地址整体换成 `WB_SWITCH_TEST_CHAT_ENDPOINT`（本地 mock 上游）。
+/// 生产环境不设该变量，行为与原来完全一致；即使误设也只在 debug 构建（`cfg(debug_assertions)`）下生效，
+/// 发布构建会忽略它 —— 避免被环境变量把真实请求带到非官方主机。
+#[cfg(debug_assertions)]
+fn test_chat_endpoint_override() -> Option<String> {
+    std::env::var("WB_SWITCH_TEST_CHAT_ENDPOINT")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn chat_url(acc: &Value) -> String {
+    #[cfg(debug_assertions)]
+    if let Some(base) = test_chat_endpoint_override() {
+        return format!("{base}/v2/chat/completions");
+    }
     format!("{}/v2/chat/completions", chat_endpoint(acc))
 }
 
@@ -3775,6 +4165,79 @@ fn store_models_cache(edition: Edition, data: &EditionModels) {
             },
         );
     }
+    // 免费模型清单落盘：进程重启后即使还没拉过 `/v1/models`，选号也能识别免费模型。
+    let free: Vec<String> = data
+        .meta
+        .iter()
+        .filter(|(_, m)| zero_credits(m.credits.as_deref()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if let Ok(mut cache) = free_models_cache().lock() {
+        cache.insert(edition.key().to_string(), free.iter().cloned().collect());
+    }
+    let path = home_dir().join(".wb-switch").join(FREE_MODELS_FILE);
+    let mut doc: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    doc[edition.key()] = json!(free);
+    if let Ok(text) = serde_json::to_string_pretty(&doc) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// 免费模型 ID 的进程内缓存（首次从磁盘载入，之后随模型目录刷新更新）。
+fn free_models_cache() -> &'static Mutex<HashMap<String, HashSet<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(home_dir().join(".wb-switch").join(FREE_MODELS_FILE))
+        {
+            if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                for (edition, ids) in doc.as_object().into_iter().flatten() {
+                    if let Some(arr) = ids.as_array() {
+                        map.insert(
+                            edition.clone(),
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        Mutex::new(map)
+    })
+}
+
+const FREE_MODELS_FILE: &str = "proxy_free_models.json";
+
+/// 上游计费标签是否为零扣费（`x0.00`）。
+fn zero_credits(credits: Option<&str>) -> bool {
+    credits
+        .map(|s| {
+            let s = s.trim().trim_start_matches('x').trim_start_matches('X');
+            s == "0" || s == "0.0" || s == "0.00"
+        })
+        .unwrap_or(false)
+}
+
+/// 该模型是否免费（不消耗临期积分）：免费模型按每日用量限流，不受临期优先约束。
+fn is_free_model(edition: Edition, model: &str) -> bool {
+    if is_known_free_model_id(model) {
+        return true;
+    }
+    if let Some(catalog) = stale_models(edition) {
+        if let Some(meta) = catalog.meta.get(model) {
+            return zero_credits(meta.credits.as_deref());
+        }
+    }
+    free_models_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(edition.key()).map(|set| set.contains(model)))
+        .unwrap_or(false)
 }
 
 /// 合并两路目录：主路在前，副路只补缺；能力字段同 id 时保留先到的那份。
@@ -3838,14 +4301,7 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
                 item["promotion_numeric"] = json!(promo.factor.is_some());
             }
         }
-        let is_free_credits = m
-            .credits
-            .as_deref()
-            .map(|s| {
-                let s = s.trim().trim_start_matches('x').trim_start_matches('X');
-                s == "0" || s == "0.0" || s == "0.00"
-            })
-            .unwrap_or(false);
+        let is_free_credits = zero_credits(m.credits.as_deref());
         if is_free_credits {
             item["free"] = json!(true);
         }
@@ -4478,6 +4934,11 @@ fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
     };
 
     bump(&mut doc["byEdition"][key]["total"], prompt, completion, credit, ok);
+
+    // 成功请求记入内存表：「在用」判定不受 recent 100 条截断影响。
+    if ok {
+        note_recent_success(meta.edition, &meta.uid, &meta.model, now_ms());
+    }
 
     if let Some(m) = doc["byEdition"][key]["byAccount"].as_object_mut() {
         let e = m.entry(meta.uid.clone()).or_insert_with(|| {
@@ -5182,12 +5643,14 @@ async fn chat_completions(
     }
 
     let session = session_key(&incoming);
+    let free_model = is_free_model(st.edition, &model);
     let Some((mut acc, mut lease)) = take_account(
         &st.pool,
         &st.cfg,
         Some(st.edition),
         Some(model.as_str()),
         session.as_deref(),
+        free_model,
     )
     .await
     else {
@@ -5396,6 +5859,102 @@ async fn chat_completions(
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         let is_rate = raw_status.as_u16() == 429;
+        // 当前尝试账号的展示名（60004 文案与下方其它错误文案共用）。
+        let account_name = meta.nickname.clone();
+        // 60004「模型用量已满」也按换号解决（见下方 rate_limited_until 分支）。
+        // 先判它、再走通用的 429/5xx 换号，避免同一个 429 被搜刮两次；
+        // 因此这段必须放在 `should_retry_account_error` 之前 —— 无论开关是否打开，
+        // 超限的模型都要先记到模型冷却里，不能让通用 429 分支把整个号只冻 10 分钟。
+        let rate_limited_until = if policy_denied {
+            None
+        } else {
+            rate_limit_reset_ms(&text).or_else(|| {
+                if raw_status.as_u16() == 429 {
+                    find_reset_datetime(&text)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(until_ms) = rate_limited_until {
+            // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
+            // 这个口径 ——「您也可以切换其他模型继续使用」）。付费模型另给一次
+            // 账号级短冷却，把并发请求从「立刻又撞同一个失败号」里拉出来；
+            // 免费模型不叠加账号级冷却，避免影响同一账号的付费模型。
+            st.pool.mark_model_failed_until(&uid, lease_edition, &model, until_ms);
+            // 免费模型的每日额度用满只会冻这个模型；不加账号级短冷却，
+            // 免得把同一账号上的付费模型也一起挡 120 秒。
+            if !free_model {
+                st.pool.mark_failed(&uid, lease_edition);
+            }
+            let reset_at = Local
+                .timestamp_millis_opt(until_ms)
+                .single()
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "稍后".to_string());
+            eprintln!(
+                "[反代] 账号「{account_name}」的模型 {model} 频率超限，已停止对该账号使用该模型至 {reset_at} (uid={uid})"
+            );
+            // 换下一个号重试：这个号的这个模型已经冻结，其他号可能还有额度。
+            // 免费模型不受临期优先约束、只看每日用量限流，因此允许一路换到该版本
+            // 所有账号都试完；付费模型维持最多 3 个号的预算，避免全池都满时串遍所有号。
+            // 尊重 retry_policy.retry=false（与 429/5xx 换号同一开关）。
+            let max_account_retry = if free_model {
+                st.pool.edition_len(lease_edition).saturating_sub(1)
+            } else {
+                MAX_ACCOUNT_RETRY
+            };
+            if !retries_disabled && account_retry < max_account_retry {
+                account_retry += 1;
+                if let Some((next_acc, next_lease)) = take_account(
+                    &st.pool,
+                    &st.cfg,
+                    Some(st.edition),
+                    Some(model.as_str()),
+                    session.as_deref(),
+                    free_model,
+                )
+                .await
+                {
+                    eprintln!(
+                        "[反代] 模型 {model} 在账号「{account_name}」上用满，已切换到下一个账号重试 {}/{}",
+                        account_retry, max_account_retry
+                    );
+                    drop(lease);
+                    acc = next_acc;
+                    lease = next_lease;
+                    uid = lease.uid().to_string();
+                    lease_edition = lease.edition();
+                    meta.uid = uid.clone();
+                    meta.nickname = acc
+                        .get("nickname")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    continue;
+                }
+                eprintln!(
+                    "[反代] 模型 {model} 在账号「{account_name}」上用满，且没有其他可用账号，返回 429"
+                );
+            }
+            record_usage(&meta, None, false);
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "message": format!(
+                            "账号「{account_name}」的模型 {model} 使用频率已超限，已自动停止对该账号使用这个模型，将于 {reset_at} 自动恢复。该账号的其他模型仍可继续使用 —— 换个模型即可，无需重新登录。"
+                        ),
+                        "type": "rate_limited",
+                        "account": account_name,
+                        "model": model,
+                        "resetAt": reset_at,
+                        "provider_error": text,
+                    }
+                })),
+            )
+                .into_response();
+        }
         if should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry) {
             account_retry += 1;
             if is_rate {
@@ -5423,6 +5982,7 @@ async fn chat_completions(
                 Some(st.edition),
                 Some(model.as_str()),
                 session.as_deref(),
+                free_model,
             )
             .await
             {
@@ -5470,57 +6030,6 @@ async fn chat_completions(
         // 5xx 是上游自己的问题（502 / 503 / 504 …），拿它去冻号只会把好号冻光 ——
         // 与连接层失败是同一类误判，会让整池无谓地空掉。
         let status = StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let account_name = meta.nickname.clone();
-        // edition_label 已在循环外取好，这里不再重复定义。
-        // 🔴 60004 频率超限：按上游声明的重置时刻把**整个账号**暂停出池 ——
-        // 120 秒的短冷却只会让它回池后立刻再 429，循环空转。同时给客户端一句
-        // 人话：哪个账号、哪个模型、什么时候恢复、怎么继续用，
-        // 替代之前那坨双层转义的原始 JSON。
-        // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
-        // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = if policy_denied {
-            None
-        } else {
-            rate_limit_reset_ms(&text).or_else(|| {
-                if raw_status.as_u16() == 429 {
-                    find_reset_datetime(&text)
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(until_ms) = rate_limited_until {
-            // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
-            // 这个口径 ——「您也可以切换其他模型继续使用」）。另外给一次账号级
-            // 短冷却，把并发请求从「立刻又撞同一个失败号」里拉出来。
-            st.pool.mark_model_failed_until(&uid, lease_edition, &model, until_ms);
-            st.pool.mark_failed(&uid, lease_edition);
-            let reset_at = Local
-                .timestamp_millis_opt(until_ms)
-                .single()
-                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_else(|| "稍后".to_string());
-            eprintln!(
-                "[反代] 账号「{account_name}」的模型 {model} 频率超限，已停止对该账号使用该模型至 {reset_at} (uid={uid})"
-            );
-            record_usage(&meta, None, false);
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": {
-                        "message": format!(
-                            "账号「{account_name}」的模型 {model} 使用频率已超限，已自动停止对该账号使用这个模型，将于 {reset_at} 自动恢复。该账号的其他模型仍可继续使用 —— 换个模型即可，无需重新登录。"
-                        ),
-                        "type": "rate_limited",
-                        "account": account_name,
-                        "model": model,
-                        "resetAt": reset_at,
-                        "provider_error": text,
-                    }
-                })),
-            )
-                .into_response();
-        }
         // 本次实际生效的风控冷却时长，声明在分支外供下面的错误文案复用
         // （递增序列 3h/6h/12h/24h，每次不同）。
         let mut restricted_cool = Duration::from_secs(0);
@@ -5922,6 +6431,18 @@ fn eligible_accounts(cfg: &ProxyConfig) -> Vec<(String, Edition)> {
     out
 }
 
+/// 某一版入口当前参与反代的账号（按 `accounts.json` 顺序，已剔除需要重登 /
+/// 凭据加密 / 未勾选的号）。供「临期积分」扫描复用同一份名单，避免扫到
+/// 根本不会进池的账号。
+pub fn proxy_accounts_for(edition: Edition) -> Vec<Value> {
+    let cfg = load_proxy_config();
+    let allowed = &cfg.endpoint(edition).accounts;
+    load_accounts()
+        .into_iter()
+        .filter(|a| proxy_ineligible_reason(edition, a, allowed).is_none())
+        .collect()
+}
+
 /// 供桌面端调用：读配置，把**已启用**的入口都在后台起起来。
 pub fn spawn_from_config() {
     let cfg = load_proxy_config();
@@ -5949,6 +6470,32 @@ struct EndpointRuntime {
     listen: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 当前运行的共享池句柄（只读暴露模型冻结态给界面；配置重建时同步替换）。
+fn active_pools() -> &'static Mutex<HashMap<Edition, Arc<Pool>>> {
+    static P: OnceLock<Mutex<HashMap<Edition, Arc<Pool>>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 返回指定版本当前运行中的池（若尚未启动或已停止返回 None）。
+pub fn active_pool_for(edition: Edition) -> Option<Arc<Pool>> {
+    if !is_running(edition) {
+        return None;
+    }
+    active_pools()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&edition).cloned())
+}
+
+/// 只读查询某账号在该版本下被冻结的模型及剩余毫秒数（内存态，重启即清空）。
+/// 只返回尚未到期的模型冷却，不触发任何上游请求。
+pub fn frozen_models_for(edition: Edition, uid: &str) -> Vec<(String, i64)> {
+    let Some(pool) = active_pool_for(edition) else {
+        return Vec::new();
+    };
+    pool.model_cooldowns_for(uid, edition)
 }
 
 fn runtimes() -> &'static Mutex<HashMap<Edition, EndpointRuntime>> {
@@ -6051,6 +6598,9 @@ fn start_endpoint(
 
 /// 停掉全部入口（阻塞到线程退出）。
 pub fn stop_proxy_server() {
+    if let Ok(mut pools) = active_pools().lock() {
+        pools.clear();
+    }
     let taken: Vec<(Edition, EndpointRuntime)> = match runtimes().lock() {
         Ok(mut m) => m.drain().collect(),
         Err(_) => return,
@@ -6087,14 +6637,23 @@ fn apply_endpoint(cfg: &ProxyConfig, edition: Edition) -> Result<(), String> {
         if let Some(tx) = runtime.shutdown.take() { let _ = tx.send(()); }
         if let Some(thread) = runtime.thread.take() { let _ = thread.join(); }
     }
-    if !endpoint.enabled { return Ok(()); }
+    if !endpoint.enabled {
+        if let Ok(mut pools) = active_pools().lock() { pools.remove(&edition); }
+        return Ok(());
+    }
     let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
+    if let Ok(mut pools) = active_pools().lock() { pools.insert(edition, Arc::clone(&pool)); }
     start_endpoint(edition, endpoint, pool, Arc::new(cfg.clone()))
 }
 
 fn apply_config_unlocked(cfg: &ProxyConfig) -> Vec<(Edition, Result<(), String>)> {
     stop_proxy_server();
     let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
+    if let Ok(mut pools) = active_pools().lock() {
+        for edition in Edition::ALL {
+            pools.insert(edition, Arc::clone(&pool));
+        }
+    }
     let cfg = Arc::new(cfg.clone());
     let mut out = Vec::new();
     for edition in Edition::ALL {
@@ -6232,8 +6791,8 @@ mod tests {
         const V1: &str = r#"{"enabled":true,"listen":"127.0.0.1:9999","api_key":"legacy-cn","accounts":["legacy-user"]}"#;
         const V2: &str = r#"{"domestic":{"enabled":true,"api_key":"v2-cn"},"international":{"enabled":true,"api_key":"v2-intl"},"accounts":["shared-user"]}"#;
         const V3: &str = r#"{
-            "domestic":{"enabled":true,"listen":"127.0.0.1:8863","api_key":"keep-cn","api_keys":[],"accounts":["cn-user"],"extra_models":[],"aliases":{},"min_credits":0.0},
-            "international":{"enabled":true,"listen":"127.0.0.1:8864","api_key":"keep-intl","api_keys":[{"key":"extra-intl","note":"fixture","models":["model-*"]}],"accounts":["intl-user"],"extra_models":["model-extra"],"aliases":{"alias":"model-extra"},"min_credits":12.5},
+            "domestic":{"enabled":true,"listen":"127.0.0.1:8863","api_key":"keep-cn","api_keys":[],"accounts":["cn-user"],"extra_models":[],"aliases":{},"min_credits":0.0,"expiry_priority":{"enabled":false,"deadline":""}},
+            "international":{"enabled":true,"listen":"127.0.0.1:8864","api_key":"keep-intl","api_keys":[{"key":"extra-intl","note":"fixture","models":["model-*"]}],"accounts":["intl-user"],"extra_models":["model-extra"],"aliases":{"alias":"model-extra"},"min_credits":12.5,"expiry_priority":{"enabled":false,"deadline":""}},
             "upstream_proxy":"http://127.0.0.1:7897"
         }"#;
 
@@ -7217,6 +7776,58 @@ mod tests {
     }
 
     #[test]
+    fn model_cooldowns_for_reports_only_unexpired_models() {
+        let pool = Pool::new(vec![("u1".to_string(), Edition::Domestic)]);
+        let now = now_ms_i64();
+        pool.mark_model_failed_until("u1", Edition::Domestic, "deepseek-v4.1-flash", now + 3_600_000);
+        pool.mark_model_failed_until("u1", Edition::Domestic, "expired-model", now - 1_000);
+        let list = pool.model_cooldowns_for("u1", Edition::Domestic);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "deepseek-v4.1-flash");
+        assert!(list[0].1 > 0 && list[0].1 <= 3_600_000);
+        assert!(pool.model_cooldowns_for("u2", Edition::Domestic).is_empty());
+    }
+
+    #[test]
+    fn sticky_is_scoped_per_model_within_same_session() {
+        let pool = Arc::new(Pool::new(vec![
+            ("u1".to_string(), Edition::Domestic),
+            ("u2".to_string(), Edition::Domestic),
+        ]));
+        let g1 = pool
+            .pick(Some(Edition::Domestic), Some("model-a"), Some("sess-A"), 0.0)
+            .unwrap();
+        let uid_a = g1.uid().to_string();
+        drop(g1);
+
+        // 同一会话、同一模型：仍粘住同一个号
+        for _ in 0..2 {
+            let g = pool
+                .pick(Some(Edition::Domestic), Some("model-a"), Some("sess-A"), 0.0)
+                .unwrap();
+            assert_eq!(g.uid(), uid_a, "同会话同模型应粘住同一个账号");
+        }
+
+        // 同一会话、不同模型：不沿用 model-a 的粘性，按轮转分到另一个号
+        let gb = pool
+            .pick(Some(Edition::Domestic), Some("model-b"), Some("sess-A"), 0.0)
+            .unwrap();
+        assert_ne!(gb.uid(), uid_a, "同会话不同模型不应互相截胡");
+        let uid_b = gb.uid().to_string();
+        drop(gb);
+
+        // 两个模型各自稳定
+        let ga = pool
+            .pick(Some(Edition::Domestic), Some("model-a"), Some("sess-A"), 0.0)
+            .unwrap();
+        let gb = pool
+            .pick(Some(Edition::Domestic), Some("model-b"), Some("sess-A"), 0.0)
+            .unwrap();
+        assert_eq!(ga.uid(), uid_a);
+        assert_eq!(gb.uid(), uid_b);
+    }
+
+    #[test]
     fn same_uid_in_both_editions_uses_distinct_leases() {
         let pool = Arc::new(Pool::new(vec![
             ("shared-uid".to_string(), Edition::Domestic),
@@ -7764,7 +8375,7 @@ mod tests {
         ]));
         for _ in 0..2 {
             let guard = pool
-                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), false)
                 .expect("应有备用号");
             assert_eq!(guard.uid(), "spare");
             drop(guard);
@@ -7772,7 +8383,7 @@ mod tests {
         // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
         let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
         assert!(only_active
-            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), false)
             .is_none());
     }
 
@@ -7808,6 +8419,40 @@ mod tests {
                 .as_deref(),
             Some("u1")
         );
+    }
+
+    #[test]
+    fn attempt_order_uses_priority_then_rotates_the_rest() {
+        let slots = vec![
+            ("a".to_string(), Edition::Domestic),
+            ("b".to_string(), Edition::Domestic),
+            ("c".to_string(), Edition::Domestic),
+        ];
+        // 关闭临期优先：按 cursor 匀速轮转
+        assert_eq!(attempt_order(&slots, None, 0), vec![0, 1, 2]);
+        assert_eq!(attempt_order(&slots, None, 1), vec![1, 2, 0]);
+        // 开启：临期顺序在前；cursor 对应账号已在序列中，剩余账号按轮转补后面
+        let priority = vec!["c".to_string(), "a".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&priority), 0), vec![2, 0, 1]);
+        assert_eq!(attempt_order(&slots, Some(&priority), 1), vec![2, 0, 1]);
+        // 快照里没有的账号（如新加的）也能被兜底排进来，不会被漏掉
+        let stale = vec!["removed".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&stale), 2), vec![2, 0, 1]);
+        // 空池：返回空序列而不是 panic
+        assert!(attempt_order(&[], None, 3).is_empty());
+        assert!(attempt_order(&[], Some(&priority), 0).is_empty());
+    }
+
+    #[test]
+    fn attempt_order_keeps_same_uid_in_two_editions_distinct() {
+        // 两版可能同 uid：按 uid 匹配时两个槽位都要排在前面，且各自只出现一次
+        let slots = vec![
+            ("x".to_string(), Edition::Domestic),
+            ("x".to_string(), Edition::International),
+            ("y".to_string(), Edition::International),
+        ];
+        let order = attempt_order(&slots, Some(&["x".to_string()]), 0);
+        assert_eq!(order, vec![0, 1, 2]);
     }
 
     /// 复现线上的 400：客户端把附件当 `{"type":"file"}` 发过来，
@@ -8577,5 +9222,786 @@ mod tests {
         assert!(!below_floor(Some(&bal), "u3", 100.0), "未知余额不拦");
         assert!(!below_floor(Some(&bal), "u1", 0.0), "阈值 0 = 关闭");
         assert!(!below_floor(None, "u1", 100.0));
+    }
+
+    /// 端到端：真实走 `router` → `chat_completions` → 假上游（本地 TcpListener），
+    /// 验证 ①临期优先顺序真的影响选号；②60004 用满后自动换号重试、且只冻该模型。
+    ///
+    /// 隔离：`WB_SWITCH_HOME_OVERRIDE` 把账号库/配置/快照全部指到临时目录；
+    /// `WB_SWITCH_DISABLE_DEVICE_TOKEN` / `WB_SWITCH_DISABLE_NODE_BRIDGE` 关掉外部依赖；
+    /// `WB_SWITCH_TEST_CHAT_ENDPOINT` 把 chat 出站指向本地假上游（仅 debug 构建生效）。
+    /// 这些变量是进程级的，所以本模块的用例由自己的一把锁串行执行，
+    /// 并在进入沙箱时先清掉网络桥缓存（避免复用别的并行用例留下的桥）。
+    mod e2e {
+        use super::*;
+        use std::io::{Read as _, Write as _};
+
+        // 这些用例会改进程级环境变量（见 `enter_sandbox`），所以串行执行。
+        static E2E_RUN_LOCK: Mutex<()> = Mutex::new(());
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Mutex};
+
+        const CHAT_PATH: &str = "/v2/chat/completions";
+        /// 假上游对「已经用满的模型」回这个：带 60004 与未来重置时刻。
+        const RATE_LIMITED_BODY: &str = r#"{"message":"{\"code\":60004,\"msg\":\"您的使用量已超出频率限制，将在 2099-01-01 10:00:00 UTC+8 重置，您也可以切换其他模型继续使用。\",\"requestId\":\"req-60004\"}","type":"upstream_error"}"#;
+        const COMPLETED_BODY: &str = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n";
+
+        /// 假上游剧本：某个 `(模型, access_token)` 从第 N 次调用起回 429/60004；其余回 200 SSE。
+        #[derive(Clone, Default)]
+        struct UpstreamScript {
+            limit_after: std::collections::HashMap<(String, String), usize>,
+            hits: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        struct Sandbox {
+            home: PathBuf,
+            upstream: TcpListener,
+            stop: Arc<AtomicBool>,
+            script: UpstreamScript,
+        }
+
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                self.stop.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        impl Sandbox {
+            fn new() -> Self {
+                let home = std::env::temp_dir().join(format!(
+                    "wb-proxy-e2e-{}-{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ));
+                std::fs::create_dir_all(home.join(".wb-switch")).unwrap();
+                let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let script = UpstreamScript::default();
+                Self { home, upstream, stop, script }
+            }
+
+            fn base_url(&self) -> String {
+                format!("http://{}", self.upstream.local_addr().unwrap())
+            }
+
+            fn accounts_path(&self) -> PathBuf {
+                self.home.join(".wb-switch").join("accounts.json")
+            }
+
+            fn proxy_config_path(&self) -> PathBuf {
+                self.home.join(".wb-switch").join("proxy.json")
+            }
+
+            fn snapshot_path(&self) -> PathBuf {
+                self.home.join(".wb-switch").join("expiry_priority_state.domestic.json")
+            }
+
+            fn write_accounts(&self, accounts: &[Value]) {
+                std::fs::write(self.accounts_path(), serde_json::to_string(accounts).unwrap()).unwrap();
+            }
+
+            fn write_proxy_config(&self, enabled: bool, deadline: &str, accounts: &[&str]) {
+                let cfg = json!({
+                    "domestic": {
+                        "enabled": true,
+                        "listen": "127.0.0.1:0",
+                        "api_key": "",
+                        "api_keys": [],
+                        "accounts": accounts,
+                        "extra_models": ["expiry-independent-model"],
+                        "aliases": {},
+                        "min_credits": 0.0,
+                        "expiry_priority": { "enabled": enabled, "deadline": deadline },
+                    },
+                    "international": { "enabled": false, "expiry_priority": { "enabled": false, "deadline": "" } },
+                });
+                std::fs::write(self.proxy_config_path(), serde_json::to_string(&cfg).unwrap()).unwrap();
+            }
+
+            fn write_snapshot(&self, deadline: &str, order: &[&str]) {
+                let now = now_ms_i64();
+                // 写入顺序故意按 `order`（排在前面的排前面），并且每个桶写不同总量
+                // （前面的给更大份额，如 30/20/10）：这样无论实现按写入顺序稳定保序、
+                // 还是同分时按 account_id 兜底，都不会把顺序「巧合地」弄反。
+                let accounts: Vec<Value> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, uid)| {
+                        json!({
+                            "account_id": uid,
+                            "account_name": uid,
+                            "buckets": [{
+                                "day": 1_893_456_000_000i64,
+                                "earliest_expire_at": now + 86_400_000,
+                                "total": 30.0 - i as f64 * 10.0,
+                                "packages": [],
+                            }],
+                            "total_expiring": 30.0 - i as f64 * 10.0,
+                            "earliest_expire_at": now + 86_400_000,
+                        })
+                    })
+                    .collect();
+                let state = json!({
+                    "scanned_at": now,
+                    "deadline": deadline,
+                    "key": format!("domestic:{deadline}"),
+                    "accounts": accounts,
+                });
+                std::fs::write(self.snapshot_path(), serde_json::to_string(&state).unwrap()).unwrap();
+            }
+
+            /// 接收一个假上游请求并按其剧本回包（在后台线程里完成，避免阻塞调用方）。
+            fn serve_one(&self) {
+                let _ = self.upstream.set_nonblocking(false);
+                let script = self.script.clone();
+                let listener = self.upstream.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let Ok((mut stream, _)) = listener.accept() else { return };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    let mut body_len: Option<usize> = None;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = Some(pos + 4);
+                                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                                        body_len = head
+                                            .lines()
+                                            .find_map(|l| l.strip_prefix("content-length:"))
+                                            .and_then(|v| v.trim().parse::<usize>().ok());
+                                    }
+                                }
+                                if let (Some(h), Some(l)) = (header_end, body_len) {
+                                    if buf.len() >= h + l {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(h) = header_end else { return };
+                    let head_text = String::from_utf8_lossy(&buf[..h]).to_string();
+                    let body = &buf[h..];
+                    let path = head_text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let authorization = head_text
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("authorization:")
+                                .map(|_| l["authorization:".len()..].trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let model = serde_json::from_slice::<Value>(body)
+                        .ok()
+                        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    let token = authorization.trim_start_matches("Bearer ").trim().to_string();
+                    if path != CHAT_PATH {
+                        let _ = write_response(&mut stream, 404, "application/json", "{\"error\":\"not found\"}");
+                        return;
+                    }
+                    let hits_for_key = {
+                        let mut hits = script.hits.lock().unwrap();
+                        hits.push((model.clone(), token.clone()));
+                        hits.iter().filter(|(m, t)| m == &model && t == &token).count()
+                    };
+                    let threshold = script.limit_after.get(&(model.clone(), token.clone())).copied();
+                    if threshold.is_some_and(|t| hits_for_key >= t) {
+                        let _ = write_response(&mut stream, 429, "application/json", RATE_LIMITED_BODY);
+                        return;
+                    }
+                    let _ = write_response(&mut stream, 200, "text/event-stream", COMPLETED_BODY);
+                });
+            }
+        }
+
+        fn write_response(
+            stream: &mut std::net::TcpStream,
+            status: u16,
+            content_type: &str,
+            body: &str,
+        ) -> std::io::Result<()> {
+            let reason = match status {
+                200 => "OK",
+                429 => "Too Many Requests",
+                _ => "Error",
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(body.as_bytes())?;
+            stream.flush()
+        }
+
+        struct EnvGuard {
+            key: &'static str,
+            old: Option<std::ffi::OsString>,
+        }
+
+        impl EnvGuard {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let old = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, old }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.old.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+        struct SandboxGuard {
+            _run_lock: std::sync::MutexGuard<'static, ()>,
+            _lock: std::sync::MutexGuard<'static, ()>,
+            _envs: Vec<EnvGuard>,
+        }
+
+        fn enter_sandbox(sandbox: &Sandbox) -> SandboxGuard {
+            // 先拿本模块的串行锁（多个 e2e 用例互斥），再锁 `mod tests` 的全局互斥。
+            let run_lock = E2E_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // 别的并行用例期间可能已经把网络桥 / 设备令牌的缓存建起来了；
+            // 这里先清掉，确保本用例用的是「禁用 + 本地假上游」这条路径。
+            block_on(super::super::super::node_bridge::reset_for_test());
+            let envs = vec![
+                EnvGuard::set("WB_SWITCH_HOME_OVERRIDE", &sandbox.home),
+                EnvGuard::set("WB_SWITCH_TEST_CHAT_ENDPOINT", sandbox.base_url()),
+                EnvGuard::set("WB_SWITCH_DISABLE_DEVICE_TOKEN", "1"),
+                EnvGuard::set("WB_SWITCH_DISABLE_NODE_BRIDGE", "1"),
+            ];
+            SandboxGuard { _run_lock: run_lock, _lock: lock, _envs: envs }
+        }
+
+        fn account(uid: &str, token: &str) -> Value {
+            let now = now_ms_i64();
+            json!({
+                "id": format!("id-{uid}"),
+                "uid": uid,
+                "nickname": format!("昵称-{uid}"),
+                "email": format!("{uid}@example.com"),
+                "domain": "www.codebuddy.cn",
+                "edition": "domestic",
+                "access_token": token,
+                "refresh_token": format!("rt-{uid}"),
+                "expiresAt": now + 24 * 60 * 60 * 1000,
+                "needs_relogin": false,
+            })
+        }
+
+        fn chat_body(model: &str, user_text: &str) -> String {
+            json!({
+                "model": model,
+                "stream": false,
+                "messages": [
+                    {"role": "system", "content": "You are a helpful assistant."},
+                    {"role": "user", "content": user_text},
+                ]
+            })
+            .to_string()
+        }
+
+        /// 把一条聊天请求经**真实 HTTP 栈**打到 `router(state)`（axum::serve 起在本机
+        /// 临时端口上），返回 (status, body)。
+        ///
+        /// 不走 `tower::ServiceExt::oneshot`：workspace 没有 tower 直接依赖，离线环境
+        /// 也不便加，而 `axum::serve` 本身就是正式的 HTTP 服务路径。
+        async fn post_chat_via_http(base_url: &str, body: &str) -> (u16, String) {
+            let client = reqwest::Client::builder().build().unwrap();
+            let resp = client
+                .post(format!("{base_url}/v1/chat/completions"))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap();
+            (status, text)
+        }
+
+        /// 把 `router(state)` 用 `axum::serve` 起在本机随机端口，返回 (base_url, shutdown)。
+        async fn serve_router(router: Router) -> (String, tokio::sync::oneshot::Sender<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (format!("http://{addr}"), tx)
+        }
+
+        fn build_router() -> (Router, Arc<Pool>) {
+            let cfg = load_proxy_config();
+            let pool = Arc::new(Pool::new(eligible_accounts(&cfg)));
+            let state = AppState {
+                cfg: Arc::new(cfg.clone()),
+                pool: Arc::clone(&pool),
+                edition: Edition::Domestic,
+                endpoint: Arc::new(cfg.endpoint(Edition::Domestic).clone()),
+            };
+            (router(state), pool)
+        }
+
+        fn block_on<F: std::future::Future>(future: F) -> F::Output {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        #[test]
+        fn expiry_priority_orders_pick_and_60004_rotates_to_next_account() {
+            let mut sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[account("a", "tok-a"), account("b", "tok-b")]);
+            sandbox.write_proxy_config(false, "", &["a", "b"]);
+
+            // ---------- ① 关着临期优先：轮转先打 a ----------
+            block_on(async {
+                let (router, _pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+                sandbox.serve_one();
+                let (status, body) = post_chat_via_http(&base, &chat_body("glm-5.3", "hi-1")).await;
+                assert_eq!(status, 200, "关开关时首个请求应成功: {body}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 1, "只应打一次上游");
+                assert_eq!(hits[0].1, "tok-a", "关开关时按原轮转先打 a");
+            });
+
+            // ---------- ② 开临期优先：快照里 b 排第一 → 先打 b ----------
+            sandbox.script.hits.lock().unwrap().clear();
+            sandbox.write_proxy_config(true, "2099-01-10", &["a", "b"]);
+            sandbox.write_snapshot("2099-01-10", &["b", "a"]);
+            block_on(async {
+                let (router, _pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+                sandbox.serve_one();
+                let (status, body) = post_chat_via_http(&base, &chat_body("glm-5.3", "hi-2")).await;
+                assert_eq!(status, 200, "开临期优先后应成功: {body}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].1, "tok-b", "临期优先应让快照第一的 b 先服务");
+            });
+
+            // ---------- ③ 60004：b 的模型用满 → 自动换号 a 重试成功 ----------
+            // 关掉临期优先，让轮转顺序稳定为 [a, b]（cursor=0 起）。
+            sandbox.write_proxy_config(false, "", &["a", "b"]);
+            sandbox.script.hits.lock().unwrap().clear();
+            sandbox
+                .script
+                .limit_after
+                .insert(("glm-5.3".to_string(), "tok-b".to_string()), 1);
+            block_on(async {
+                let (router, pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+
+                // 第 1 次：轮转到 a → 200。
+                sandbox.serve_one();
+                let (status, _body) = post_chat_via_http(&base, &chat_body("glm-5.3", "warmup")).await;
+                assert_eq!(status, 200, "热身应成功");
+
+                // 第 2 次：轮转到 b → 429/60004 → 自动换号 a → 200。
+                sandbox.serve_one(); // b 的 429
+                sandbox.serve_one(); // a 的 200
+                let hits_before = sandbox.script.hits.lock().unwrap().len();
+                let (status, body) = post_chat_via_http(&base, &chat_body("glm-5.3", "need-rotate")).await;
+                assert_eq!(status, 200, "60004 后应换号成功: {body}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), hits_before + 2, "应打两次上游（b 429 → a 200）: {hits:?}");
+                assert_eq!(hits[hits.len() - 2].1, "tok-b", "先打 b");
+                assert_eq!(hits[hits.len() - 1].1, "tok-a", "60004 后自动换到 a");
+                // b 的该模型被冻结（天级）；账号级 120s 冷却也在。
+                let cooling = pool.cooling_for("b", Edition::Domestic).unwrap_or(0);
+                assert!(cooling > 60_000, "b 的模型 60004 冻结应生效: {cooling}ms");
+
+                // 第 3 次同模型请求：b 被跳过，直接打 a。
+                sandbox.serve_one();
+                let (status, _body) = post_chat_via_http(&base, &chat_body("glm-5.3", "after-freeze")).await;
+                assert_eq!(status, 200, "冻结后同模型仍能由 a 服务");
+                 let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.last().unwrap().1, "tok-a", "冻结 b 后同模型直接走 a");
+            });
+        }
+
+        /// 免费模型不受临期优先约束、只看每日用量限流：
+        /// 前 3 个账号都 60004 后，应继续换到第 4 个账号成功；付费模型仍最多换 3 个号。
+        #[test]
+        fn free_model_60004_rotates_through_all_accounts() {
+            let mut sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[
+                account("a", "tok-a"),
+                account("b", "tok-b"),
+                account("c", "tok-c"),
+                account("d", "tok-d"),
+            ]);
+            sandbox.write_proxy_config(false, "", &["a", "b", "c", "d"]);
+
+            let free_model = "hy4.1-flash-free";
+            for tok in ["tok-a", "tok-b", "tok-c"] {
+                sandbox
+                    .script
+                    .limit_after
+                    .insert((free_model.to_string(), tok.to_string()), 0);
+            }
+            for _ in 0..4 {
+                sandbox.serve_one();
+            }
+            block_on(async {
+                let (router, _pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+                let (status, body) =
+                    post_chat_via_http(&base, &chat_body(free_model, "free-all")).await;
+                assert_eq!(
+                    status, 200,
+                    "免费模型应越过前 3 个 60004 账号继续用第 4 个: {body}"
+                );
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 4, "应依次试完 4 个账号: {hits:?}");
+                assert_eq!(hits.last().unwrap().1, "tok-d");
+            });
+
+            // 付费模型仍维持 3 个账号的预算（初始 + 2 次重试）。
+            let paid = "glm-5.3";
+            for tok in ["tok-a", "tok-b", "tok-c"] {
+                sandbox
+                    .script
+                    .limit_after
+                    .insert((paid.to_string(), tok.to_string()), 0);
+            }
+            for _ in 0..3 {
+                sandbox.serve_one();
+            }
+            block_on(async {
+                let (router, _pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+                let (status, _body) = post_chat_via_http(&base, &chat_body(paid, "paid-cap")).await;
+                assert_eq!(status, 429, "付费模型不应串遍所有账号");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 7, "付费模型只应打 3 次: {hits:?}");
+            });
+        }
+
+        /// 免费模型的选号顺序绕过临期优先；目录 `credits=x0.00` 能正确识别为免费模型。
+        #[test]
+        fn free_model_detection_and_selection_bypass_expiry_priority() {
+            let mut sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[
+                account("a", "tok-a"),
+                account("b", "tok-b"),
+                account("c", "tok-c"),
+            ]);
+            sandbox.write_proxy_config(true, "2099-01-10", &["a", "b", "c"]);
+            sandbox.write_snapshot("2099-01-10", &["b", "c"]);
+
+            let catalog = EditionModels {
+                ids: vec!["hy4.1-flash".into(), "glm-5.3".into()],
+                meta: HashMap::from([
+                    (
+                        "hy4.1-flash".into(),
+                        ModelMeta {
+                            credits: Some("x0.00".into()),
+                            ..ModelMeta::default()
+                        },
+                    ),
+                    (
+                        "glm-5.3".into(),
+                        ModelMeta {
+                            credits: Some("x0.69".into()),
+                            ..ModelMeta::default()
+                        },
+                    ),
+                ]),
+                source: "test".into(),
+                source_url: String::new(),
+            };
+            store_models_cache(Edition::Domestic, &catalog);
+            assert!(is_free_model(Edition::Domestic, "hy4.1-flash"));
+            assert!(is_free_model(Edition::Domestic, "hy4.1-flash-free"));
+            assert!(!is_free_model(Edition::Domestic, "glm-5.3"));
+            assert!(sandbox
+                .home
+                .join(".wb-switch")
+                .join(FREE_MODELS_FILE)
+                .exists());
+
+            let pool = Arc::new(Pool::new(eligible_accounts(&load_proxy_config())));
+            let paid = pool
+                .pick_excluding(Some(Edition::Domestic), Some("glm-5.3"), None, 0.0, None, false)
+                .expect("付费模型应选号");
+            assert_eq!(paid.uid(), "b", "付费模型按临期快照首位选号");
+            drop(paid);
+            pool.cursor.store(0, Ordering::Relaxed);
+            let free = pool
+                .pick_excluding(
+                    Some(Edition::Domestic),
+                    Some("hy4.1-flash"),
+                    None,
+                    0.0,
+                    None,
+                    true,
+                )
+                .expect("免费模型应选号");
+            assert_eq!(free.uid(), "a", "免费模型绕过临期顺序、按全池轮转选号");
+        }
+
+        /// 回归：旧快照把 `accounts.json` 的本地 `id`（如 `id-b`）当作 `account_id`，
+        /// 与选号池的 `uid` 不一致；读快照时须归一化为 uid，否则临期顺序静默失效。
+        #[test]
+        fn legacy_snapshot_local_id_still_matches_uid_pool() {
+            let sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[account("a", "tok-a"), account("b", "tok-b")]);
+            sandbox.write_proxy_config(true, "2099-01-10", &["a", "b"]);
+            let now = crate::modules::config::now_ms();
+            let state = json!({
+                "scanned_at": now,
+                "deadline": "2099-01-10",
+                "key": "domestic:2099-01-10",
+                "accounts": [
+                    {
+                        "account_id": "id-b", "account_name": "b",
+                        "buckets": [{"day": 1_893_456_000_000i64, "earliest_expire_at": now + 86_400_000, "total": 100.0, "packages": []}],
+                        "total_expiring": 100.0, "earliest_expire_at": now + 86_400_000,
+                    },
+                    {
+                        "account_id": "id-a", "account_name": "a",
+                        "buckets": [{"day": 1_893_456_000_000i64, "earliest_expire_at": now + 86_400_000, "total": 50.0, "packages": []}],
+                        "total_expiring": 50.0, "earliest_expire_at": now + 86_400_000,
+                    },
+                ],
+            });
+            std::fs::write(sandbox.snapshot_path(), serde_json::to_string(&state).unwrap()).unwrap();
+            block_on(async {
+                let (router, _pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+                sandbox.serve_one();
+                let (status, body) = post_chat_via_http(&base, &chat_body("glm-5.3", "legacy-id")).await;
+                assert_eq!(status, 200, "旧格式快照不应导致选号失败: {body}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].1, "tok-b", "旧快照 id 归一后仍应优先命中 b");
+            });
+        }
+
+        /// 60004 只冻「该账号的这个模型」，不能把账号整体拉黑：
+        /// 同一账号换另一个模型仍能正常服务；且 `retry_policy.retry=false` 时不换号。
+        #[test]
+        fn model_60004_only_freezes_that_model_and_respects_retry_disabled() {
+            let mut sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[account("a", "tok-a"), account("b", "tok-b")]);
+            sandbox.write_proxy_config(false, "", &["a", "b"]);
+            sandbox
+                .script
+                .limit_after
+                .insert(("glm-5.3".to_string(), "tok-a".to_string()), 1);
+            block_on(async {
+                let (router, pool) = build_router();
+                let (base, _shutdown) = serve_router(router).await;
+
+                // 第 1 次：游标 0 → a。a 的 glm-5.3 用满 → 60004 → 换号 b → 200。
+                sandbox.serve_one(); // a 的 429/60004
+                sandbox.serve_one(); // b 的 200
+                let (status, body) = post_chat_via_http(&base, &chat_body("glm-5.3", "first")).await;
+                assert_eq!(status, 200, "a 用满后应换号 b 成功: {body}");
+                // 冻结的是 a 的 glm-5.3（天级），冷却读数返回的是两者里更长的那个。
+                let cooling = pool.cooling_for("a", Edition::Domestic).unwrap_or(0);
+                assert!(cooling > 60_000, "a 的 60004 冻结应生效: {cooling}ms");
+                let glm_limited = pool
+                    .pick_excluding(Some(Edition::Domestic), Some("glm-5.3"), None, 0.0, Some("b"), false)
+                    .map(|g| g.uid().to_string());
+                assert_eq!(glm_limited, None, "a 的 glm-5.3 冻结后应被跳过");
+                // 注意：60004 同时给账号打 120s 的 `failed_at` 短冷却（既有行为，让并发请求别去撞
+                // 同一个刚超限的号），所以眼下同账号的其它模型会被这个短冷却挡住——这不是模型冻结。
+                // 这里直接查模型级冷却表确认「只有 glm-5.3 被冻」。
+                let a_model_frozen = pool
+                    .leases
+                    .iter()
+                    .find_map(|s| {
+                        let l = s.lock().ok()?;
+                        (l.uid == "a").then(|| l.model_cooldowns.contains_key("glm-5.3"))
+                    })
+                    .unwrap_or(false);
+                assert!(a_model_frozen, "a 的 glm-5.3 应写入模型级冷却表");
+                let a_other_frozen = pool
+                    .leases
+                    .iter()
+                    .find_map(|s| {
+                        let l = s.lock().ok()?;
+                        (l.uid == "a").then(|| l.model_cooldowns.contains_key("other-model"))
+                    })
+                    .unwrap_or(false);
+                assert!(!a_other_frozen, "其它模型不应被写入模型级冷却表");
+
+                // 第 2 次：换另一个模型 → a 仍能被选中（60004 只冻 glm-5.3，不冻账号）。
+                // 游标此时指向 b，先跑一次 b 热身把游标推到 a，再观察。
+                sandbox.serve_one();
+                let (status, _body) = post_chat_via_http(&base, &chat_body("other-model", "warmup")).await;
+                assert_eq!(status, 200, "其他模型应正常: {status}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.last().unwrap().1, "tok-b", "warmup 打到 b");
+
+                // retry=false：不再自动换号，客户端直接拿到 429。
+                sandbox.script.hits.lock().unwrap().clear();
+                sandbox.script.limit_after.clear();
+                sandbox
+                    .script
+                    .limit_after
+                    .insert(("retry-disabled-model".to_string(), "tok-b".to_string()), 1);
+                let (router2, _pool2) = build_router();
+                let (base2, _shutdown2) = serve_router(router2).await;
+                // 先热身一次（游标 0 → a 成功），下一次游标 1 → b 撞 60004。
+                sandbox.serve_one();
+                let (status, _body) = post_chat_via_http(&base2, &chat_body("retry-disabled-model", "warm")).await;
+                assert_eq!(status, 200, "热身成功");
+                let mut body = chat_body("retry-disabled-model", "no-retry");
+                body = body.replace("\"model\"", "\"retry_policy\":{\"retry\":false},\"model\"");
+                sandbox.serve_one(); // b 的 429
+                let (status, text) = post_chat_via_http(&base2, &body).await;
+                assert_eq!(status, 429, "retry=false 时不换号，直接返回 429: {text}");
+                let hits = sandbox.script.hits.lock().unwrap().clone();
+                assert_eq!(hits.len(), 2, "retry=false 不应多打一次: {hits:?}");
+                assert_eq!(hits.last().unwrap().1, "tok-b", "只打了 b 就返回");
+            });
+        }
+
+        #[test]
+        fn selection_preview_shows_current_and_next_without_scanning() {
+            let sandbox = Sandbox::new();
+            let _guard = enter_sandbox(&sandbox);
+            sandbox.write_accounts(&[
+                account("a", "tok-a"),
+                account("b", "tok-b"),
+                account("c", "tok-c"),
+            ]);
+            sandbox.write_proxy_config(true, "2026-12-31", &["a", "b", "c"]);
+            sandbox.write_snapshot("2026-12-31", &["b", "c", "a"]);
+            let t0 = now_ms_i64();
+            let usage = json!({
+                "updatedAt": t0,
+                "byEdition": {
+                    "domestic": {
+                        "total": {"requests": 1},
+                        "byAccount": {},
+                        "byModel": {},
+                        "recent": [
+                            {"ts": t0, "uid": "b", "model": "glm-5.3", "ok": true},
+                            {"ts": t0 - 1000, "uid": "a", "model": "glm-5.3", "ok": false}
+                        ]
+                    }
+                }
+            });
+            std::fs::write(sandbox.home.join(".wb-switch").join(USAGE_FILE), usage.to_string()).unwrap();
+
+            let preview = selection_preview(Edition::Domestic);
+            assert_eq!(preview["enabled"], true);
+            assert_eq!(preview["current_uid"], "b");
+            assert_eq!(preview["next_uid"], "c", "下一个优选应排除当前在用账号 b");
+            assert_eq!(preview["order"], json!(["b", "c", "a"]));
+            assert_eq!(
+                preview["active"],
+                json!([{"uid": "b", "model": "glm-5.3", "ts": t0}]),
+                "只列最近窗口内的成功请求"
+            );
+
+            // 并发场景：同一窗口内 a、b 同时有成功请求（不同模型），两个都算「在用」，
+            // 下一个优选必须跳过这两个账号落到 c。
+            let concurrent = json!({
+                "updatedAt": t0,
+                "byEdition": {
+                    "domestic": {
+                        "total": {"requests": 2},
+                        "byAccount": {},
+                        "byModel": {},
+                        "recent": [
+                            {"ts": t0, "uid": "b", "model": "glm-5.3", "ok": true},
+                            {"ts": t0 - 500, "uid": "a", "model": "deepseek-v4.1-flash", "ok": true},
+                            {"ts": t0 - 1000, "uid": "b", "model": "glm-5.3", "ok": true}
+                        ]
+                    }
+                }
+            });
+            std::fs::write(sandbox.home.join(".wb-switch").join(USAGE_FILE), concurrent.to_string()).unwrap();
+            let preview = selection_preview(Edition::Domestic);
+            assert_eq!(
+                preview["active"],
+                json!([
+                    {"uid": "b", "model": "glm-5.3", "ts": t0},
+                    {"uid": "a", "model": "deepseek-v4.1-flash", "ts": t0 - 500}
+                ]),
+                "同一账号同一模型去重，不同账号各自保留"
+            );
+            assert_eq!(preview["current_uid"], "b");
+            assert_eq!(preview["next_uid"], "c", "并发在用的 a、b 都应排除");
+
+            // 超出窗口的历史成功请求不再算「在用」，也不影响下一个优选。
+            let stale = json!({
+                "updatedAt": t0,
+                "byEdition": {
+                    "domestic": {
+                        "total": {"requests": 1},
+                        "byAccount": {},
+                        "byModel": {},
+                        "recent": [
+                            {"ts": t0 - ACTIVE_WINDOW_MS - 5_000, "uid": "b", "model": "glm-5.3", "ok": true}
+                        ]
+                    }
+                }
+            });
+            std::fs::write(sandbox.home.join(".wb-switch").join(USAGE_FILE), stale.to_string()).unwrap();
+            let preview = selection_preview(Edition::Domestic);
+            assert_eq!(preview["active"], json!([]));
+            assert_eq!(preview["next_uid"], "b", "无在用账号时下一个优选就是快照首位");
+
+            // 关掉开关后不再展示「下一个优选」，但「反代在用」仍来自用量记录。
+            std::fs::write(sandbox.home.join(".wb-switch").join(USAGE_FILE), usage.to_string()).unwrap();
+            sandbox.write_proxy_config(false, "2026-12-31", &["a", "b", "c"]);
+            let preview = selection_preview(Edition::Domestic);
+            assert_eq!(preview["enabled"], false);
+            assert_eq!(preview["current_uid"], "b");
+            assert_eq!(preview["next_uid"], Value::Null);
+
+            // 内存表兜底：recent 里没有（被 100 条上限挤出或刚写完还没落盘）的成功请求，
+            // 只要在窗口内也要算「在用」。
+            sandbox.write_proxy_config(true, "2026-12-31", &["a", "b", "c"]);
+            std::fs::write(sandbox.home.join(".wb-switch").join(USAGE_FILE), stale.to_string()).unwrap();
+            note_recent_success(Edition::Domestic, "a", "mem-model", now_ms_i64());
+            let preview = selection_preview(Edition::Domestic);
+            let active = preview["active"].as_array().expect("active 应为数组");
+            assert_eq!(active.len(), 1, "内存表里的成功请求应出现在 active");
+            assert_eq!(active[0]["uid"], "a");
+            assert_eq!(active[0]["model"], "mem-model");
+            assert_eq!(preview["next_uid"], "b", "内存表识别出的在用账号也要从下一个优选里排除");
+        }
     }
 }

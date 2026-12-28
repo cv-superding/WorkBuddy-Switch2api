@@ -98,7 +98,7 @@ use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, config, credit_usage, credits,
     edition::{self, Edition},
     export_import, oauth, process, proxy, refresh, rotate, session, switch, token_stats, travel,
-    update, update_guard,
+    update, update_guard, expiry_priority,
 };
 
 /// WorkBuddy 运行状态缓存：Windows 上检测要跑 tasklist（慢），缓存几秒避免
@@ -225,6 +225,9 @@ pub fn router() -> Router {
         .route("/api/proxy/usage/reset", post(api_proxy_usage_reset))
         .route("/api/proxy/models", get(api_proxy_models))
         .route("/api/proxy/restart", post(api_proxy_restart))
+        .route("/api/proxy/expiry-priority/scan", post(api_proxy_expiry_priority_scan))
+        .route("/api/proxy/expiry-priority/preview", get(api_proxy_expiry_priority_preview))
+        .route("/api/proxy/expiry-priority/snapshot", get(api_proxy_expiry_priority_snapshot))
         .fallback(static_handler)
         // 🔴 必须在所有路由**之后**挂：layer 只对它之前注册的项生效。
         // 没设口令时这层是空操作，本机行为与以前一模一样。
@@ -900,6 +903,18 @@ fn proxy_status_value() -> Value {
         .iter()
         .map(|&e| {
             let ep = cfg.endpoint(e);
+            let frozen: std::collections::BTreeMap<String, Vec<Value>> =
+                account::load_accounts()
+                    .into_iter()
+                    .filter_map(|a| {
+                        let uid = a.get("uid").and_then(Value::as_str)?;
+                        let list: Vec<Value> = proxy::frozen_models_for(e, uid)
+                            .into_iter()
+                            .map(|(model, ms)| json!({ "model": model, "remainingMs": ms }))
+                            .collect();
+                        (!list.is_empty()).then_some((uid.to_string(), list))
+                    })
+                    .collect();
             json!({
                 "edition": e.key(),
                 "label": e.label(),
@@ -909,6 +924,8 @@ fn proxy_status_value() -> Value {
                 // 该入口自己的账号数（0 = 该版本的全部账号都参与）
                 "accountCount": ep.accounts.len(),
                 "running": proxy::is_running(e),
+                // 内存态模型冻结：uid -> [{ model, remainingMs }]，重启即清空
+                "frozenModels": frozen,
             })
         })
         .collect();
@@ -1006,6 +1023,50 @@ async fn api_proxy_restart() -> Response {
         Ok(()) => json_ok(json!({ "ok": true, "running": proxy::proxy_running() })),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
+}
+
+/// 临期积分扫描：对指定版本入口当前参与反代的账号执行一次「到期查询」，
+/// 按「到期日（Asia/Shanghai 自然日）升序 → 桶内临期总量降序」排出临期榜并落盘快照。
+///
+/// 请求体：`{ "edition": "domestic" | "international", "deadline": "YYYY-MM-DD" }`
+/// 返回：`{ "ok": bool, "scannedAt": ms, "deadline": "...", "key": "...", "accounts": [...] }`
+/// —— 复用与「到期查询」完全相同的 `get_credit_expiry` 链路，不新增刷新路径。
+async fn api_proxy_expiry_priority_scan(Json(body): Json<Value>) -> Response {
+    let edition = match request_edition(&body, false) {
+        Ok(edition) => edition,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let deadline = body
+        .get("deadline")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if expiry_priority::deadline_end_ms(&deadline).is_none() {
+        return json_err("截止日格式应为 YYYY-MM-DD".to_string(), StatusCode::BAD_REQUEST);
+    }
+    let result = expiry_priority::scan_for_edition(edition, &deadline).await;
+    json_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// 只读预览：反代页参与轮转账号池显示「反代在用」与「下一个优选」两个标，不触发扫描或刷新。
+async fn api_proxy_expiry_priority_preview(RawQuery(query): RawQuery) -> Response {
+    let edition = query_param(query.as_deref(), "edition")
+        .as_deref()
+        .and_then(proxy::parse_edition_key)
+        .unwrap_or(Edition::Domestic);
+    json_ok(proxy::selection_preview(edition))
+}
+
+/// 只读读取已落盘的临期优先快照（弹窗打开时展示上次扫描结果），不触发扫描或刷新。
+async fn api_proxy_expiry_priority_snapshot(RawQuery(query): RawQuery) -> Response {
+    let edition = query_param(query.as_deref(), "edition")
+        .as_deref()
+        .and_then(proxy::parse_edition_key)
+        .unwrap_or(Edition::Domestic);
+    let deadline = query_param(query.as_deref(), "deadline").unwrap_or_default();
+    let snapshot = expiry_priority::load_snapshot(edition.key(), &deadline);
+    json_ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
 }
 
 // ---------------------------------------------------------------------------

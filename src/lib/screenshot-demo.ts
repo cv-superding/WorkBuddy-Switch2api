@@ -389,6 +389,70 @@ function proxyConfig(): ProxyConfig {
 // Demo saves live only in this module's browser session, never in real user config.
 let demoProxyConfig: ProxyConfig | null = null;
 
+/**
+ * 演示用的临期积分扫描：用页面里已有的假积分包数据算一份排行榜，
+ * 口径与 Rust 侧 `expiry_priority.rs` 一致（Asia/Shanghai 自然日分桶 → 桶内总量降序），
+ * 只为了让演示 / 截图模式能渲染整个「临期优先」区块。
+ */
+function demoExpiryPriorityScan(edition: string, deadline: string) {
+  const demoUidByAccountId: Record<string, string> = {
+    "demo-account-a": "demo-user-001",
+    "demo-account-c": "demo-user-003",
+  };
+  const offset = 8 * 3600 * 1000;
+  const valid = /^\d{4}-\d{2}-\d{2}$/.test(deadline);
+  const deadlineEnd = valid ? Date.parse(`${deadline}T23:59:59.999+08:00`) : NaN;
+  const latest = deadlineEnd + offset;
+  const dayStart = (ts: number) => Math.floor((ts + offset) / 86400000) * 86400000 - offset;
+  const list = accounts
+    .filter((a) => demoUidByAccountId[a.id] && a.group === "proxy" && (a.edition ?? "domestic") === edition)
+    .map((a) => {
+      const buckets = new Map<number, {
+        day: number;
+        earliest_expire_at: number;
+        total: number;
+        packages: Array<{ name: string; remaining: number; expire_at: number }>;
+      }>();
+      const accountIdx = Math.max(0, accounts.findIndex((x) => x.id === a.id));
+      const packages = creditPackages[accountIdx] ?? [];
+      if (Number.isFinite(deadlineEnd)) {
+        for (const [name, , remaining, expireDays] of packages) {
+          const expireAt = futureAt(expireDays);
+          if (remaining <= 0 || expireAt > latest) continue;
+          const day = dayStart(expireAt);
+          const bucket = buckets.get(day) ?? { day, earliest_expire_at: expireAt, total: 0, packages: [] };
+          bucket.total += remaining;
+          bucket.earliest_expire_at = Math.min(bucket.earliest_expire_at, expireAt);
+          bucket.packages.push({ name, remaining, expire_at: expireAt });
+          buckets.set(day, bucket);
+        }
+      }
+      const ordered = [...buckets.values()].sort((x, y) => x.day - y.day || y.total - x.total);
+      return {
+        account_id: demoUidByAccountId[a.id],
+        account_name: a.nickname ?? a.email ?? a.id,
+        buckets: ordered,
+        total_expiring: ordered.reduce((sum, b) => sum + b.total, 0),
+        earliest_expire_at: ordered[0]?.earliest_expire_at ?? null,
+      };
+    })
+    .sort((x, y) => {
+      const bx = x.buckets[0];
+      const by = y.buckets[0];
+      if (!bx && !by) return 0;
+      if (!bx) return 1;
+      if (!by) return -1;
+      return bx.day - by.day || by.total - bx.total || x.account_id.localeCompare(y.account_id);
+    });
+  return {
+    ok: valid,
+    scanned_at: Date.now(),
+    deadline,
+    key: `${edition}:${deadline}`,
+    accounts: valid ? list : [],
+  };
+}
+
 function proxyStatus(): ProxyStatus {
   const n = (ed: string) =>
     accounts.filter((a) => a.group === "proxy" && (a.edition ?? "domestic") === ed).length;
@@ -785,6 +849,33 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "get_proxy_status": return proxyStatus();
     case "get_proxy_usage": return proxyUsage();
     case "get_proxy_models": return proxyModels();
+    case "scan_proxy_expiry_priority": return demoExpiryPriorityScan(
+      args?.edition === "international" ? "international" : "domestic",
+      String(args?.deadline ?? ""),
+    );
+    case "get_proxy_expiry_priority_snapshot": return demoExpiryPriorityScan(
+      args?.edition === "international" ? "international" : "domestic",
+      String(args?.deadline ?? ""),
+    );
+    case "get_proxy_expiry_priority_preview": {
+      const edition = args?.edition === "international" ? "international" : "domestic";
+      const scan = demoExpiryPriorityScan(edition, "2026-12-31");
+      const order = scan.accounts.map((a) => a.account_id);
+      return {
+        ok: true,
+        edition,
+        enabled: false,
+        deadline: "2026-12-31",
+        current_uid: order[0] ?? null,
+        next_uid: order[1] ?? null,
+        order,
+        active_window_ms: 90_000,
+        active: order[0]
+          ? [{ uid: order[0], model: "deepseek-v4.1-flash", ts: Date.now() }]
+          : [],
+        frozen: {},
+      };
+    }
     case "cache_move_plan": return cacheMovePlan();
     case "cache_move_verify": return cacheVerify();
     case "cache_move_backups": return { backups: [] };

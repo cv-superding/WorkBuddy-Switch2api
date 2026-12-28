@@ -1,7 +1,7 @@
 import { t } from "@/lib/i18n";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
+import { ArrowRight, CalendarClock, Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -26,6 +26,9 @@ import {
   accountGroupLabel,
   EDITIONS,
   type AccountMeta,
+  type ExpiryPriorityFrozenModel,
+  type ExpiryPriorityPreview,
+  type ExpiryPriorityScanResult,
   type ProxyConfig,
   type ProxyEndpoint,
   type ProxyEndpointStatus,
@@ -473,6 +476,195 @@ function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fall
   return null;
 }
 
+/** 同一临期榜里的账号展示名：优先用账号库里的统一展示名，找不到回退快照里的名字 / uid 前 8 位。 */
+function expiryRankName(accounts: AccountMeta[], accountId: string, fallback?: string): string {
+  const acc = accounts.find((a) => (a.uid && a.uid === accountId) || a.id === accountId);
+  return acc ? displayName(acc) : fallback || accountId.slice(0, 8);
+}
+
+/** 临期榜里某个到期日桶的标签：`MM-DD（周X）`，按 Asia/Shanghai 自然日展示。 */
+function expiryBucketLabel(dayMs: number): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+  }).format(new Date(dayMs));
+}
+
+/** 毫秒时间戳 → `YYYY-MM-DD HH:mm`（Asia/Shanghai），用于「扫描于」「最早到期」等提示。 */
+function shanghaiDateTime(ms?: number | null): string {
+  if (!ms) return "";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+/** 临期优先弹窗：从「参与轮转」行右侧按钮打开 —— 开关 + 截止日 + 扫描 + 临期排行榜。 */
+function ExpiryPriorityDialog({
+  open,
+  onOpenChange,
+  edition,
+  enabled,
+  deadline,
+  result,
+  scanning,
+  onToggle,
+  onDeadlineChange,
+  onScan,
+  accounts,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  edition: "domestic" | "international";
+  enabled: boolean;
+  deadline: string;
+  result: ExpiryPriorityScanResult | null;
+  scanning: boolean;
+  onToggle: (on: boolean) => void;
+  onDeadlineChange: (value: string) => void;
+  onScan: () => void;
+  accounts: AccountMeta[];
+}) {
+  const ranked = result?.accounts ?? [];
+  const rankedWithBuckets = ranked.filter((a) => a.buckets.length > 0);
+  const unranked = ranked.length - rankedWithBuckets.length;
+  const sameKey = result?.ok && result.key === `${edition}:${deadline.trim()}`;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{t("临期优先")}</DialogTitle>
+          <DialogDescription>
+            {t("按最早到期桶优先选号，仅影响新会话；快照 5 分钟内有效，点「扫描临期」才重新查询")}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2">
+            <Label htmlFor={`proxy-expiry-priority-${edition}`} className="text-[13px] leading-4">
+              {t("开启临期优先")}
+            </Label>
+            <Switch
+              id={`proxy-expiry-priority-${edition}`}
+              checked={enabled}
+              onCheckedChange={onToggle}
+              aria-label={t("临期优先")}
+            />
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Input
+              id={`proxy-expiry-deadline-${edition}`}
+              type="date"
+              value={deadline}
+              onChange={(e) => onDeadlineChange(e.target.value)}
+              className="h-8 w-full sm:w-44"
+              aria-label={t("截止日")}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 shrink-0"
+              onClick={onScan}
+              disabled={scanning || !enabled || !/^\d{4}-\d{2}-\d{2}$/.test(deadline.trim())}
+              title={t("按当前「参与轮转」的账号查询一次到期积分，并生成临期榜")}
+            >
+              {scanning ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+              {t("扫描临期")}
+            </Button>
+            <span className="text-xs text-muted-foreground/70">
+              {t("截止日（含当天）前到期的积分包才计入临期榜")}
+            </span>
+          </div>
+
+          {result ? (
+            !result.ok ? (
+              <p className="text-xs text-destructive">
+                {t("扫描失败：截止日格式应为 YYYY-MM-DD")}
+              </p>
+            ) : (
+              <div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                  <span>{t("扫描于 {p0}", { p0: shanghaiDateTime(result.scanned_at) })}</span>
+                  <span>·</span>
+                  <span>{t("截止 {p0}", { p0: result.deadline })}</span>
+                  <span>·</span>
+                  <span>
+                    {t("计入临期 {p0} 个账号", { p0: rankedWithBuckets.length })}
+                    {unranked > 0 ? t("，其余 {p0} 个无临期包", { p0: unranked }) : ""}
+                  </span>
+                  {!sameKey ? (
+                    <span className="text-amber-600">{t("（截止日或版本已改动，请重新扫描）")}</span>
+                  ) : Date.now() - result.scanned_at > 5 * 60 * 1000 ? (
+                    <span className="text-amber-600">{t("（已过期，回退轮转，请重新扫描）")}</span>
+                  ) : null}
+                </div>
+                {rankedWithBuckets.length === 0 ? (
+                  <p className="mt-2 rounded-lg border border-border/60 px-3 py-2 text-xs text-muted-foreground">
+                    {t("当前没有在该截止日前到期的积分包，选号将回退匀速轮转")}
+                  </p>
+                ) : (
+                  <ol className="mt-2 divide-y divide-border/40 overflow-hidden rounded-lg border border-border/60">
+                    {rankedWithBuckets.map((acc, idx) => (
+                      <li key={acc.account_id} className="flex items-start gap-3 px-3 py-2">
+                        <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium tabular-nums text-muted-foreground">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[13px] leading-4">
+                              {expiryRankName(accounts, acc.account_id, acc.account_name)}
+                            </span>
+                            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                              {t("临期共 {p0}", { p0: num(acc.total_expiring) })}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-1.5">
+                            {acc.buckets.map((bucket) => (
+                              <span
+                                key={bucket.day}
+                                className="inline-flex items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-4"
+                                title={(bucket.packages ?? [])
+                                  .map((p) => `${p.name} ${num(p.remaining)}`)
+                                  .join("\n")}
+                              >
+                                <span className="text-muted-foreground">{expiryBucketLabel(bucket.day)}</span>
+                                <span className="tabular-nums font-medium">{num(bucket.total)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            )
+          ) : (
+            <p className="text-xs text-muted-foreground/70">
+              {t("尚无扫描快照。打开开关后点击「扫描临期」生成排行榜即可生效")}
+            </p>
+          )}
+        </div>
+
+        <DialogFooter className="sm:justify-between">
+          <span className="text-xs text-muted-foreground">{t("开关与截止日改动请点本页「保存」生效；扫描会立即生成快照")}</span>
+          <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            {t("关闭")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export default function ApiProxyPage({
   edition,
 }: {
@@ -494,6 +686,14 @@ export default function ApiProxyPage({
   const [st, setSt] = useState<ProxyStatus | null>(null);
   const [accounts, setAccounts] = useState<AccountMeta[]>([]);
   const [usage, setUsage] = useState<ProxyUsage | null>(null);
+  /** 临期积分优先：最近一次扫描结果（排行榜），以及扫描中状态。 */
+  const [expiryOpen, setExpiryOpen] = useState(false);
+  const [expiryResult, setExpiryResult] = useState<ExpiryPriorityScanResult | null>(null);
+  const [expiryScanning, setExpiryScanning] = useState(false);
+  /** 参与轮转账号池的「反代在用 / 下一个优选」两个标（只读预览，不触发扫描）。 */
+  const [expiryPreview, setExpiryPreview] = useState<ExpiryPriorityPreview | null>(null);
+  const [expiryPreviewLoading, setExpiryPreviewLoading] = useState(false);
+  const expiryEpoch = useRef(0);
   const [saving, setSaving] = useState(false);
   const [resettingUsage, setResettingUsage] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
@@ -510,6 +710,8 @@ export default function ApiProxyPage({
   useEffect(() => {
     lifecycle.current += 1;
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
+    setExpiryResult(null); setExpiryScanning(false); setExpiryOpen(false); setExpiryPreview(null);
+    setExpiryPreviewLoading(false);
     setLoadErrors({}); setClearOpen(false);
     void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
     // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示估算倍率。
@@ -532,6 +734,43 @@ export default function ApiProxyPage({
     return () => { lifecycle.current += 1; };
   }, [edition]);
 
+  // 参与轮转账号池的两个标（反代在用 / 下一个优选）：只读预览，不触发扫描或刷新 token。
+  // 支持手动刷新，同时每 30 秒自动跟随反代用量变化。
+  const refreshExpiryPreview = useCallback(async (manual = false) => {
+    const life = lifecycle.current;
+    // 自动轮询不转圈，只有手动点刷新才进入 loading 状态。
+    if (manual) setExpiryPreviewLoading(true);
+    try {
+      const res = await api.getProxyExpiryPriorityPreview(edition);
+      if (life === lifecycle.current) {
+        setExpiryPreview(res);
+        if (manual) toast.success(t("刷新成功"));
+      }
+    } catch (e) {
+      if (life === lifecycle.current) {
+        setExpiryPreview(null);
+        if (manual) toast.error(t("刷新失败"), { description: api.asError(e) });
+      }
+    } finally {
+      if (manual && life === lifecycle.current) setExpiryPreviewLoading(false);
+    }
+  }, [edition]);
+
+  useEffect(() => {
+    const tick = () => {
+      // 页面不可见时跳过轮询，切回前台立即补刷一次。
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshExpiryPreview();
+    };
+    tick();
+    const timer = window.setInterval(tick, 15_000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
+    };
+  }, [refreshExpiryPreview]);
+
   function loadError(area: keyof typeof loadErrors, error?: unknown) {
     setLoadErrors((prev) => ({ ...prev, [area]: error === undefined ? undefined : api.asError(error) }));
   }
@@ -539,6 +778,17 @@ export default function ApiProxyPage({
   function usageAccountLabel(uid: string, nickname?: string) {
     const acc = accounts.find((a) => (a.uid && a.uid === uid) || a.id === uid);
     return acc ? displayName(acc) : nickname || uid.slice(0, 8);
+  }
+  /** 冻结恢复时间：当天只显示 HH:mm，同年跨天补 MM-DD，跨年补完整日期。 */
+  function formatResumeTime(ms: number) {
+    const d = new Date(ms);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const sameYear = d.getFullYear() === now.getFullYear();
+    if (!sameYear) return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+    const sameDay = d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? clock : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
   }
   const modelMetaById = useMemo(() => {
     const map: Record<string, ProxyModelMeta> = {};
@@ -612,8 +862,19 @@ export default function ApiProxyPage({
         throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
       const draft = cfg[edition];
+      // 临期优先：老配置里可能没有这个字段，统一补齐后再提交（后端用 serde default 也能兼容）。
+      const expiryPriority = {
+        enabled: Boolean(draft.expiry_priority?.enabled),
+        deadline: draft.expiry_priority?.deadline?.trim() ?? "",
+      };
+      if (expiryPriority.enabled && !/^\d{4}-\d{2}-\d{2}$/.test(expiryPriority.deadline)) {
+        throw new Error(t("已开启临期优先，请先选择截止日（YYYY-MM-DD）"));
+      }
       const snapshot: ProxyEndpoint = {
-        ...draft, listen: normalizedListen(draft.listen, edition),
+        // 把展开的草稿里可能缺失的新字段补上默认值（老后端返回的 endpoint 没有 expiry_priority）
+        ...draft,
+        expiry_priority: expiryPriority,
+        listen: normalizedListen(draft.listen, edition),
         accounts: accountMode === "all" ? [] : [...draft.accounts],
         aliases: parseAliases(draft.aliases), extra_models: parseModels(draft.extra_models),
         api_keys: draft.api_keys.map((key) => ({ ...key, models: parseModels(key.models) })),
@@ -632,6 +893,8 @@ export default function ApiProxyPage({
       } else {
         setMsg({ type: "ok", text: t("已保存并生效") });
       }
+      // 临期开关/截止日可能变了：保存后立即刷新账号池标识。
+      void refreshExpiryPreview();
       await loadStatus();
     } catch (e) { if (life === lifecycle.current) setMsg({ type: "err", text: api.asError(e) }); }
     finally { busyRef.current = false; setSaving(false); }
@@ -700,6 +963,66 @@ export default function ApiProxyPage({
           }
         : prev,
     );
+  }
+
+  /** 临期优先配置的当前草稿（老配置可能还没有这个字段）。 */
+  const expiryCfg = ep?.expiry_priority ?? { enabled: false, deadline: "" };
+  function patchExpiryPriority(patch: Partial<{ enabled: boolean; deadline: string }>) {
+    if (!ep) return;
+    patchEndpoint({
+      expiry_priority: {
+        ...expiryCfg,
+        ...patch,
+      },
+    });
+  }
+  /** 打开弹窗：只读加载已保存的上次扫描快照；只有点「扫描临期」才重新查询上游。 */
+  async function openExpiryDialog() {
+    const life = lifecycle.current;
+    setExpiryOpen(true);
+    if (!expiryCfg.enabled) {
+      setExpiryResult(null);
+      return;
+    }
+    try {
+      const res = await api.getProxyExpiryPrioritySnapshot(edition, expiryCfg.deadline.trim());
+      if (life === lifecycle.current) setExpiryResult(res);
+    } catch {
+      if (life === lifecycle.current) setExpiryResult(null);
+    }
+  }
+
+  /** 扫描临期积分：对当前「参与轮转」的账号跑一次与「到期查询」同一条链路，生成临期榜并落盘快照。 */
+  async function scanExpiryPriority() {
+    if (!expiryCfg.enabled || busyRef.current || expiryScanning) return;
+    const deadline = expiryCfg.deadline.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline)) {
+      setMsg({ type: "err", text: t("请先选择截止日（YYYY-MM-DD）") });
+      return;
+    }
+    const run = ++expiryEpoch.current;
+    const life = lifecycle.current;
+    setExpiryScanning(true);
+    setMsg(null);
+    try {
+      const res = await api.scanProxyExpiryPriority(edition, deadline);
+      if (life !== lifecycle.current || run !== expiryEpoch.current) return;
+      setExpiryResult(res);
+      if (!res.ok) {
+        setMsg({ type: "err", text: t("临期扫描失败：请检查截止日格式") });
+      } else {
+        const hit = res.accounts.filter((a) => a.buckets.length > 0).length;
+        setMsg({ type: "ok", text: t("临期扫描完成：{p0} 个账号有临期积分", { p0: hit }) });
+        // 新快照落盘后立刻更新账号池的「下一个优选」，不用等 15 秒轮询。
+        void refreshExpiryPreview();
+      }
+    } catch (e) {
+      if (life === lifecycle.current && run === expiryEpoch.current) {
+        setMsg({ type: "err", text: api.asError(e) });
+      }
+    } finally {
+      if (life === lifecycle.current && run === expiryEpoch.current) setExpiryScanning(false);
+    }
   }
 
   function setUpstreamProxy(value: string) {
@@ -833,16 +1156,41 @@ export default function ApiProxyPage({
                     <div className="text-xs text-muted-foreground">
                       {t("参与轮转")} <span className="font-medium text-foreground">{ep?.accounts.length ?? 0}</span> / {editionAccounts.length} 个账号
                     </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8"
-                      onClick={selectProxyGroup}
-                      disabled={busy || !editionAccounts.some((a) => a.group === "proxy")}
-                    >
-                      <Users className="size-3.5" />
-                      {t("只选「反代API」分组")}
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant={expiryCfg.enabled ? "default" : "outline"}
+                        size="sm"
+                        className="h-8"
+                        onClick={() => void openExpiryDialog()}
+                        title={t("指定截止日前到期的积分优先使用（点此设置截止日并扫描）")}
+                      >
+                        <CalendarClock className="size-3.5" />
+                        {t("临期优先")}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8"
+                        onClick={selectProxyGroup}
+                        disabled={busy || !editionAccounts.some((a) => a.group === "proxy")}
+                      >
+                        <Users className="size-3.5" />
+                        {t("只选「反代API」分组")}
+                      </Button>
+                      {expiryCfg.enabled ? (
+                        <Button
+                          variant="outline"
+                          size="icon"
+                          className="size-8"
+                          onClick={() => void refreshExpiryPreview(true)}
+                          disabled={expiryPreviewLoading}
+                          title={t("刷新「反代在用 / 下一个优选」标识")}
+                          aria-label={t("刷新选中状态标识")}
+                        >
+                          <RefreshCw className={cn("size-3.5", expiryPreviewLoading && "animate-spin")} />
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
 
                   {groups.map((g) => (
@@ -854,24 +1202,86 @@ export default function ApiProxyPage({
                       <div className="divide-y divide-border/40">
                         {g.items.map((a) => {
                           const uid = a.uid ?? "";
+                          const activeModels =
+                            expiryPreview?.active
+                              ?.filter((x) => x.uid === uid)
+                              .map((x) => x.model) ?? [];
+                          const frozenList = expiryPreview?.frozen?.[uid] ?? [];
+                          const frozenNames = new Set(frozenList.map((f) => f.model));
+                          const modelChips: {
+                            key: string;
+                            model: string;
+                            frozen: ExpiryPriorityFrozenModel | null;
+                          }[] = [
+                            ...activeModels
+                              .filter((m) => !frozenNames.has(m))
+                              .map((m) => ({ key: `active-${m}`, model: m, frozen: null })),
+                            ...frozenList.map((f) => ({ key: `frozen-${f.model}`, model: f.model, frozen: f })),
+                          ];
                           return (
                             <div key={a.id} className="flex items-center justify-between gap-3 px-3 py-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate text-[13px] leading-4">
-                                    {displayName(a)}
-                                  </span>
-                                  {!g.byEdition ? (
-                                    <Badge
-                                      variant="secondary"
-                                      className="h-4 shrink-0 border-0 px-1 text-[10px] leading-4"
-                                    >
-                                      {editionLabelOf(a)}
-                                    </Badge>
+                              <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-[13px] leading-4">
+                                      {displayName(a)}
+                                    </span>
+                                    {!g.byEdition ? (
+                                      <Badge
+                                        variant="secondary"
+                                        className="h-4 shrink-0 border-0 px-1 text-[10px] leading-4"
+                                      >
+                                        {editionLabelOf(a)}
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  {a.needsRelogin ? (
+                                    <div className="text-xs text-amber-600">{t("需要重新登录，不会参与")}</div>
                                   ) : null}
                                 </div>
-                                {a.needsRelogin ? (
-                                  <div className="text-xs text-amber-600">{t("需要重新登录，不会参与")}</div>
+                                {modelChips.length > 0 ||
+                                (expiryPreview?.enabled === true && uid && uid === expiryPreview.next_uid) ? (
+                                  <div className="flex shrink-0 flex-col items-start gap-0.5">
+                                    {expiryPreview?.enabled === true && uid && uid === expiryPreview.next_uid ? (
+                                      <Badge
+                                        variant="secondary"
+                                        className="h-4 shrink-0 gap-0.5 border-0 bg-amber-500/15 px-1 text-[10px] leading-4 text-amber-800 dark:text-amber-300"
+                                        title={t("临期优先快照下，下一个新会话预计优先选用此账号（已排除所有在用账号）")}
+                                      >
+                                        <ArrowRight className="size-2.5" />
+                                        {t("下一个优选")}
+                                      </Badge>
+                                    ) : null}
+                                    {modelChips.map((c) => (
+                                      <span key={c.key} className="inline-flex shrink-0 items-center">
+                                        {c.frozen ? (
+                                          (() => {
+                                            const resumeAt =
+                                              c.frozen.resumeAtMs ?? Date.now() + c.frozen.remainingMs;
+                                            return (
+                                              <span
+                                                className="rounded bg-rose-500/10 px-1 text-[11px] leading-4 text-rose-700 dark:text-rose-300"
+                                                title={t("该模型用量已用满，预计 {p0} 恢复", {
+                                                  p0: new Date(resumeAt).toLocaleString("zh-CN"),
+                                                })}
+                                              >
+                                                [{c.model}] · {formatResumeTime(resumeAt)} {t("恢复")}
+                                              </span>
+                                            );
+                                          })()
+                                        ) : (
+                                          <span
+                                            className="rounded bg-emerald-500/10 px-1 text-[11px] leading-4 text-emerald-700 dark:text-emerald-300"
+                                            title={t("该入口最近 {p0} 秒内反代请求正在使用此模型", {
+                                              p0: Math.round((expiryPreview?.active_window_ms ?? 90_000) / 1000),
+                                            })}
+                                          >
+                                            [{c.model}]
+                                          </span>
+                                        )}
+                                      </span>
+                                    ))}
+                                  </div>
                                 ) : null}
                               </div>
                               <Switch
@@ -1131,6 +1541,20 @@ export default function ApiProxyPage({
           </DialogContent>
         </Dialog>
       ) : null}
+
+      <ExpiryPriorityDialog
+        open={expiryOpen}
+        onOpenChange={(v) => { if (!busyRef.current) setExpiryOpen(v); }}
+        edition={edition}
+        enabled={Boolean(expiryCfg.enabled)}
+        deadline={expiryCfg.deadline ?? ""}
+        result={expiryResult}
+        scanning={expiryScanning}
+        onToggle={(on) => patchExpiryPriority({ enabled: on })}
+        onDeadlineChange={(value) => patchExpiryPriority({ deadline: value })}
+        onScan={() => void scanExpiryPriority()}
+        accounts={accounts}
+      />
 
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
         <DialogContent className="max-w-2xl">
