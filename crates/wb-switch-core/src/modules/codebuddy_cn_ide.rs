@@ -434,7 +434,7 @@ fn keep_windows_cn_row(row: &process::WindowsProcessRow) -> bool {
         || (!path_s.is_empty() && is_codebuddy_cn_windows_exe(&path_s))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(test, target_os = "windows"))]
 fn is_existing_cn_exe(path: &Path) -> bool {
     path.is_file() && is_codebuddy_cn_windows_exe(&path.to_string_lossy())
 }
@@ -453,6 +453,15 @@ fn preferred_windows_cn_exe(paths: impl IntoIterator<Item = PathBuf>) -> Option<
         }
     }
     fallback
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_cn_launch_target(
+    previous: Option<PathBuf>,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    // 同一次重启优先使用刚关闭的客户端，文件已移走时再查找其他安装。
+    previous.filter(|path| is_existing_cn_exe(path)).or_else(discover)
 }
 
 #[cfg(target_os = "windows")]
@@ -794,12 +803,15 @@ fn close_codebuddy_cn_macos(timeout_secs: i64) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String> {
+fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<Option<PathBuf>, String> {
     let rows = windows_cn_process_rows();
     if rows.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
+    let previous = preferred_windows_cn_exe(
+        rows.into_iter().filter_map(|row| row.exe_path).filter(|p| p.is_file()),
+    );
     for pid in &pids {
         let pid_s = pid.to_string();
         let _ = run_cmd("taskkill", &["/PID", &pid_s, "/T"], 10);
@@ -810,7 +822,7 @@ fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String> {
     let graceful_budget = Duration::from_secs(8).min(timeout);
     let remaining = process::wait_windows_pids_gone(&pids, graceful_budget);
     if remaining.is_empty() {
-        return Ok(());
+        return Ok(previous);
     }
 
     for pid in &remaining {
@@ -822,7 +834,7 @@ fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String> {
         .max(Duration::from_secs(1));
     let leftover = process::wait_windows_pids_gone(&remaining, rest);
     if leftover.is_empty() {
-        return Ok(());
+        return Ok(previous);
     }
     Err("CodeBuddy CN 进程无法关闭，请手动结束 CodeBuddy CN 进程".to_string())
 }
@@ -854,9 +866,13 @@ fn close_codebuddy_cn_linux(timeout_secs: i64) -> Result<(), String> {
 }
 
 pub fn close_codebuddy_cn(timeout_secs: i64) -> Result<(), String> {
+    close_codebuddy_cn_for_restart(timeout_secs).map(|_| ())
+}
+
+fn close_codebuddy_cn_for_restart(timeout_secs: i64) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
-        close_codebuddy_cn_macos(timeout_secs)
+        close_codebuddy_cn_macos(timeout_secs).map(|_| None)
     }
     #[cfg(target_os = "windows")]
     {
@@ -864,7 +880,7 @@ pub fn close_codebuddy_cn(timeout_secs: i64) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        close_codebuddy_cn_linux(timeout_secs)
+        close_codebuddy_cn_linux(timeout_secs).map(|_| None)
     }
 }
 
@@ -951,13 +967,17 @@ fn launch_codebuddy_cn_macos() -> Result<(), String> {
 }
 
 pub fn launch_codebuddy_cn() -> Result<(), String> {
+    launch_codebuddy_cn_from(None)
+}
+
+fn launch_codebuddy_cn_from(_previous: Option<PathBuf>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         launch_codebuddy_cn_macos()
     }
     #[cfg(target_os = "windows")]
     {
-        let exe = windows_cn_exe_path_resolved().ok_or_else(|| {
+        let exe = windows_cn_launch_target(_previous, windows_cn_exe_path_resolved).ok_or_else(|| {
             "未找到 WorkBuddy Code CN 或 CodeBuddy CN。请检查 %LOCALAPPDATA%\\Programs 下的安装目录，或先手动打开客户端后重试。".to_string()
         })?;
         if !is_existing_cn_exe(&exe) {
@@ -1111,10 +1131,12 @@ pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> 
         ));
     }
 
-    if restart {
+    let previous_exe = if restart {
         eprintln!("[codebuddy-cn-ide] closing CodeBuddy CN…");
-        close_codebuddy_cn(20)?;
-    }
+        close_codebuddy_cn_for_restart(20)?
+    } else {
+        None
+    };
 
     let session = build_session_json(&acc);
     eprintln!("[codebuddy-cn-ide] injecting secret…");
@@ -1132,7 +1154,7 @@ pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> 
 
     if restart {
         eprintln!("[codebuddy-cn-ide] launching CodeBuddy CN…");
-        launch_codebuddy_cn()?;
+        launch_codebuddy_cn_from(previous_exe)?;
     }
 
     Ok(json!({
@@ -1319,6 +1341,29 @@ function Get-ChildItem($LiteralPath) {
         assert!(paths.contains(&r"C:\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe"));
         assert!(paths.contains(&r"C:\Programs\CodeBuddy CN\CodeBuddy CN.exe"));
         assert!(!output.contains(r"C:\Programs\WorkBuddy Code\"));
+    }
+
+    #[test]
+    fn windows_cn_restart_reuses_running_install_until_removed() {
+        let root = std::env::temp_dir().join(format!("wb-cn-restart-{}", uuid::Uuid::new_v4()));
+        let old = root.join("custom dir").join("CodeBuddy CN.exe");
+        let new = root.join("Programs").join("WorkBuddy Code CN.exe");
+        for path in [&old, &new] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        let discover = || {
+            preferred_windows_cn_exe([old.clone(), new.clone()].into_iter().filter(|p| p.is_file()))
+        };
+        let running = preferred_windows_cn_exe([old.clone()]);
+        let restart = windows_cn_launch_target(running.clone(), discover);
+        let cold_start = windows_cn_launch_target(None, discover);
+        std::fs::remove_file(&old).unwrap();
+        let after_removal = windows_cn_launch_target(running, discover);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(restart, Some(old));
+        assert_eq!(cold_start.as_ref(), Some(&new));
+        assert_eq!(after_removal, Some(new));
     }
 
     #[test]
