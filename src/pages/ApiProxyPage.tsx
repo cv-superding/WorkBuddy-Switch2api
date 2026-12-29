@@ -1415,7 +1415,7 @@ export default function ApiProxyPage({
         <TabsContent value="client" forceMount hidden={tab !== "client"} className="space-y-4">
           {savedEndpoint && ep && (
             <AgentImport
-              key={JSON.stringify([edition, savedEndpoint.importRevision])}
+              key={edition}
               edition={edition}
               endpoint={savedEndpoint}
               catalog={catalog}

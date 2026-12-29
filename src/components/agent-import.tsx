@@ -10,9 +10,19 @@ import { cn } from "@/lib/utils";
 type Agent = api.AgentImportRequest["agent"];
 interface ImportFeedback {
   model: string;
+  revision?: string;
   result?: api.AgentImportResult;
   error?: string;
   copied?: boolean;
+}
+interface KeyIdentity {
+  kind: "main" | "extra" | "none";
+  value: string;
+}
+interface KeyOption {
+  value: string;
+  label: string;
+  identity: KeyIdentity;
 }
 
 interface Props {
@@ -57,8 +67,16 @@ export function AgentImport({
   edition, endpoint, catalog, selected, setSelected, pending, setPending,
   running, dirty, loading, refresh, configure,
 }: Props) {
+  const alternatives: KeyOption[] = (endpoint.api_keys ?? []).flatMap((key, index) => key.key.trim()
+    ? [{ value: String(index), label: key.note?.trim() || t("额外 Key {n}", { n: index + 1 }), identity: { kind: "extra" as const, value: key.key } }] : []);
+  const keys: KeyOption[] = endpoint.api_key.trim()
+    ? [{ value: "main", label: t("主 Key"), identity: { kind: "main", value: endpoint.api_key } }, ...alternatives]
+    : alternatives;
+  const requiresKey = keys.length > 0;
+  if (!requiresKey) keys.push({ value: "none", label: t("不鉴权"), identity: { kind: "none", value: "" } });
   const [agent, setAgent] = useState<Agent>("opencode");
-  const [keyChoice, setKeyChoice] = useState("");
+  // Match a selected credential by identity after saved rows move or disappear.
+  const [keyChoice, setKeyChoice] = useState<KeyIdentity>(() => keys[0].identity);
   const [feedback, setFeedback] = useState<ImportFeedback | null>(null);
   const writing = useRef(false);
   const desktop = api.isDesktop() && !api.isDemoMode();
@@ -74,16 +92,14 @@ export function AgentImport({
     if (!selected && model) setSelected(model);
   }, [selected, model, setSelected]);
   const validModel = !!model && models.includes(model);
-  const { result, error, copied } = validModel && feedback?.model === model ? feedback : {};
-  const alternatives = (endpoint.api_keys ?? []).flatMap((key, index) => key.key.trim()
-    ? [{ value: String(index), label: key.note?.trim() || t("额外 Key {n}", { n: index + 1 }) }] : []);
-  const keys = endpoint.api_key.trim() ? [{ value: "main", label: t("主 Key") }, ...alternatives] : alternatives;
-  const choice = keyChoice || keys[0]?.value || "";
-  const keyIndex = choice && choice !== "main" ? Number(choice) : null;
+  const { result, error, copied } = validModel && feedback?.model === model && feedback?.revision === endpoint.importRevision ? feedback : {};
+  const chosen = keys.find(key => key.identity.kind === keyChoice.kind && key.identity.value === keyChoice.value);
+  const choice = chosen?.value ?? "";
+  const keyIndex = choice && choice !== "main" && choice !== "none" ? Number(choice) : null;
   const claude = agent === "claude";
   const profile = '.wb-switch/agents/claude-' + edition + '.json';
   const command = 'claude --settings "$HOME/' + profile + '"';
-  const disabled = !desktop || dirty || !running || !validModel || loading || pending || !endpoint.importRevision;
+  const disabled = !desktop || dirty || !running || !validModel || !chosen || loading || pending || !endpoint.importRevision;
 
   function clearFeedback() {
     setFeedback(null);
@@ -91,8 +107,8 @@ export function AgentImport({
 
   // The catalog can change the selection without firing the form's change event.
   useEffect(() => {
-    if (feedback && (feedback.model !== model || !validModel)) setFeedback(null);
-  }, [feedback, model, validModel]);
+    if (feedback && (feedback.model !== model || !validModel || feedback.revision !== endpoint.importRevision)) setFeedback(null);
+  }, [feedback, model, validModel, endpoint.importRevision]);
 
   async function write() {
     if (disabled || writing.current || !endpoint.importRevision) return;
@@ -101,13 +117,13 @@ export function AgentImport({
     clearFeedback();
     try {
       const saved = await api.importAgentModel({ agent, model, edition, listen: endpoint.listen, keyIndex, revision: endpoint.importRevision });
-      setFeedback({ model, result: saved });
+      setFeedback({ model, revision: endpoint.importRevision, result: saved });
     } catch (e) {
       const code = api.asError(e);
       const message = Object.prototype.hasOwnProperty.call(errors, code)
         ? errors[code]
         : "写入失败，请检查配置目录的权限和可用空间。";
-      setFeedback({ model, error: message });
+      setFeedback({ model, revision: endpoint.importRevision, error: message });
     } finally {
       writing.current = false;
       setPending(false);
@@ -125,7 +141,7 @@ export function AgentImport({
     }
     // A late clipboard response belongs only to the import that initiated it.
     setFeedback(current => current?.result === result
-      ? { model, result, copied: success, error: success ? undefined : "复制失败" }
+      ? { ...current, copied: success, error: success ? undefined : "复制失败" }
       : current);
   }
 
@@ -152,7 +168,7 @@ export function AgentImport({
             </button>
           ))}
         </div>
-        <div className={cn("grid gap-3", keys.length > 0 && "sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]")}>
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <label className="min-w-0 space-y-1.5 text-xs font-medium">
             <span className="block">{t("模型 ID")}</span>
             <select aria-label={t("模型 ID")} value={validModel ? model : ""} className={selectStyle} disabled={loading || pending || !models.length}
@@ -161,13 +177,18 @@ export function AgentImport({
               {models.map(id => <option key={id} value={id}>{id}</option>)}
             </select>
           </label>
-          {keys.length > 0 && <label className="min-w-0 space-y-1.5 text-xs font-medium">
+          <label className="min-w-0 space-y-1.5 text-xs font-medium">
             <span className="block">API Key</span>
             <select aria-label="API Key" value={choice} className={selectStyle} disabled={pending}
-              onChange={e => { setKeyChoice(e.target.value); clearFeedback(); }}>
+              onChange={e => {
+                const key = keys.find(item => item.value === e.target.value);
+                if (key) setKeyChoice(key.identity);
+                clearFeedback();
+              }}>
+              {!chosen && <option value="" disabled>{t("请选择")}</option>}
               {keys.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}
             </select>
-          </label>}
+          </label>
         </div>
         <div className="space-y-1.5 rounded-lg bg-muted/50 px-3 py-2.5 text-xs leading-5">
           <code className="block break-all">{clientOrigin(endpoint.listen)}{claude ? "" : "/v1"}</code>
@@ -183,7 +204,7 @@ export function AgentImport({
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="min-w-0 flex-1 basis-52 text-xs leading-5 text-muted-foreground">
-              {keys.length ? t("所选 Key 将以明文保存到本机。修改已有文件前会自动备份。") : t("修改已有文件前会自动备份。")}
+              {requiresKey ? t("所选 Key 将以明文保存到本机。修改已有文件前会自动备份。") : t("修改已有文件前会自动备份。")}
             </p>
             <Button size="sm" disabled={disabled} onClick={write}>
               {pending && <Loader2 className="size-3.5 animate-spin" />}{t("一键导入")}

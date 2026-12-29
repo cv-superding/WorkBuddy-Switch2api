@@ -93,7 +93,7 @@ test("late clipboard responses cannot update a newer Claude import", async t => 
   }
 });
 
-test("dirty endpoint blocks import until save, clears stale key choice and sends the new revision only on import", async t => {
+test("dirty endpoint blocks import until save, retains an unchanged key and sends the new revision only on import", async t => {
   const f = await page(t);
   change(select(f, "API Key"), "1"); f.render(); await write(f); f.render();
   assert.match(text(f.tree), /已导入/);
@@ -105,11 +105,112 @@ test("dirty endpoint blocks import until save, clears stale key choice and sends
   assert.equal(snapshot.api_key, "new-test-value");
   assert.equal("importRevision" in snapshot, false);
   assert.doesNotMatch(text(f.tree), /已导入/);
-  assert.equal(select(f, "API Key").props.value, "main");
+  assert.equal(select(f, "API Key").props.value, "1");
   await write(f);
   assert.equal(requests(f).at(-1).revision, "domestic-r2");
+  assert.equal(requests(f).at(-1).keyIndex, 1);
+});
+
+test("saving preserves the client and resolves the selected Key after earlier Keys are removed", async t => {
+  const cfg = configured();
+  cfg.domestic.api_keys = [
+    { key: "fixture-earlier-key", note: "earlier", models: [] },
+    { key: "fixture-selected-key", note: "selected", models: [] },
+  ];
+  const f = await page(t, { getProxyConfig: async () => cfg });
+  switchTab(f, "client");
+  all(f.tree, node => node.type === "button" && text(node).includes("Claude Code"))[0].props.onClick();
+  change(select(f, "API Key"), "1");
+  f.render();
+  switchTab(f, "settings");
+  all(f.tree, node => node.props?.["aria-label"] === "删除这把 Key")[0].props.onClick();
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  switchTab(f, "client");
+  assert.equal(select(f, "API Key").props.value, "0");
+  await write(f);
+  assert.equal(requests(f).at(-1).agent, "claude");
+  assert.equal(requests(f).at(-1).keyIndex, 0);
+  assert.equal(requests(f).at(-1).revision, "domestic-r2");
+  assert.doesNotMatch(text(f.tree), /fixture-earlier-key|fixture-selected-key/);
+});
+
+test("removing the selected Key requires an explicit replacement before import", async t => {
+  const cfg = configured();
+  cfg.domestic.api_keys = [{ key: "fixture-selected-key", note: "selected", models: [] }];
+  const f = await page(t, { getProxyConfig: async () => cfg });
+  switchTab(f, "client");
+  change(select(f, "API Key"), "0");
+  f.render();
+  switchTab(f, "settings");
+  all(f.tree, node => node.props?.["aria-label"] === "删除这把 Key")[0].props.onClick();
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  switchTab(f, "client");
+  assert.equal(select(f, "API Key").props.value, "");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.equal(requests(f).length, 0);
+  change(select(f, "API Key"), "main");
+  f.render();
+  await write(f);
   assert.equal(requests(f).at(-1).keyIndex, null);
 });
+
+for (const kind of ["main", "extra"]) {
+  test("replacing the selected " + kind + " Key requires confirmation even when its index is unchanged", async t => {
+    const f = await page(t);
+    switchTab(f, "client");
+    if (kind === "extra") change(select(f, "API Key"), "1");
+    f.render();
+    switchTab(f, "settings");
+    const field = kind === "main" ? input(f.tree, "proxy-key-domestic")
+      : all(f.tree, node => node.type === "Input" && node.props.value === "mock-value")[0];
+    change(field, "fixture-replacement-key");
+    f.render();
+    await button(f.tree, "保存").props.onClick();
+    await refresh(f);
+    switchTab(f, "client");
+    assert.equal(select(f, "API Key").props.value, "");
+    assert.equal(button(f.tree, "一键导入").props.disabled, true);
+    await write(f);
+    assert.deepEqual(requests(f), []);
+    change(select(f, "API Key"), kind === "main" ? "main" : "1");
+    f.render();
+    await write(f);
+    assert.equal(requests(f)[0].keyIndex, kind === "main" ? null : 1);
+    assert.equal(requests(f)[0].revision, "domestic-r2");
+    assert.doesNotMatch(text(f.tree), /fixture-replacement-key/);
+  });
+}
+
+for (const authenticated of [false, true]) {
+  test("changing authentication " + (authenticated ? "to none" : "from none") + " requires an explicit import choice", async t => {
+    const cfg = configured();
+    cfg.domestic.api_key = authenticated ? "fixture-original-key" : "";
+    cfg.domestic.api_keys = [];
+    const f = await page(t, { getProxyConfig: async () => cfg });
+    switchTab(f, "client");
+    assert.equal(select(f, "API Key").props.value, authenticated ? "main" : "none");
+    switchTab(f, "settings");
+    change(input(f.tree, "proxy-key-domestic"), authenticated ? "" : "fixture-new-key");
+    f.render();
+    await button(f.tree, "保存").props.onClick();
+    await refresh(f);
+    switchTab(f, "client");
+    assert.equal(select(f, "API Key").props.value, "");
+    assert.equal(button(f.tree, "一键导入").props.disabled, true);
+    await write(f);
+    assert.deepEqual(requests(f), []);
+    change(select(f, "API Key"), authenticated ? "none" : "main");
+    f.render();
+    await write(f);
+    assert.equal(requests(f)[0].keyIndex, null);
+    assert.equal(requests(f)[0].revision, "domestic-r2");
+  });
+}
 
 test("saving local-only routing supersedes in-flight cloud results and filters legacy extras", async t => {
   const old = deferred();
@@ -349,6 +450,31 @@ test("switching tabs during an import keeps the draft and prevents duplicate wri
   assert.equal(select(f, "API Key").props.value, "1");
   assert.match(text(f.tree), /fixture\/claude.json/);
   assert.ok(button(f.tree, "复制启动命令"));
+});
+
+test("saving during an import keeps its write guard and discards the older revision's feedback", async t => {
+  const pending = deferred();
+  const f = await page(t, { importAgentModel: () => pending.promise });
+  switchTab(f, "client");
+  all(f.tree, node => node.type === "button" && text(node).includes("Claude Code"))[0].props.onClick();
+  f.render();
+  const started = write(f);
+  switchTab(f, "settings");
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  switchTab(f, "client");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.equal(requests(f).length, 1);
+  pending.resolve({ path: "fixture/outdated.json", backup: null });
+  await started;
+  f.render();
+  assert.doesNotMatch(text(f.tree), /已导入|fixture[/]outdated.json/);
+  f.api.handlers.importAgentModel = async () => ({ path: "fixture/current.json", backup: null });
+  await write(f);
+  f.render();
+  assert.deepEqual(requests(f).map(request => [request.agent, request.revision]), [["claude", "domestic-r1"], ["claude", "domestic-r2"]]);
+  assert.match(text(f.tree), /fixture[/]current.json/);
 });
 
 test("catalog refresh failure drops stale models and retry recovers", async t => {
