@@ -65,6 +65,15 @@ pub(super) fn merge(
         item.insert("url".into(), json!(url));
         item.insert("apiKey".into(), json!(key));
         item.insert("vendor".into(), json!(VENDOR));
+        let generated_names = [
+            format!("WB Switch (domestic) · {}", request.model),
+            format!("WB Switch (international) · {}", request.model),
+        ];
+        if item.get("name").and_then(Value::as_str)
+            .is_some_and(|name| generated_names.iter().any(|generated| generated == name))
+        {
+            item.insert("name".into(), json!(format!("WB Switch ({}) · {}", request.edition.key(), request.model)));
+        }
         if !compatible_protocol {
             // The documented default is OpenAI Chat Completions. Drop stale
             // routing hints only after the user confirms replacing this model.
@@ -248,6 +257,17 @@ mod tests {
         assert_eq!(root["models"][0]["name"], "Keep this label");
         assert_eq!(root["models"][0]["extra"], json!({"setting": true}));
         assert_eq!(root["models"][0]["id"], "demo/model");
+    }
+
+    #[test]
+    fn replacing_the_edition_updates_the_generated_display_name() {
+        let mut root = imported();
+        let mut request = request();
+        request.edition = Edition::International;
+        request.replace_existing = true;
+        merge(&mut root, &request, "http://127.0.0.1:17864", "international-key").unwrap();
+        assert_eq!(root["models"][0]["name"], "WB Switch (international) · demo/model");
+        assert_eq!(root["models"][0]["url"], "http://127.0.0.1:17864/v1/chat/completions");
     }
 
     #[test]
