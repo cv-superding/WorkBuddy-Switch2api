@@ -9,11 +9,14 @@ import { cn } from "@/lib/utils";
 
 type Agent = api.AgentImportRequest["agent"];
 interface ImportFeedback {
+  agent: Agent;
   model: string;
   revision?: string;
+  credential: KeyIdentity;
   result?: api.AgentImportResult;
   error?: string;
   copied?: boolean;
+  conflict?: boolean;
 }
 interface KeyIdentity {
   kind: "main" | "extra" | "none";
@@ -50,6 +53,8 @@ const errors: Record<string, string> = {
   address: "请使用本机回环地址或通配监听地址。",
   invalidModel: "请选择有效的模型 ID。",
   unsafePath: "配置路径异常，请检查目录和文件是否为符号链接。",
+  configDirectory: "客户端配置目录使用了相对路径，请改为绝对路径后重启。",
+  modelConflict: "该客户端已有同 ID 模型，配置与本次导入不兼容。确认后可备份并替换。",
 };
 
 function clientOrigin(listen: string) {
@@ -62,6 +67,16 @@ function clientOrigin(listen: string) {
 }
 
 const selectStyle = "h-9 w-full min-w-0 truncate rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring/50";
+function positiveTokenLimit(value?: number) {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+const agents: Record<Agent, { name: string; protocol: string }> = {
+  opencode: { name: "OpenCode", protocol: "Chat Completions" },
+  claude: { name: "Claude Code", protocol: "Anthropic Messages" },
+  codebuddy: { name: "CodeBuddy IDE", protocol: "Chat Completions" },
+  "codebuddy-cli": { name: "CodeBuddy CLI", protocol: "Chat Completions" },
+  workbuddy: { name: "WorkBuddy", protocol: "Chat Completions" },
+};
 
 export function AgentImport({
   edition, endpoint, catalog, selected, setSelected, pending, setPending,
@@ -92,13 +107,19 @@ export function AgentImport({
     if (!selected && model) setSelected(model);
   }, [selected, model, setSelected]);
   const validModel = !!model && models.includes(model);
-  const { result, error, copied } = validModel && feedback?.model === model && feedback?.revision === endpoint.importRevision ? feedback : {};
+  const { result, error, copied, conflict } = validModel && feedback?.agent === agent
+    && feedback.model === model && feedback.revision === endpoint.importRevision
+    && feedback.credential.kind === keyChoice.kind && feedback.credential.value === keyChoice.value ? feedback : {};
   const chosen = keys.find(key => key.identity.kind === keyChoice.kind && key.identity.value === keyChoice.value);
   const choice = chosen?.value ?? "";
   const keyIndex = choice && choice !== "main" && choice !== "none" ? Number(choice) : null;
   const claude = agent === "claude";
+  const customModels = agent === "codebuddy" || agent === "codebuddy-cli" || agent === "workbuddy";
   const profile = '.wb-switch/agents/claude-' + edition + '.json';
   const command = 'claude --settings "$HOME/' + profile + '"';
+  const destination = agent === "codebuddy" || agent === "codebuddy-cli" ? "~/.codebuddy/models.json"
+    : agent === "workbuddy" ? (edition === "international" ? "~/.workbuddy-ai/models.json" : "~/.workbuddy/models.json")
+    : claude ? '~/' + profile : t("OpenCode 配置目录下的 opencode.json");
   const disabled = !desktop || dirty || !running || !validModel || !chosen || loading || pending || !endpoint.importRevision;
 
   function clearFeedback() {
@@ -110,20 +131,30 @@ export function AgentImport({
     if (feedback && (feedback.model !== model || !validModel || feedback.revision !== endpoint.importRevision)) setFeedback(null);
   }, [feedback, model, validModel, endpoint.importRevision]);
 
-  async function write() {
+  async function write(replaceExisting = false) {
     if (disabled || writing.current || !endpoint.importRevision) return;
+    if (replaceExisting && (!customModels || !conflict)) return;
     writing.current = true;
     setPending(true);
     clearFeedback();
     try {
-      const saved = await api.importAgentModel({ agent, model, edition, listen: endpoint.listen, keyIndex, revision: endpoint.importRevision });
-      setFeedback({ model, revision: endpoint.importRevision, result: saved });
+      const request: api.AgentImportRequest = { agent, model, edition, listen: endpoint.listen, keyIndex, revision: endpoint.importRevision };
+      if (customModels) {
+        const meta = catalog?.modelsMeta?.[model];
+        if (meta) request.capabilities = {
+          contextLength: positiveTokenLimit(meta.context_length), maxOutputTokens: positiveTokenLimit(meta.max_output_tokens),
+          supportsToolCall: meta.supports_tool_call, supportsImages: meta.supports_images, supportsReasoning: meta.supports_reasoning,
+        };
+        if (replaceExisting) request.replaceExisting = true;
+      }
+      const saved = await api.importAgentModel(request);
+      setFeedback({ agent, model, credential: keyChoice, revision: endpoint.importRevision, result: saved });
     } catch (e) {
       const code = api.asError(e);
       const message = Object.prototype.hasOwnProperty.call(errors, code)
         ? errors[code]
         : "写入失败，请检查配置目录的权限和可用空间。";
-      setFeedback({ model, revision: endpoint.importRevision, error: message });
+      setFeedback({ agent, model, credential: keyChoice, revision: endpoint.importRevision, error: message, conflict: code === "modelConflict" });
     } finally {
       writing.current = false;
       setPending(false);
@@ -154,17 +185,17 @@ export function AgentImport({
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />{t("刷新模型")}
           </Button>
         </div>
-        <div className="grid grid-cols-2 gap-2" role="group" aria-label={t("选择 Agent")}>
-          {(["opencode", "claude"] as const).map((item) => (
+        <div className="grid grid-cols-2 gap-2 xl:grid-cols-3" role="group" aria-label={t("选择 Agent")}>
+          {(Object.keys(agents) as Agent[]).map((item) => (
             <button key={item} type="button" disabled={pending} aria-pressed={agent === item}
               onClick={() => { setAgent(item); clearFeedback(); }}
               className={cn("ui-press min-w-0 cursor-pointer rounded-lg border px-3 py-2.5 text-left focus-visible:ring-2 focus-visible:ring-ring/50",
                 agent === item ? "border-primary/60 bg-primary/5" : "border-border hover:bg-muted/60")}>
               <span className="flex items-center justify-between gap-1 text-sm font-medium">
-                {item === "claude" ? "Claude Code" : "OpenCode"}
+                {agents[item].name}
                 {item === agent && <Check className="size-3.5 shrink-0 text-primary" />}
               </span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">{item === "claude" ? "Anthropic Messages" : "Chat Completions"}</span>
+              <span className="mt-0.5 block text-xs text-muted-foreground">{agents[item].protocol}</span>
             </button>
           ))}
         </div>
@@ -191,9 +222,14 @@ export function AgentImport({
           </label>
         </div>
         <div className="space-y-1.5 rounded-lg bg-muted/50 px-3 py-2.5 text-xs leading-5">
-          <code className="block break-all">{clientOrigin(endpoint.listen)}{claude ? "" : "/v1"}</code>
-          <div className="break-all text-muted-foreground">{claude ? '~/' + profile : t("OpenCode 配置目录下的 opencode.json")}</div>
+          <code className="block break-all">{clientOrigin(endpoint.listen)}{claude ? "" : customModels ? "/v1/chat/completions" : "/v1"}</code>
+          <div className="break-all text-muted-foreground">
+            {(agent === "codebuddy-cli" || agent === "workbuddy") && <>{t("默认路径")} · </>}{destination}
+          </div>
           <p>{claude ? t("使用独立启动配置，每个版本保存一个模型。") : t("添加到模型列表，保留当前默认模型。")}</p>
+          {agent === "codebuddy" && <p>{t("CodeBuddy IDE 和 CLI 共用此配置。项目级 models.json 可以覆盖用户级配置。")}</p>}
+          {agent === "codebuddy-cli" && <p>{t("优先使用 CODEBUDDY_CONFIG_DIR。项目级 models.json 可以覆盖用户级配置。")}</p>}
+          {agent === "workbuddy" && <p>{t("导入到当前入口对应的 WorkBuddy 版本。已设置的客户端配置目录优先。项目级 models.json 可以覆盖用户级配置。")}</p>}
         </div>
         {catalog?.modelsMeta?.[model]?.supports_tool_call === false && <p className="text-xs text-amber-600">{t("该模型仅适合对话，Agent 工具调用可能失败。")}</p>}
         {!desktop ? <p className="text-xs text-muted-foreground">{t("请在桌面版导入 Agent 配置。")}</p> : dirty || !running ? (
@@ -206,12 +242,15 @@ export function AgentImport({
             <p className="min-w-0 flex-1 basis-52 text-xs leading-5 text-muted-foreground">
               {requiresKey ? t("所选 Key 将以明文保存到本机。修改已有文件前会自动备份。") : t("修改已有文件前会自动备份。")}
             </p>
-            <Button size="sm" disabled={disabled} onClick={write}>
+            <Button size="sm" disabled={disabled} onClick={() => write()}>
               {pending && <Loader2 className="size-3.5 animate-spin" />}{t("一键导入")}
             </Button>
           </div>
         )}
         {error && <p role="alert" className="text-xs text-destructive">{t(error)}</p>}
+        {customModels && conflict && <Button size="sm" variant="outline" disabled={disabled} onClick={() => write(true)}>
+          {t("备份并替换同 ID 模型")}
+        </Button>}
         {result && <div role="status" className="space-y-1.5 break-all rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs leading-5">
           <p className="font-medium">{t("已导入 {model}", { model })}</p>
           <p>{result.path}</p>
@@ -224,7 +263,9 @@ export function AgentImport({
                 <Copy className="size-3.5" />{copied ? t("已复制") : t("复制启动命令")}
               </Button>
             </div>
-          </> : <p>{t("重启 OpenCode，输入 /models 并在 WorkBuddy 下选择该模型。")}</p>}
+          </> : <p>{customModels
+            ? t("在客户端的模型列表中选择导入的模型。若列表未更新，请重启客户端。")
+            : t("重启 OpenCode，输入 /models 并在 WorkBuddy 下选择该模型。")}</p>}
         </div>}
       </CardContent>
     </Card>

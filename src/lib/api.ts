@@ -787,11 +787,19 @@ export function getProxyModels(edition?: string): Promise<ProxyModels> {
 
 export interface AgentImportRequest {
   revision: string;
-  agent: "opencode" | "claude";
+  agent: "opencode" | "claude" | "codebuddy" | "codebuddy-cli" | "workbuddy";
   edition: "domestic" | "international";
   model: string;
   listen: string;
   keyIndex: number | null;
+  replaceExisting?: boolean;
+  capabilities?: {
+    contextLength?: number;
+    maxOutputTokens?: number;
+    supportsToolCall?: boolean;
+    supportsImages?: boolean;
+    supportsReasoning?: boolean;
+  };
 }
 
 export interface AgentImportResult {

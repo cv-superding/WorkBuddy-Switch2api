@@ -20,6 +20,8 @@ fn fixture() -> (proxy::Endpoint, ImportRequest) {
         model: "fast".into(),
         key_index: Some(0),
         revision: ep.import_revision(Edition::Domestic),
+        replace_existing: false,
+        capabilities: None,
     };
     (ep, request)
 }
@@ -124,11 +126,14 @@ fn local_model_ids_round_trip_with_their_provider_and_full_name() {
 
     for provider in ["ollama", "lmstudio"] {
         request.model = format!("{provider}/{name}");
-        for agent in [Agent::Opencode, Agent::Claude] {
+        for agent in [Agent::Opencode, Agent::Claude, Agent::Codebuddy, Agent::CodebuddyCli, Agent::Workbuddy] {
             request.agent = agent;
             let path = dir.join(match agent {
                 Agent::Opencode => format!("{provider}-opencode.json"),
                 Agent::Claude => format!("{provider}-claude.json"),
+                Agent::Codebuddy => format!("{provider}-codebuddy.json"),
+                Agent::CodebuddyCli => format!("{provider}-codebuddy-cli.json"),
+                Agent::Workbuddy => format!("{provider}-workbuddy.json"),
             });
             write_profile(path.clone(), &request, &ep).unwrap();
             let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -140,6 +145,10 @@ fn local_model_ids_round_trip_with_their_provider_and_full_name() {
                 Agent::Claude => {
                     assert_eq!(config["model"], request.model);
                     assert_eq!(config["env"]["ANTHROPIC_MODEL"], request.model);
+                }
+                Agent::Codebuddy | Agent::CodebuddyCli | Agent::Workbuddy => {
+                    assert_eq!(config["models"][0]["id"], request.model);
+                    assert_eq!(config["models"][0]["url"], "http://127.0.0.1:17863/v1/chat/completions");
                 }
             }
         }
@@ -163,4 +172,55 @@ fn saved_listener_and_import_revision_use_the_same_canonical_address() {
     ep.normalize_listen(req.edition).unwrap();
     assert_eq!(ep.import_revision(req.edition), revision);
     assert_eq!(local_origin(&ep.listen).unwrap(), "http://[::1]:7863");
+}
+
+#[test]
+fn custom_model_files_preserve_legacy_arrays_and_backup_conflicting_replacements() {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = temp.canonicalize().unwrap();
+    let dir = temp.join(format!("wb-custom-model-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let (mut ep, mut request) = fixture();
+    request.key_index = None;
+    request.agent = Agent::Workbuddy;
+    for agent in [Agent::Workbuddy, Agent::Codebuddy] {
+        request.agent = agent;
+        request.replace_existing = false;
+        let path = dir.join(if matches!(agent, Agent::Workbuddy) { "workbuddy.json" } else { "codebuddy.json" });
+        let original = b"[{\"id\":\"personal\",\"note\":\"retain\"}]";
+        fs::write(&path, original).unwrap();
+        let first = write_profile(path.clone(), &request, &ep).unwrap();
+        assert_eq!(fs::read(first.backup.unwrap()).unwrap(), original);
+        let saved = fs::read(&path).unwrap();
+        let repeat = write_profile(path.clone(), &request, &ep).unwrap();
+        assert!(repeat.backup.is_none());
+        ep.api_key = "replacement-key".into();
+        request.revision = ep.import_revision(request.edition);
+        assert_eq!(write_profile(path.clone(), &request, &ep).err(), Some("modelConflict"));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        request.replace_existing = true;
+        let replaced = write_profile(path.clone(), &request, &ep).unwrap();
+        assert_eq!(fs::read(replaced.backup.unwrap()).unwrap(), saved);
+        let config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(config["models"][0]["note"], "retain");
+        assert_eq!(config["models"][1]["apiKey"], "replacement-key");
+        ep.api_key = "test-main".into();
+        request.revision = ep.import_revision(request.edition);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn custom_configuration_paths_match_client_home_expansion() {
+    let home = std::env::current_dir().unwrap().join("fixture-home");
+    let absolute = home.join("client-config");
+    assert_eq!(resolve_config_directory(&home, absolute.clone(), true), Ok(absolute.clone()));
+    assert_eq!(resolve_config_directory(&home, absolute.clone(), false), Ok(absolute));
+    assert_eq!(resolve_config_directory(&home, PathBuf::from("~/custom"), true), Ok(home.join("custom")));
+    assert_eq!(resolve_config_directory(&home, PathBuf::from("~"), true), Ok(home.clone()));
+    for relative in ["~/custom", "config", ""] {
+        assert_eq!(resolve_config_directory(&home, relative.into(), false), Err("configDirectory"));
+    }
+    assert_eq!(resolve_config_directory(&home, "config".into(), true), Err("configDirectory"));
 }

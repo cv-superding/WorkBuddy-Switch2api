@@ -170,6 +170,21 @@ pub(super) fn update(
     path: &Path,
     merge: impl FnOnce(&mut Value) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
+    update_config(path, false, merge)
+}
+
+pub(super) fn update_models(
+    path: &Path,
+    merge: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<Option<PathBuf>> {
+    update_config(path, true, merge)
+}
+
+fn update_config(
+    path: &Path,
+    allow_model_array: bool,
+    merge: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<Option<PathBuf>> {
     // 本进程内串行合并，外部编辑器的修改在提交前再按字节核对。
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "writeFailed")?;
@@ -179,10 +194,13 @@ pub(super) fn update(
         Some(bytes) => serde_json::from_slice::<Value>(bytes).map_err(|_| "invalidConfig")?,
         None => serde_json::json!({}),
     };
+    let before = config.clone();
+    if allow_model_array && config.is_array() {
+        config = serde_json::json!({"models": config});
+    }
     if !config.is_object() {
         return Err("invalidConfig");
     }
-    let before = config.clone();
     merge(&mut config)?;
     if !config.is_object() {
         return Err("invalidConfig");

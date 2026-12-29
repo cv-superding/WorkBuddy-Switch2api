@@ -260,12 +260,18 @@ api_key = 随便填（未设置鉴权时）
 - 使用 `workbuddy-free`，或开启「云端仅用零价模型」后，代理会在每次向云端发送对话前核对当前账号的模型基础倍率。价格缺失、查价失败或倍率大于零时会停止发送。最终计费以上游为准。
 - 受限 API Key 需要同时允许所用的虚拟入口及最终选中的模型。可用 ID 以该 Key 请求 `GET /v1/models` 的结果为准。
 
-### 桌面版导入 OpenCode 和 Claude Code
+### 桌面版一键导入客户端
 
 在对应版本的「API 反代 → 客户端连接」里选择 Agent、模型和 Key，点击「一键导入」。也可以从「获取模型ID」列表点击模型旁的「导入到 Agent」，再确认选择。请使用已启动的本机回环或通配监听地址。通配地址会自动转换为回环地址。
 
 - **OpenCode** 会把所选模型加入用户配置目录的 `opencode.json`，保留当前默认模型。重启 OpenCode，输入 `/models`，在 WorkBuddy 下选择模型。默认路径为 `~/.config/opencode/opencode.json`，也支持 `XDG_CONFIG_HOME`。
 - **Claude Code** 会在 `~/.wb-switch/agents/` 下为国内版和国际版各保存一份独立配置。每份配置使用一个模型。导入后复制页面显示的启动命令，在 PowerShell 或终端运行。
+- **CodeBuddy IDE / CLI** 默认共用 `~/.codebuddy/models.json`。导入时分别选择 IDE 或 CLI，CLI 入口会优先使用 `CODEBUDDY_CONFIG_DIR`。导入后在客户端模型列表中选择模型。项目中的 `.codebuddy/models.json` 优先于用户配置，项目白名单也可能影响显示。
+- **WorkBuddy** 国内版写入 `~/.workbuddy/models.json`，国际版写入 `~/.workbuddy-ai/models.json`。已设置的客户端配置目录优先。导入后在对应客户端的模型列表中选择模型，列表未更新时重启客户端。
+
+CodeBuddy 和 WorkBuddy 使用 OpenAI Chat Completions 完整接口地址，保留已有模型和设置。非空的用户级 `availableModels` 白名单会加入新模型。已有同 ID 模型的连接、提供商、协议或启用状态不兼容时，页面会先提示冲突，点击「备份并替换同 ID 模型」后才更新。两个入口或不同 Key 使用同一个模型 ID 时也需要确认替换。客户端自定义目录请使用绝对路径，导入成功后显示实际保存位置。
+
+配置格式依据 [CodeBuddy 模型文档](https://www.codebuddy.cn/docs/ide/Features/models)及 [WorkBuddy 模型文档](https://www.workbuddy.ai/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model-Configuration)。
 
 所选反代 Key 会以明文写入本机配置。修改已有文件前会在同目录生成备份，导入完成后会显示文件路径。请妥善保管配置和备份。Web 和演示模式可以复制模型 ID。
 

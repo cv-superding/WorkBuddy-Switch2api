@@ -1,11 +1,12 @@
 //! Desktop-only model export. Always resolve paths and proxy credentials locally.
 mod files;
+mod custom_models;
 #[cfg(test)]
 mod tests;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf};
+use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, path::{Path, PathBuf}};
 use wb_switch_core::modules::{config, edition::Edition, proxy};
 
 #[derive(Deserialize, Clone, Copy)]
@@ -13,6 +14,20 @@ use wb_switch_core::modules::{config, edition::Edition, proxy};
 pub enum Agent {
     Opencode,
     Claude,
+    Codebuddy,
+    #[serde(rename = "codebuddy-cli")]
+    CodebuddyCli,
+    Workbuddy,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ModelCapabilities {
+    context_length: Option<u64>,
+    max_output_tokens: Option<u64>,
+    supports_tool_call: Option<bool>,
+    supports_images: Option<bool>,
+    supports_reasoning: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +39,10 @@ pub struct ImportRequest {
     model: String,
     key_index: Option<usize>,
     revision: String,
+    #[serde(default)]
+    replace_existing: bool,
+    #[serde(default)]
+    capabilities: Option<ModelCapabilities>,
 }
 
 #[derive(Serialize)]
@@ -39,6 +58,9 @@ fn target(agent: Agent, edition: Edition) -> Result<PathBuf, &'static str> {
     }
     match agent {
         Agent::Claude => Ok(home.join(".wb-switch/agents").join(format!("claude-{}.json", edition.key()))),
+        Agent::Codebuddy => Ok(home.join(".codebuddy/models.json")),
+        Agent::CodebuddyCli => model_config_path(&home, home.join(".codebuddy"), &["CODEBUDDY_CONFIG_DIR"], true),
+        Agent::Workbuddy => model_config_path(&home, edition.data_dir(), &["WORKBUDDY_CONFIG_DIR", "CODEBUDDY_CONFIG_DIR"], false),
         Agent::Opencode => {
             let mut root = home.join(".config");
             if std::env::var_os("WB_SWITCH_HOME_OVERRIDE").is_none() {
@@ -52,6 +74,32 @@ fn target(agent: Agent, edition: Edition) -> Result<PathBuf, &'static str> {
             Ok(root.join("opencode/opencode.json"))
         }
     }
+}
+
+fn model_config_path(home: &Path, default: PathBuf, variables: &[&str], expand_home: bool) -> Result<PathBuf, &'static str> {
+    let configured = if std::env::var_os("WB_SWITCH_HOME_OVERRIDE").is_some() {
+        None
+    } else {
+        variables.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
+    };
+    let root = match configured {
+        Some(value) => resolve_config_directory(home, PathBuf::from(value.trim()), expand_home)?,
+        None => default,
+    };
+    Ok(root.join("models.json"))
+}
+
+fn resolve_config_directory(home: &Path, directory: PathBuf, expand_home: bool) -> Result<PathBuf, &'static str> {
+    if expand_home {
+        if let Ok(rest) = directory.strip_prefix("~") {
+            return Ok(home.join(rest));
+        }
+    }
+    // A relative override depends on the other client's launch directory.
+    if !directory.is_absolute() {
+        return Err("configDirectory");
+    }
+    Ok(directory)
 }
 
 fn local_origin(listen: &str) -> Result<String, &'static str> {
@@ -141,10 +189,13 @@ fn write_profile(path: PathBuf, request: &ImportRequest, ep: &proxy::Endpoint) -
     }
     let origin = local_origin(&ep.listen)?;
     let key = selected_key(request, ep)?;
-    let backup = files::update(&path, |root| match request.agent {
-        Agent::Opencode => merge_opencode(root, request, &origin, key),
-        Agent::Claude => merge_claude(root, model, &origin, key),
-    })?;
+    let backup = match request.agent {
+        Agent::Opencode => files::update(&path, |root| merge_opencode(root, request, &origin, key)),
+        Agent::Claude => files::update(&path, |root| merge_claude(root, model, &origin, key)),
+        Agent::Codebuddy | Agent::CodebuddyCli | Agent::Workbuddy => files::update_models(&path, |root| {
+            custom_models::merge(root, request, &origin, key)
+        }),
+    }?;
     Ok(ImportResult { path, backup })
 }
 
