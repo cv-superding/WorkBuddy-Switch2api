@@ -21,6 +21,11 @@ const page = (t, overrides = {}, edition) => loadProxyPage(t, {
 }, edition);
 const select = (f, name) => all(f.tree, n => n.type === "select" && n.props["aria-label"] === name)[0];
 const activeTab = (f) => all(f.tree, n => n.type === "Tabs")[0].props.value;
+function switchTab(f, value) {
+  f.simulateTabs = true;
+  all(f.tree, n => n.type === "Tabs")[0].props.onValueChange(value);
+  f.render();
+}
 const write = (f) => button(f.tree, "一键导入").props.onClick();
 const requests = (f) => calls(f, "importAgentModel").map(c => c.args[0]);
 const refresh = async (f) => { await settle(); f.render(); };
@@ -61,6 +66,31 @@ test("Claude import keeps original key indices, blocks duplicate writes and copi
   assert.ok(text(f.tree).includes("fixture/claude.bak"));
   await button(f.tree, "复制启动命令").props.onClick();
   assert.deepEqual(f.clipboardWrites, ['claude --settings "$HOME/.wb-switch/agents/claude-domestic.json"']);
+});
+
+test("late clipboard responses cannot update a newer Claude import", async t => {
+  const f = await page(t);
+  switchTab(f, "client");
+  all(f.tree, n => n.type === "button" && text(n).includes("Claude Code"))[0].props.onClick();
+  f.render();
+  await write(f);
+  f.render();
+  for (const model of ["cn-2", "cn-1"]) {
+    const clipboard = deferred();
+    navigator.clipboard.writeText = () => clipboard.promise;
+    const copy = button(f.tree, "复制启动命令").props.onClick();
+    change(select(f, "模型 ID"), model);
+    f.render();
+    await write(f);
+    f.render();
+    if (model === "cn-2") clipboard.resolve();
+    else clipboard.reject(new Error("clipboard denied"));
+    await copy;
+    f.render();
+    assert.ok(text(f.tree).includes("已导入 " + model));
+    assert.doesNotMatch(text(f.tree), /复制失败|已复制/);
+    assert.ok(button(f.tree, "复制启动命令"));
+  }
 });
 
 test("dirty endpoint blocks import until save, clears stale key choice and sends the new revision only on import", async t => {
@@ -203,6 +233,92 @@ test("refreshing a routed catalog requires a new selection when the selected mod
   f.render();
   await write(f);
   assert.deepEqual(requests(f).map(request => request.model), ["ollama/replacement"]);
+});
+
+async function openImportChoice(f, model) {
+  switchTab(f, "settings");
+  button(f.tree, "获取模型ID").props.onClick();
+  await refresh(f);
+  const dialog = all(f.tree, n => n.type === "Dialog" && n.props.open)[0];
+  return all(dialog, n => n.props["aria-label"] === "导入 " + model + " 到 Agent")[0];
+}
+
+test("choosing the same catalog entry again replaces a later manual selection", async t => {
+  const f = await page(t);
+  (await openImportChoice(f, "cn-1")).props.onClick();
+  f.render();
+  change(select(f, "模型 ID"), "cn-2");
+  f.render();
+  assert.equal(select(f, "模型 ID").props.value, "cn-2");
+  (await openImportChoice(f, "cn-1")).props.onClick();
+  f.render();
+  assert.equal(select(f, "模型 ID").props.value, "cn-1");
+  await write(f);
+  assert.deepEqual(requests(f).map(request => request.model), ["cn-1"]);
+});
+
+test("the catalog cannot reset an in-flight import by opening a different model", async t => {
+  const pending = deferred();
+  const f = await page(t, { importAgentModel: () => pending.promise });
+  switchTab(f, "client");
+  const started = write(f);
+  const other = await openImportChoice(f, "cn-2");
+  assert.equal(other.props.disabled, true);
+  pending.resolve({ path: "fixture/agent.json", backup: null });
+  await started;
+  f.render();
+  const unlocked = all(f.tree, n => n.props["aria-label"] === "导入 cn-2 到 Agent")[0];
+  assert.equal(unlocked.props.disabled, false);
+  unlocked.props.onClick();
+  f.render();
+  assert.equal(select(f, "模型 ID").props.value, "cn-2");
+  assert.doesNotMatch(text(f.tree), /已导入/);
+  assert.deepEqual(requests(f).map(request => request.model), ["cn-1"]);
+});
+
+test("returning to the client tab cannot silently replace a removed model", async t => {
+  const f = await page(t);
+  switchTab(f, "client");
+  change(select(f, "模型 ID"), "cn-1");
+  f.render();
+  f.api.handlers.getProxyModels = async () => ({
+    editions: [{ edition: "domestic", models: ["cn-2"] }], models: ["cn-2"],
+  });
+  button(f.tree, "刷新模型").props.onClick();
+  await refresh(f);
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  switchTab(f, "usage");
+  switchTab(f, "client");
+  assert.equal(select(f, "模型 ID").props.value, "");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.deepEqual(requests(f), []);
+  change(select(f, "模型 ID"), "cn-2");
+  f.render();
+  await write(f);
+  assert.deepEqual(requests(f).map(request => request.model), ["cn-2"]);
+});
+
+test("switching tabs during an import keeps the draft and prevents duplicate writes", async t => {
+  const pending = deferred();
+  const f = await page(t, { importAgentModel: () => pending.promise });
+  switchTab(f, "client");
+  change(select(f, "模型 ID"), "cn-2");
+  change(select(f, "API Key"), "1");
+  all(f.tree, n => n.type === "button" && text(n).includes("Claude Code"))[0].props.onClick();
+  f.render();
+  const started = write(f);
+  switchTab(f, "settings");
+  switchTab(f, "client");
+  const retry = write(f);
+  pending.resolve({ path: "fixture/claude.json", backup: null });
+  await Promise.all([started, retry]);
+  f.render();
+  assert.equal(requests(f).length, 1);
+  assert.equal(select(f, "模型 ID").props.value, "cn-2");
+  assert.equal(select(f, "API Key").props.value, "1");
+  assert.match(text(f.tree), /fixture\/claude.json/);
+  assert.ok(button(f.tree, "复制启动命令"));
 });
 
 test("catalog refresh failure drops stale models and retry recovers", async t => {

@@ -732,6 +732,7 @@ export default function ApiProxyPage({
   const [modelSearch, setModelSearch] = useState("");
   const [modelFilter, setModelFilter] = useState("all");
   const [importModel, setImportModel] = useState("");
+  const [importPending, setImportPending] = useState(false);
   const [saved, setSaved] = useState<{ edition: typeof edition; endpoint: ProxyEndpoint } | null>(null);
   const savedEndpoint = saved?.edition === edition ? saved.endpoint : null;
   const ep = cfg?.[edition];
@@ -1411,14 +1412,18 @@ export default function ApiProxyPage({
       </Card>
         </TabsContent>
 
-        <TabsContent value="client" className="space-y-4">
+        {/* Preserve the selected model and the in-flight write guard across tab switches. */}
+        <TabsContent value="client" forceMount hidden={tab !== "client"} className="space-y-4">
           {savedEndpoint && ep && (
             <AgentImport
-              key={JSON.stringify([edition, savedEndpoint.importRevision, importModel])}
+              key={JSON.stringify([edition, savedEndpoint.importRevision])}
               edition={edition}
               endpoint={savedEndpoint}
               catalog={catalog}
-              initialModel={importModel}
+              selected={importModel}
+              setSelected={setImportModel}
+              pending={importPending}
+              setPending={setImportPending}
               running={!!epStatus?.running && epStatus.listen === savedEndpoint.listen && savedEndpoint.enabled}
               dirty={busy || upstreamDirty || (!allAccounts && !ep.accounts.length) || JSON.stringify(ep) !== JSON.stringify(endpointDraft(savedEndpoint))}
               loading={loadingModels}
@@ -1680,7 +1685,7 @@ export default function ApiProxyPage({
                             modelMetaById[id]?.supports_reasoning && t("推理能力"),
                           ].filter(Boolean).join(" · ")}</span>
                         </span>
-                        {desktopImport && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!savedEndpoint}
+                        {desktopImport && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!savedEndpoint || importPending}
                           aria-label={t("导入 {model} 到 Agent", { model: id })}
                           onClick={() => { setImportModel(id); setModelsOpen(false); setTab("client"); }}>
                           {t("导入到 Agent")}

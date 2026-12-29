@@ -106,8 +106,20 @@ export async function loadProxyPage(t, overrides = {}, edition = "domestic") {
   });
   fixture.hooks.setLocation({ search: "?tab=domestic" });
   fixture.driver = fixture.hooks.createHookDriver(() => fixture.Page({ edition }));
+  let activeTab;
   const expand = (node, path = "root") => {
     if (!node || typeof node !== "object") return node;
+    if (fixture.simulateTabs && node.type === "Tabs") activeTab = node.props.value;
+    // Radix unmounts an inactive panel unless it is explicitly kept mounted.
+    if (fixture.simulateTabs && node.type === "TabsContent" && node.props.value !== activeTab && !node.props.forceMount) {
+      for (const [childPath, child] of children) {
+        if (childPath.startsWith(path + ".children")) {
+          child.driver.unmount();
+          children.delete(childPath);
+        }
+      }
+      return null;
+    }
     if (Array.isArray(node)) return node.map((child, index) => expand(child, `${path}.${index}`));
     if (typeof node.type === "function") {
       let child = children.get(path);

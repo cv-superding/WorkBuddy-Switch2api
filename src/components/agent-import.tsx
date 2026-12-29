@@ -8,11 +8,21 @@ import type { ProxyEndpoint, ProxyModelsEdition } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type Agent = api.AgentImportRequest["agent"];
+interface ImportFeedback {
+  model: string;
+  result?: api.AgentImportResult;
+  error?: string;
+  copied?: boolean;
+}
+
 interface Props {
   edition: api.AgentImportRequest["edition"];
   endpoint: ProxyEndpoint;
   catalog?: ProxyModelsEdition;
-  initialModel: string;
+  selected: string;
+  setSelected: (model: string) => void;
+  pending: boolean;
+  setPending: (pending: boolean) => void;
   running: boolean;
   dirty: boolean;
   loading: boolean;
@@ -43,14 +53,13 @@ function clientOrigin(listen: string) {
 
 const selectStyle = "h-9 w-full min-w-0 truncate rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring/50";
 
-export function AgentImport({ edition, endpoint, catalog, initialModel, running, dirty, loading, refresh, configure }: Props) {
+export function AgentImport({
+  edition, endpoint, catalog, selected, setSelected, pending, setPending,
+  running, dirty, loading, refresh, configure,
+}: Props) {
   const [agent, setAgent] = useState<Agent>("opencode");
-  const [selected, setSelected] = useState(initialModel);
   const [keyChoice, setKeyChoice] = useState("");
-  const [result, setResult] = useState<api.AgentImportResult | null>(null);
-  const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [pending, setPending] = useState(false);
+  const [feedback, setFeedback] = useState<ImportFeedback | null>(null);
   const writing = useRef(false);
   const desktop = api.isDesktop() && !api.isDemoMode();
   // A routed catalog already includes the allowed aliases and extra models.
@@ -63,8 +72,9 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
   const model = selected || (!loading && models[0]) || "";
   useEffect(() => {
     if (!selected && model) setSelected(model);
-  }, [selected, model]);
+  }, [selected, model, setSelected]);
   const validModel = !!model && models.includes(model);
+  const { result, error, copied } = validModel && feedback?.model === model ? feedback : {};
   const alternatives = (endpoint.api_keys ?? []).flatMap((key, index) => key.key.trim()
     ? [{ value: String(index), label: key.note?.trim() || t("额外 Key {n}", { n: index + 1 }) }] : []);
   const keys = endpoint.api_key.trim() ? [{ value: "main", label: t("主 Key") }, ...alternatives] : alternatives;
@@ -76,10 +86,13 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
   const disabled = !desktop || dirty || !running || !validModel || loading || pending || !endpoint.importRevision;
 
   function clearFeedback() {
-    setResult(null);
-    setError("");
-    setCopied(false);
+    setFeedback(null);
   }
+
+  // The catalog can change the selection without firing the form's change event.
+  useEffect(() => {
+    if (feedback && (feedback.model !== model || !validModel)) setFeedback(null);
+  }, [feedback, model, validModel]);
 
   async function write() {
     if (disabled || writing.current || !endpoint.importRevision) return;
@@ -88,16 +101,32 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
     clearFeedback();
     try {
       const saved = await api.importAgentModel({ agent, model, edition, listen: endpoint.listen, keyIndex, revision: endpoint.importRevision });
-      setResult(saved);
+      setFeedback({ model, result: saved });
     } catch (e) {
       const code = api.asError(e);
-      setError(Object.prototype.hasOwnProperty.call(errors, code)
+      const message = Object.prototype.hasOwnProperty.call(errors, code)
         ? errors[code]
-        : "写入失败，请检查配置目录的权限和可用空间。");
+        : "写入失败，请检查配置目录的权限和可用空间。";
+      setFeedback({ model, error: message });
     } finally {
       writing.current = false;
       setPending(false);
     }
+  }
+
+  async function copyCommand() {
+    if (!result) return;
+    let success = false;
+    try {
+      await navigator.clipboard.writeText(command);
+      success = true;
+    } catch {
+      // Clipboard access can be denied by the desktop webview.
+    }
+    // A late clipboard response belongs only to the import that initiated it.
+    setFeedback(current => current?.result === result
+      ? { model, result, copied: success, error: success ? undefined : "复制失败" }
+      : current);
   }
 
   return (
@@ -170,10 +199,9 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
             <p>{t("在 PowerShell 或终端运行以下命令启动 Claude Code。")}</p>
             <div className="flex flex-wrap items-center gap-2">
               <code className="min-w-0 flex-1 basis-40 select-all">{command}</code>
-              <Button size="sm" variant="outline" onClick={async () => {
-                try { await navigator.clipboard.writeText(command); setCopied(true); setError(""); }
-                catch { setError("复制失败"); }
-              }}><Copy className="size-3.5" />{copied ? t("已复制") : t("复制启动命令")}</Button>
+              <Button size="sm" variant="outline" onClick={copyCommand}>
+                <Copy className="size-3.5" />{copied ? t("已复制") : t("复制启动命令")}
+              </Button>
             </div>
           </> : <p>{t("重启 OpenCode，输入 /models 并在 WorkBuddy 下选择该模型。")}</p>}
         </div>}
