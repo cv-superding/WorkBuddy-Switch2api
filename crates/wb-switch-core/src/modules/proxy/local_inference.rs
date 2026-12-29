@@ -21,16 +21,28 @@ pub(super) fn is_local(id: &str) -> bool {
 }
 
 fn valid_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 512 || name.trim() != name {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
-    !name.is_empty() && name.len() <= 512 && name.trim() == name
-        && !name.chars().any(char::is_control)
-        && !lower.contains(":cloud") && !lower.contains("-cloud")
+    !name.chars().any(char::is_control) && !lower.contains(":cloud") && !lower.contains("-cloud")
 }
 
 fn target<'a>(routing: &ModelRouting, id: &'a str) -> Option<(u16, &'a str)> {
     let (provider, name) = id.split_once('/')?;
     let (_, port) = services(routing).find(|(p, _)| *p == provider)?;
     valid_name(name).then_some((port, name))
+}
+
+impl ModelRouting {
+    /// Local model names use the provider's byte limit, excluding the routing prefix.
+    pub fn accepts_import_id(&self, id: &str) -> bool {
+        if is_local(id) {
+            target(self, id).is_some()
+        } else {
+            !id.is_empty() && id.len() <= 256 && id.trim() == id
+        }
+    }
 }
 
 pub(super) fn validate(cfg: &ProxyConfig) -> Result<(), String> {

@@ -108,6 +108,52 @@ fn import_writes_both_editions_and_idempotent_repeats() {
 }
 
 #[test]
+fn local_model_ids_round_trip_with_their_provider_and_full_name() {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = temp.canonicalize().unwrap();
+    let dir = temp.join(format!("wb-local-model-{}", uuid::Uuid::new_v4()));
+    let (mut ep, mut request) = fixture();
+    ep.model_routing.mode = proxy::RoutingMode::Local;
+    ep.model_routing.ollama = true;
+    ep.model_routing.lmstudio = true;
+    request.key_index = None;
+    request.revision = ep.import_revision(request.edition);
+    let name = format!("org/{}:q4", "a".repeat(505));
+    assert_eq!(name.len(), 512);
+
+    for provider in ["ollama", "lmstudio"] {
+        request.model = format!("{provider}/{name}");
+        for agent in [Agent::Opencode, Agent::Claude] {
+            request.agent = agent;
+            let path = dir.join(match agent {
+                Agent::Opencode => format!("{provider}-opencode.json"),
+                Agent::Claude => format!("{provider}-claude.json"),
+            });
+            write_profile(path.clone(), &request, &ep).unwrap();
+            let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            match agent {
+                Agent::Opencode => {
+                    let models = &config["provider"]["wb-switch-domestic"]["models"];
+                    assert_eq!(models[&request.model]["name"], request.model);
+                }
+                Agent::Claude => {
+                    assert_eq!(config["model"], request.model);
+                    assert_eq!(config["env"]["ANTHROPIC_MODEL"], request.model);
+                }
+            }
+        }
+    }
+    let rejected = dir.join("rejected.json");
+    for invalid in [format!("ollama/{name}x"), "c".repeat(257), "ollama/{env:EXAMPLE}".into()] {
+        request.model = invalid;
+        assert_eq!(write_profile(rejected.clone(), &request, &ep).err(), Some("invalidModel"));
+    }
+    assert!(!rejected.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn saved_listener_and_import_revision_use_the_same_canonical_address() {
     let (mut ep, req) = fixture();
     ep.listen = "[0:0:0:0:0:0:0:1]:07863".into();

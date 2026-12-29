@@ -134,7 +134,7 @@ fn write_profile(path: PathBuf, request: &ImportRequest, ep: &proxy::Endpoint) -
         return Err("changed");
     }
     let model = &request.model;
-    if model.is_empty() || model.len() > 256 || model.trim() != model
+    if !ep.model_routing.accepts_import_id(model)
         || model.contains(['{', '}', '\\']) || model.chars().any(char::is_control)
         || matches!(model.as_str(), "__proto__" | "constructor" | "prototype") {
         return Err("invalidModel");

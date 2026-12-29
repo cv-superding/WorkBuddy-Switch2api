@@ -142,6 +142,38 @@ test("a previous edition's slow request cannot replace the active catalog or its
   assert.equal(requests(f)[0].revision, "international-r1");
 });
 
+test("the initial routed model survives reordering and cannot silently switch on removal", async t => {
+  const cfg = configured();
+  cfg.domestic.model_routing = { mode: "local", ollama: true, lmstudio: false, free_only: false, local_model: "" };
+  const first = "ollama/org/" + "a".repeat(505) + ":q4";
+  const other = "ollama/other";
+  let models = [first, other];
+  const f = await page(t, {
+    getProxyConfig: async () => cfg,
+    getProxyModels: async () => ({ editions: [{ edition: "domestic", models }], models }),
+  });
+  assert.equal(select(f, "模型 ID").props.value, first);
+  models = [other, first];
+  button(f.tree, "刷新模型").props.onClick();
+  await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, first);
+  await write(f);
+  f.render();
+  assert.equal(requests(f)[0].model, first);
+
+  models = [other];
+  button(f.tree, "刷新模型").props.onClick();
+  await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, "");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.equal(requests(f).length, 1);
+  change(select(f, "模型 ID"), other);
+  f.render();
+  await write(f);
+  assert.deepEqual(requests(f).map(request => request.model), [first, other]);
+});
+
 test("refreshing a routed catalog requires a new selection when the selected model disappears", async t => {
   const cfg = configured();
   cfg.domestic.model_routing = { mode: "local", ollama: true, lmstudio: false, free_only: false, local_model: "" };

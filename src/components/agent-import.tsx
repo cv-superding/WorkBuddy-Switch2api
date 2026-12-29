@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -59,8 +59,12 @@ export function AgentImport({ edition, endpoint, catalog, initialModel, running,
     ...(catalog?.models ?? []),
     ...(endpoint.extra_models ?? []), ...Object.keys(endpoint.aliases ?? {}),
   ]));
-  const model = selected || models[0] || "";
-  const validModel = models.includes(model);
+  // Remember the first usable default just like an explicit choice across refreshes.
+  const model = selected || (!loading && models[0]) || "";
+  useEffect(() => {
+    if (!selected && model) setSelected(model);
+  }, [selected, model]);
+  const validModel = !!model && models.includes(model);
   const alternatives = (endpoint.api_keys ?? []).flatMap((key, index) => key.key.trim()
     ? [{ value: String(index), label: key.note?.trim() || t("额外 Key {n}", { n: index + 1 }) }] : []);
   const keys = endpoint.api_key.trim() ? [{ value: "main", label: t("主 Key") }, ...alternatives] : alternatives;
