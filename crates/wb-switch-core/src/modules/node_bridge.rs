@@ -250,6 +250,21 @@ const server = http.createServer((req, res) => {
   }
 
   const headers = stripHopByHop({ ...req.headers });
+  let downstreamClosed = false;
+  let upstreamResponse;
+  const downstreamUnavailable = () =>
+    downstreamClosed || req.aborted || res.destroyed || res.writableEnded;
+  const onUpstreamError = (error) => {
+    if (downstreamUnavailable()) return;
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(502, { 'content-type': 'application/json' });
+    try {
+      res.end(JSON.stringify({ error: String((error && (error.message || error)) || error) }));
+    } catch {}
+  };
   const upstream = https.request(
     {
       protocol: 'https:',
@@ -261,6 +276,12 @@ const server = http.createServer((req, res) => {
       agent,
     },
     (upstreamRes) => {
+      upstreamResponse = upstreamRes;
+      upstreamRes.on('error', onUpstreamError);
+      if (downstreamUnavailable()) {
+        upstreamRes.destroy();
+        return;
+      }
       const out = { ...upstreamRes.headers };
       delete out['transfer-encoding'];
       delete out['connection'];
@@ -269,15 +290,23 @@ const server = http.createServer((req, res) => {
       upstreamRes.pipe(res);
     },
   );
-  upstream.setTimeout(600000, () => upstream.destroy(new Error('upstream timeout')));
-  upstream.on('error', (error) => {
-    if (!res.headersSent) {
-      res.writeHead(502, { 'content-type': 'application/json' });
+  const cancelUpstream = () => {
+    if (downstreamClosed) return;
+    downstreamClosed = true;
+    req.unpipe(upstream);
+    if (upstreamResponse) {
+      upstreamResponse.unpipe(res);
+      upstreamResponse.destroy();
     }
-    try {
-      res.end(JSON.stringify({ error: String((error && (error.message || error)) || error) }));
-    } catch {}
+    upstream.destroy();
+  };
+  res.on('close', () => {
+    if (!res.writableFinished) cancelUpstream();
   });
+  req.on('aborted', cancelUpstream);
+  req.on('error', cancelUpstream);
+  upstream.setTimeout(600000, () => upstream.destroy(new Error('upstream timeout')));
+  upstream.on('error', onUpstreamError);
   req.pipe(upstream);
 });
 

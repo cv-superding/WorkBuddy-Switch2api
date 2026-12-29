@@ -1985,7 +1985,7 @@ impl Pool {
             if lease.inflight >= cap {
                 return false;
             }
-            if self.inflight_total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            if self.inflight_total.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 (total < MAX_INFLIGHT_POOL).then_some(total + 1)
             }).is_err() {
                 return false;

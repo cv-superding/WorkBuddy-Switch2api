@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import vm from "node:vm";
 
@@ -23,9 +24,8 @@ function bridge(code = script) {
   const https = {
     Agent: class {},
     request(options, receive) {
-      const upstream = new EventEmitter();
+      const upstream = new PassThrough();
       upstream.setTimeout = () => upstream;
-      upstream.destroy = () => {};
       forwards.push({ options, receive, upstream });
       return upstream;
     },
@@ -49,15 +49,32 @@ function bridge(code = script) {
   });
   function request({ method = "POST", path = "/v2/chat/completions", headers = {} } = {}) {
     assert.equal(listeners.length, 1, "bridge is listening");
-    const response = {
+    const response = Object.assign(new PassThrough(), {
       status: undefined,
       headers: undefined,
       body: undefined,
       headersSent: false,
-      writeHead(status, values) { this.status = status; this.headers = values; this.headersSent = true; },
-      end(body) { this.body = body; },
-    };
-    const req = { method, url: path, headers, pipe(upstream) { this.pipedTo = upstream; } };
+      headWrites: 0,
+      endWrites: 0,
+      writeHead(status, values) {
+        this.headWrites += 1;
+        this.status = status;
+        this.headers = values;
+        this.headersSent = true;
+      },
+      end(body) {
+        this.endWrites += 1;
+        this.body = body;
+        return PassThrough.prototype.end.call(this, body);
+      },
+    });
+    const req = Object.assign(new PassThrough(), {
+      method, url: path, headers, aborted: false,
+      pipe(upstream) {
+        this.pipedTo = upstream;
+        return PassThrough.prototype.pipe.call(this, upstream);
+      },
+    });
     handler(req, response);
     return { req, response };
   }
@@ -157,13 +174,110 @@ test("bridge streams allowed requests and responses without leaking internal hea
   }
   assert.equal(req.pipedTo, upstream);
   let streamedTo;
-  receive({ statusCode: 401, headers: {
+  receive(Object.assign(new PassThrough(), { statusCode: 401, headers: {
     "content-type": "text/event-stream", connection: "keep-alive",
     "transfer-encoding": "chunked", "www-authenticate": "Bearer",
-  }, pipe(res) { streamedTo = res; } });
+  }, pipe(res) { streamedTo = res; } }));
   assert.equal(response.status, 401, "preserve upstream auth response");
   assert.equal(response.headers["www-authenticate"], "Bearer");
   assert.ok(!("connection" in response.headers));
   assert.ok(!("transfer-encoding" in response.headers));
   assert.equal(streamedTo, response);
+});
+
+function authorizedRequest(b) {
+  return b.request({ headers: { "x-wb-bridge-token": token, "x-wb-target": target } });
+}
+
+function upstreamResponse() {
+  return Object.assign(new PassThrough(), {
+    statusCode: 200, headers: { "content-type": "text/event-stream" },
+  });
+}
+
+test("closing a downstream response destroys its outstanding HTTPS request and response", async () => {
+  const b = bridge();
+  b.stdin.emit("data", token + "\n");
+  const { response } = authorizedRequest(b);
+  const forward = b.forwards[0];
+  const upstreamRes = upstreamResponse();
+  forward.receive(upstreamRes);
+  response.destroy();
+  await once(response, "close");
+  assert.equal(forward.upstream.destroyed, true);
+  assert.equal(upstreamRes.destroyed, true);
+});
+
+test("aborting an upload destroys its outstanding HTTPS request", () => {
+  const b = bridge();
+  b.stdin.emit("data", token + "\n");
+  const { req } = authorizedRequest(b);
+  req.write("partial request body");
+  req.aborted = true;
+  req.emit("aborted");
+  assert.equal(b.forwards[0].upstream.destroyed, true);
+  assert.doesNotThrow(() => req.emit("error", new Error("upload aborted")));
+});
+
+test("late upstream errors and responses cannot write to a disconnected client", async () => {
+  const b = bridge();
+  b.stdin.emit("data", token + "\n");
+  const { response } = authorizedRequest(b);
+  response.destroy();
+  await once(response, "close");
+  const forward = b.forwards[0];
+  forward.upstream.emit("error", new Error("late upstream failure"));
+  const upstreamRes = upstreamResponse();
+  forward.receive(upstreamRes);
+  assert.equal(response.headWrites, 0);
+  assert.equal(response.endWrites, 0);
+  assert.equal(upstreamRes.destroyed, true);
+  assert.doesNotThrow(() => upstreamRes.emit("error", new Error("late response failure")));
+});
+
+test("upstream response errors after cancellation are handled without writing to the client", async () => {
+  const b = bridge();
+  b.stdin.emit("data", token + "\n");
+  const { response } = authorizedRequest(b);
+  const upstreamRes = upstreamResponse();
+  b.forwards[0].receive(upstreamRes);
+  response.destroy();
+  await once(response, "close");
+  assert.doesNotThrow(() => upstreamRes.emit("error", new Error("response aborted")));
+  assert.equal(response.headWrites, 1);
+  assert.equal(response.endWrites, 0);
+});
+
+test("a normally finished response retains the upstream keep-alive connection", async () => {
+  const b = bridge();
+  b.stdin.emit("data", token + "\n");
+  const { response } = authorizedRequest(b);
+  const closed = once(response, "close");
+  response.resume();
+  response.end("complete");
+  await closed;
+  assert.equal(response.writableFinished, true);
+  assert.equal(b.forwards[0].upstream.destroyed, false);
+});
+
+test("an upstream error keeps the initial 502 response and closes an already started stream", async () => {
+  const pending = bridge();
+  pending.stdin.emit("data", token + "\n");
+  const initial = authorizedRequest(pending).response;
+  pending.forwards[0].upstream.emit("error", new Error("fixture connection failure"));
+  assert.equal(initial.status, 502);
+  assert.deepEqual(JSON.parse(initial.body), { error: "fixture connection failure" });
+
+  const streaming = bridge();
+  streaming.stdin.emit("data", token + "\n");
+  const { response } = authorizedRequest(streaming);
+  const upstreamRes = upstreamResponse();
+  streaming.forwards[0].receive(upstreamRes);
+  const closed = once(response, "close");
+  upstreamRes.emit("error", new Error("fixture stream failure"));
+  await closed;
+  assert.equal(response.status, 200);
+  assert.equal(response.destroyed, true);
+  assert.equal(response.endWrites, 0);
+  assert.equal(streaming.forwards[0].upstream.destroyed, true);
 });
