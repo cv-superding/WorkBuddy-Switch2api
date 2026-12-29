@@ -317,7 +317,7 @@ pub(crate) fn parse_tasklist_csv(stdout: &str) -> Vec<WindowsProcessRow> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn parse_windows_running_pid_snapshot(
+pub(crate) fn parse_windows_running_pid_snapshot(
     stdout: &str,
     command_succeeded: bool,
 ) -> Option<HashSet<u32>> {

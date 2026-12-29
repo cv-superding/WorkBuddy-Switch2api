@@ -473,22 +473,62 @@ fn windows_cn_cim_process_script() -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
-    let self_pid = std::process::id();
-    if let Some(stdout) = process::ps_output(&windows_cn_cim_process_script(), 5) {
-        let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
-            .into_iter()
-            .filter(|row| row.pid != self_pid && keep_windows_cn_row(row))
-            .collect();
-        if !rows.is_empty() {
-            return rows;
+fn windows_cn_process_rows() -> Result<Vec<process::WindowsProcessRow>, String> {
+    let cim = process::ps_output(&windows_cn_cim_process_script(), 5);
+    let tasklist = run_cmd("tasklist", &["/FO", "CSV", "/NH"], 5).ok_or_else(|| {
+        "无法读取 Windows 进程列表，无法确认 CodeBuddy CN 已关闭，请稍后重试".to_string()
+    })?;
+    windows_cn_rows_from_snapshots(
+        cim.as_deref(),
+        &String::from_utf8_lossy(&tasklist.stdout),
+        tasklist.status.success(),
+        std::process::id(),
+    )
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_cn_rows_from_snapshots(
+    cim_stdout: Option<&str>,
+    tasklist_stdout: &str,
+    tasklist_succeeded: bool,
+    self_pid: u32,
+) -> Result<Vec<process::WindowsProcessRow>, String> {
+    let running =
+        process::parse_windows_running_pid_snapshot(tasklist_stdout, tasklist_succeeded).ok_or_else(
+            || "无法读取完整的 Windows 进程列表，无法确认 CodeBuddy CN 已关闭，请稍后重试".to_string(),
+        )?;
+    let tasklist = process::parse_tasklist_csv(tasklist_stdout);
+    let cim_rows = cim_stdout
+        .map(process::parse_windows_process_rows)
+        .unwrap_or_default();
+    // The generic executable name belongs to both editions. A missing CIM path
+    // cannot prove that an existing CodeBuddy.exe is the international client.
+    if tasklist.iter().any(|row| {
+        row.pid != self_pid
+            && is_plain_codebuddy_image_name(&row.name)
+            && !cim_rows.iter().any(|cim| {
+                cim.pid == row.pid
+                    && cim.exe_path.as_ref().is_some_and(|path| {
+                        is_plain_codebuddy_image_name(&path.to_string_lossy())
+                            || is_codebuddy_cn_image_name(&path.to_string_lossy())
+                    })
+            })
+    }) {
+        return Err("无法读取 CodeBuddy.exe 的程序路径，无法区分国内版和国际版，请手动关闭客户端后重试".to_string());
+    }
+    let mut rows = Vec::new();
+    for row in cim_rows.into_iter().chain(tasklist) {
+        if row.pid != self_pid
+            && running.contains(&row.pid)
+            && keep_windows_cn_row(&row)
+            && !rows
+                .iter()
+                .any(|previous: &process::WindowsProcessRow| previous.pid == row.pid)
+        {
+            rows.push(row);
         }
     }
-    WINDOWS_CN_EXE_NAMES
-        .into_iter()
-        .flat_map(process::windows_tasklist_image_rows)
-        .filter(|row| row.pid != self_pid && keep_windows_cn_row(row))
-        .collect()
+    Ok(rows)
 }
 
 #[cfg(target_os = "windows")]
@@ -748,7 +788,7 @@ pub fn is_codebuddy_cn_running() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        !windows_cn_process_rows().is_empty()
+        windows_cn_process_rows().is_ok_and(|rows| !rows.is_empty())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -804,7 +844,7 @@ fn close_codebuddy_cn_macos(timeout_secs: i64) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<Option<PathBuf>, String> {
-    let rows = windows_cn_process_rows();
+    let rows = windows_cn_process_rows()?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -1341,6 +1381,81 @@ function Get-ChildItem($LiteralPath) {
         assert!(paths.contains(&r"C:\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe"));
         assert!(paths.contains(&r"C:\Programs\CodeBuddy CN\CodeBuddy CN.exe"));
         assert!(!output.contains(r"C:\Programs\WorkBuddy Code\"));
+    }
+
+    #[test]
+    fn windows_cn_process_snapshot_does_not_treat_query_failure_as_closed() {
+        for (stdout, succeeded) in [
+            ("", false),
+            ("", true),
+            ("ERROR: Access denied.", false),
+            ("INFO: No tasks match the specified criteria.", true),
+            ("\"System\",\"4\",\"Services\",\"0\",\"100 K\"\nmalformed", true),
+        ] {
+            assert!(
+                windows_cn_rows_from_snapshots(None, stdout, succeeded, 99).is_err(),
+                "failed snapshot was accepted: {stdout:?}, success={succeeded}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_cn_process_snapshot_accepts_complete_snapshot_without_target() {
+        let stdout = r#""System","4","Services","0","100 K""#;
+        assert!(windows_cn_rows_from_snapshots(None, stdout, true, 99)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn windows_cn_process_snapshot_keeps_cim_paths_and_tasklist_fallback() {
+        let cim = concat!(
+            "11|WorkBuddy Code CN.exe|D:\\Custom\\WorkBuddy Code CN.exe\n",
+            "12|CodeBuddy.exe|D:\\Programs\\CodeBuddy\\CodeBuddy.exe\n",
+            "13|CodeBuddy.exe|D:\\CodeBuddy CN\\CodeBuddy.exe\n",
+            "14|CodeBuddy CN.exe|D:\\Old\\CodeBuddy CN.exe\n",
+        );
+        let tasklist = concat!(
+            "\"WorkBuddy Code CN.exe\",\"11\",\"Console\",\"1\",\"100 K\"\n",
+            "\"CodeBuddy.exe\",\"12\",\"Console\",\"1\",\"100 K\"\n",
+            "\"CodeBuddy.exe\",\"13\",\"Console\",\"1\",\"100 K\"\n",
+            "\"CodeBuddy CN.exe\",\"15\",\"Console\",\"1\",\"100 K\"\n",
+        );
+        let rows = windows_cn_rows_from_snapshots(Some(cim), tasklist, true, 99).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.pid).collect::<Vec<_>>(),
+            vec![11, 13, 15]
+        );
+        assert_eq!(
+            rows[0].exe_path,
+            Some(PathBuf::from(r"D:\Custom\WorkBuddy Code CN.exe"))
+        );
+        assert!(rows[2].exe_path.is_none());
+        let named_only = concat!(
+            "\"WorkBuddy Code CN.exe\",\"11\",\"Console\",\"1\",\"100 K\"\n",
+            "\"CodeBuddy CN.exe\",\"15\",\"Console\",\"1\",\"100 K\"\n",
+        );
+        let rows = windows_cn_rows_from_snapshots(None, named_only, true, 99).unwrap();
+        assert_eq!(rows.iter().map(|row| row.pid).collect::<Vec<_>>(), vec![11, 15]);
+    }
+
+    #[test]
+    fn windows_cn_process_snapshot_requires_path_for_generic_codebuddy() {
+        let tasklist = r#""CodeBuddy.exe","12","Console","1","100 K""#;
+        assert!(windows_cn_rows_from_snapshots(None, tasklist, true, 99).is_err());
+        assert!(
+            windows_cn_rows_from_snapshots(Some("12|CodeBuddy.exe|"), tasklist, true, 99).is_err()
+        );
+        let international = r"12|CodeBuddy.exe|D:\Programs\CodeBuddy\CodeBuddy.exe";
+        assert!(
+            windows_cn_rows_from_snapshots(Some(international), tasklist, true, 99)
+                .unwrap()
+                .is_empty()
+        );
+        let domestic = r"12|CodeBuddy.exe|D:\Programs\CodeBuddy CN\CodeBuddy.exe";
+        let rows = windows_cn_rows_from_snapshots(Some(domestic), tasklist, true, 99).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 12);
     }
 
     #[test]
