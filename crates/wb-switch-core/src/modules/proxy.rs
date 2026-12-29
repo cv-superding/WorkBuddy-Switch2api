@@ -42,6 +42,11 @@ mod proxy_config;
 
 mod local_inference;
 mod model_routing;
+mod account_selection;
+use account_selection::{take_account, take_account_excluding};
+
+#[cfg(test)]
+mod reliability_tests;
 
 const CONFIG_FILE: &str = "proxy.json";
 /// 国内版 **chat** 上游基址：官方桌面端 `product.json` 的 `endpoint` 与 5.8.3
@@ -1815,7 +1820,7 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
     ) -> Option<LeaseGuard> {
-        self.pick_excluding(want, model, session, floor, None, None)
+        self.pick_excluding(want, model, session, floor, None, None, &[])
     }
 
     /// 同 [`Pool::pick`]，但可排除一个 uid。
@@ -1831,6 +1836,7 @@ impl Pool {
         floor: f64,
         exclude_uid: Option<&str>,
         priority: Option<&[String]>,
+        skipped: &[(String, Edition)],
     ) -> Option<LeaseGuard> {
         // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
         let balances = if floor > 0.0 {
@@ -1874,6 +1880,7 @@ impl Pool {
                 if let Some(edition) = bound_edition {
                     if until > Instant::now()
                         && Some(uid.as_str()) != exclude_uid
+                        && !skipped.iter().any(|(id, ed)| id == &uid && *ed == edition)
                         && !below_floor(balances.as_ref(), &uid, floor)
                         && self.try_acquire(&uid, edition, want, model)
                     {
@@ -1926,7 +1933,9 @@ impl Pool {
                     continue;
                 }
             };
-            if Some(uid.as_str()) == exclude_uid {
+            if Some(uid.as_str()) == exclude_uid
+                || skipped.iter().any(|(id, ed)| id == &uid && *ed == edition)
+            {
                 continue;
             }
             if below_floor(balances.as_ref(), &uid, floor) {
@@ -1976,8 +1985,12 @@ impl Pool {
             if lease.inflight >= cap {
                 return false;
             }
+            if self.inflight_total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                (total < MAX_INFLIGHT_POOL).then_some(total + 1)
+            }).is_err() {
+                return false;
+            }
             lease.inflight += 1;
-            self.inflight_total.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
@@ -2052,6 +2065,36 @@ impl Pool {
             return Some(d);
         }
         None
+    }
+
+    /// Preserve the provider's failure scope before deciding whether to retry.
+    fn record_upstream_failure(
+        &self,
+        uid: &str,
+        edition: Edition,
+        model: &str,
+        status: StatusCode,
+        text: &str,
+        failure: &UpstreamError,
+    ) -> Option<i64> {
+        if failure.policy_denied() || failure.transient_code().is_some() {
+            return None;
+        }
+        let reset = rate_limit_reset_ms(text).or_else(|| {
+            if status == StatusCode::TOO_MANY_REQUESTS { find_reset_datetime(text) } else { None }
+        }).filter(|until| *until > now_ms_i64());
+        if let Some(until) = reset {
+            self.mark_model_failed_until(uid, edition, model, until);
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            self.mark_rate_limited(uid, edition);
+        } else if status.is_server_error() {
+            self.mark_server_error(uid, edition);
+        } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && !is_edge_gateway_html_401(status, text)
+        {
+            self.mark_failed(uid, edition);
+        }
+        reset
     }
 
     /// 某一档里还有没有号（用于给出更准确的报错）。
@@ -2197,9 +2240,15 @@ fn session_key(incoming: &Value) -> Option<String> {
         if filled & want_bit != 0 {
             continue;
         }
-        if let Some(c) = m.get("content").and_then(Value::as_str) {
+        if let Some(content) = m.get("content").filter(|value| {
+            value.is_string() || value.as_array().is_some_and(|parts| !parts.is_empty())
+        }) {
             role.hash(&mut h);
-            c.hash(&mut h);
+            if let Some(text) = content.as_str() {
+                text.hash(&mut h);
+            } else {
+                content.to_string().hash(&mut h);
+            }
             filled |= want_bit;
             if filled == 3 {
                 break;
@@ -2211,83 +2260,6 @@ fn session_key(incoming: &Value) -> Option<String> {
     } else {
         Some(format!("{:016x}", h.finish()))
     }
-}
-
-/// 取一个可用的账号（必要时先刷新 token），同时占住一个并发名额。
-///
-/// `model` 用于跳过「该模型正在长冷却」的号 —— 60004 只冻模型，不冻账号。
-/// `session` 是会话键（见 [`session_key`]），用于会话粘性。
-async fn take_account(
-    pool: &Arc<Pool>,
-    cfg: &ProxyConfig,
-    want: Option<Edition>,
-    model: Option<&str>,
-    session: Option<&str>,
-) -> Option<(Value, LeaseGuard)> {
-    let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
-    // 让开 WorkBuddy 客户端当前登录的号：同一个 token family 被两边同时使用，
-    // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
-    // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
-    let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
-    let priority = want.and_then(|edition| {
-        crate::modules::expiry_priority::priority_order_for_config(edition, cfg)
-    });
-    let mut guard = pool.pick_excluding(
-        want, model, session, floor, active_uid.as_deref(), priority.as_deref(),
-    );
-    if guard.is_none() {
-        if let Some(active) = active_uid.as_deref() {
-            // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
-            // 会导致客户端掉登录的是「两边同时轮换 refresh token」，这一点已由
-            // refresh_account_token / 保活循环跳过 active 账号来杜绝；这里只共用
-            // access token（官方 AT 在有效期内不会因别处刷新而失效）。
-            // 需要严格隔离时设置 WB_SWITCH_RESERVE_ACTIVE_ACCOUNT=1。
-            if std::env::var_os("WB_SWITCH_RESERVE_ACTIVE_ACCOUNT").is_some() {
-                eprintln!(
-                    "[反代] 唯一可用账号 {active} 正被 WorkBuddy 客户端登录，已按严格隔离策略保留给客户端"
-                );
-            } else {
-                eprintln!(
-                    "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
-                     不会主动刷新它的 refresh token）"
-                );
-                guard = pool.pick_excluding(want, model, session, floor, None, priority.as_deref());
-            }
-        }
-    }
-    let guard = guard?;
-    let uid = guard.uid().to_string();
-    let edition = guard.edition();
-    let mut acc = load_accounts().into_iter().find(|a| {
-        a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
-            && edition_of(a) == edition
-            && a.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-    })?;
-
-    let exp = acc.get("expiresAt").and_then(Value::as_i64).unwrap_or(0);
-    if exp - now_ms_i64() < REFRESH_MARGIN_MS {
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            refresh_account_token(acc.clone()),
-        )
-        .await
-        {
-            Ok(refreshed) => {
-                if refreshed.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
-                    pool.mark_failed(&uid, edition);
-                    return None;
-                }
-                acc = refreshed;
-            }
-            Err(_) => {
-                eprintln!("[反代] 刷新超时 uid={uid}");
-                pool.mark_failed(&uid, edition);
-                return None;
-            }
-        }
-    }
-    // 刷新已在账号事务中落盘。取号结束时再写入整个副本会回滚并发扫码授权。
-    Some((acc, guard))
 }
 
 // ---------------------------------------------------------------- 上游
@@ -5019,13 +4991,22 @@ async fn sse_pump<S>(
 {
     let mut decoder = SseDecoder::default();
     let mut usage: Option<Value> = None;
+    let mut usage_frame: Option<Value> = None;
     let mut template: Option<Value> = None;
     let mut last_frame: Option<Value> = None;
     let mut role_done = false;
     let mut field = String::new();
     let mut acc = String::new();
 
-    'outer: while let Some(item) = upstream.next().await {
+    'outer: loop {
+        let item = tokio::select! {
+            _ = tx.closed() => {
+                record_usage(&meta, None, false);
+                return;
+            }
+            item = upstream.next() => item,
+        };
+        let Some(item) = item else { break };
         let chunk = match item {
             Ok(chunk) => chunk,
             Err(e) => {
@@ -5041,7 +5022,10 @@ async fn sse_pump<S>(
         };
 
         for data in decoder.push(&chunk) {
-            if data.is_empty() || data.trim() == "[DONE]" {
+            if data.trim() == "[DONE]" {
+                break 'outer;
+            }
+            if data.is_empty() {
                 continue;
             }
             let Ok(frame) = serde_json::from_str::<Value>(&data) else {
@@ -5052,6 +5036,12 @@ async fn sse_pump<S>(
             }
             if template.is_none() {
                 template = Some(frame.clone());
+            }
+            if frame.get("usage").is_some_and(Value::is_object)
+                && frame.get("choices").and_then(Value::as_array).is_some_and(Vec::is_empty)
+            {
+                usage_frame = Some(frame);
+                continue;
             }
 
             // 🔴 工具调用帧优先原样透传（必须在合并分支之前判断）。
@@ -5134,6 +5124,11 @@ async fn sse_pump<S>(
         }
         if let Some(b) = sse_bytes(&frame) {
             let _ = tx.send(Ok(b)).await;
+        }
+    }
+    if let Some(frame) = usage_frame {
+        if let Some(bytes) = sse_bytes(&frame) {
+            let _ = tx.send(Ok(bytes)).await;
         }
     }
     let _ = tx
@@ -5219,7 +5214,12 @@ async fn messages_compat(
     tokio::spawn(async move {
         let mut sse = crate::modules::anthropic::AnthropicSse::new(&model_for_start);
         let mut decoder = SseDecoder::default();
-        while let Some(chunk) = body_stream.next().await {
+        'events: loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                chunk = body_stream.next() => chunk,
+            };
+            let Some(chunk) = chunk else { break };
             let chunk = match chunk {
                 Ok(b) => b,
                 Err(e) => {
@@ -5233,7 +5233,10 @@ async fn messages_compat(
                 }
             };
             for data in decoder.push(&chunk) {
-                if data.is_empty() || data.trim() == "[DONE]" {
+                if data.trim() == "[DONE]" {
+                    break 'events;
+                }
+                if data.is_empty() {
                     continue;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(&data) {
@@ -5513,7 +5516,7 @@ async fn chat_completions(
     }
 
     let session = session_key(&incoming);
-    let Some((mut acc, mut lease)) = take_account(
+    let Some((mut acc, first_lease)) = take_account(
         &st.pool,
         &st.cfg,
         Some(st.edition),
@@ -5524,6 +5527,7 @@ async fn chat_completions(
     else {
         let active_uid = crate::modules::auth_file::active_client_uid_for(st.edition);
         let message = if st.pool.has_edition(st.edition) {
+            let active_uid = active_uid.filter(|_| std::env::var_os("WB_SWITCH_RESERVE_ACTIVE_ACCOUNT").is_some());
             match active_uid {
                 Some(uid) => format!(
                     "{}的账号当前都不可用（冷却中/需重新登录），或唯一可用账号 {uid} 正被 WorkBuddy 客户端登录\
@@ -5532,7 +5536,7 @@ async fn chat_completions(
                     st.edition.label()
                 ),
                 None => format!(
-                    "{}的账号当前都不可用（冷却中，或需要重新登录）",
+                    "{}当前没有可用的账号并发名额，请检查在途请求、账号冷却、积分保护及登录状态",
                     st.edition.label()
                 ),
             }
@@ -5550,7 +5554,9 @@ async fn chat_completions(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let mut lease_edition = lease.edition();
+    let mut lease_edition = first_lease.edition();
+    let mut lease = Some(first_lease);
+    let mut tried_accounts = Vec::new();
     let nickname = acc
         .get("nickname")
         .and_then(Value::as_str)
@@ -5564,7 +5570,11 @@ async fn chat_completions(
         edition: st.edition,
     };
 
-    let client = match st.cfg.apply_upstream_proxy(reqwest::Client::builder()).build() {
+    let client = match st.cfg.apply_upstream_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(180)),
+    ).build() {
         Ok(c) => c,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -5727,47 +5737,35 @@ async fn chat_completions(
         let policy_denied = failure.policy_denied();
         let retries_disabled = retries_disabled || failure.retry_disabled;
         let transient = failure.transient_code();
+        let rate_limited_until = st.pool.record_upstream_failure(
+            &uid, lease_edition, &model, raw_status, &text, &failure,
+        );
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
-        let is_rate = raw_status.as_u16() == 429;
-        if should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry) {
+        if transient.is_none()
+            && should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry)
+        {
             account_retry += 1;
-            if is_rate {
-                let cool = st.pool.mark_rate_limited(&uid, lease_edition);
-                eprintln!(
-                    "[反代] 429 限流，账号冷却 {}s，换号重试 {}/{} (uid={uid})",
-                    cool.as_secs(),
-                    account_retry,
-                    MAX_ACCOUNT_RETRY
-                );
-            } else if let Some(open) = st.pool.mark_server_error(&uid, lease_edition) {
-                eprintln!(
-                    "[反代] 5xx 连败达阈值，熔断 {}s，换号重试 {}/{} (uid={uid})",
-                    open.as_secs(),
-                    account_retry,
-                    MAX_ACCOUNT_RETRY
-                );
-            }
-            // 🔴 先拿到新号、再归还旧号：反过来写的话，一旦换号失败，
-            // `lease` 已被 drop，后面的 streaming 分支就没有名额可归还了。
-            // 先占后换最坏也只是短暂多占一个名额（在池子上限之内）。
-            if let Some((next_acc, next_lease)) = take_account(
+            tried_accounts.push((uid.clone(), lease_edition));
+            // The failed response is consumed. Release its permit before acquiring another.
+            drop(lease.take());
+            if let Some((next_acc, next_lease)) = take_account_excluding(
                 &st.pool,
                 &st.cfg,
                 Some(st.edition),
                 Some(model.as_str()),
                 session.as_deref(),
+                &tried_accounts,
             )
             .await
             {
-                drop(lease);
                 acc = next_acc;
-                lease = next_lease;
-                uid = lease.uid().to_string();
-                lease_edition = lease.edition();
+                uid = next_lease.uid().to_string();
+                lease_edition = next_lease.edition();
+                lease = Some(next_lease);
                 meta.uid = uid.clone();
                 meta.nickname = acc
                     .get("nickname")
@@ -5803,35 +5801,12 @@ async fn chat_completions(
                 st.edition.label(),
             ),
         );
-        // 🔴 只对**账号级**失败冷却号（4xx：鉴权 / 额度 / 渠道校验）。
-        // 5xx 是上游自己的问题（502 / 503 / 504 …），拿它去冻号只会把好号冻光 ——
-        // 与连接层失败是同一类误判，会让整池无谓地空掉。
+        // Failure state was recorded before retry selection. Format the final response here.
         let status = StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let account_name = meta.nickname.clone();
         // edition_label 已在循环外取好，这里不再重复定义。
-        // 🔴 60004 频率超限：按上游声明的重置时刻把**整个账号**暂停出池 ——
-        // 120 秒的短冷却只会让它回池后立刻再 429，循环空转。同时给客户端一句
-        // 人话：哪个账号、哪个模型、什么时候恢复、怎么继续用，
-        // 替代之前那坨双层转义的原始 JSON。
-        // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
-        // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = if policy_denied {
-            None
-        } else {
-            rate_limit_reset_ms(&text).or_else(|| {
-                if raw_status.as_u16() == 429 {
-                    find_reset_datetime(&text)
-                } else {
-                    None
-                }
-            })
-        };
+        // Model limits retain the provider's reset time and leave other models available.
         if let Some(until_ms) = rate_limited_until {
-            // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
-            // 这个口径 ——「您也可以切换其他模型继续使用」）。另外给一次账号级
-            // 短冷却，把并发请求从「立刻又撞同一个失败号」里拉出来。
-            st.pool.mark_model_failed_until(&uid, lease_edition, &model, until_ms);
-            st.pool.mark_failed(&uid, lease_edition);
             let reset_at = Local
                 .timestamp_millis_opt(until_ms)
                 .single()
@@ -5904,8 +5879,6 @@ async fn chat_completions(
                     "[反代] 上游模型侧故障（11133/11134/14003）重试 {model_retry} 次仍未恢复，\
                      **不冷却账号** (model={model}, uid={uid})"
                 );
-            } else {
-                st.pool.mark_failed(&uid, lease_edition);
             }
         } else {
             eprintln!(
@@ -5918,7 +5891,7 @@ async fn chat_completions(
         // 渠道拒绝优先分类：它不是账号频率限制，即使上游状态码异常也不能冷却账号。
         let message = if channel_block {
             channel_block_error_message(edition_label, raw_status.as_u16(), retries_disabled)
-        } else if raw_status.as_u16() == 429 && !policy_denied {
+        } else if raw_status.as_u16() == 429 && !policy_denied && transient.is_none() {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
             )
@@ -6004,10 +5977,13 @@ where
     let mut tool_calls = std::collections::BTreeMap::<u64, Value>::new();
     let mut decoder = SseDecoder::default();
 
-    while let Some(chunk) = stream.next().await {
+    'events: while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
         for payload in decoder.push(&chunk) {
-            if payload.is_empty() || payload.trim() == "[DONE]" {
+            if payload.trim() == "[DONE]" {
+                break 'events;
+            }
+            if payload.is_empty() {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(&payload) else {
@@ -8138,7 +8114,7 @@ mod tests {
         ]));
         for _ in 0..2 {
             let guard = pool
-                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None, &[])
                 .expect("应有备用号");
             assert_eq!(guard.uid(), "spare");
             drop(guard);
@@ -8146,7 +8122,7 @@ mod tests {
         // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
         let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
         assert!(only_active
-            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None, &[])
             .is_none());
     }
 
@@ -8195,7 +8171,7 @@ mod tests {
         let ranked = ["early".to_string()];
         let pick = |session: Option<&str>, excluded: Option<&str>| {
             pool.pick_excluding(
-                Some(edition), Some("model-a"), session, 0.0, excluded, Some(&ranked),
+                Some(edition), Some("model-a"), session, 0.0, excluded, Some(&ranked), &[],
             ).unwrap()
         };
         let first = pick(None, None);
