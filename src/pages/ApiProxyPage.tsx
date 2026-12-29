@@ -928,7 +928,6 @@ export default function ApiProxyPage({
       const applied = { ...snapshot, listen: res.listen ?? snapshot.listen, importRevision: res.importRevision };
       setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(applied) } : prev);
       setSaved({ edition, endpoint: applied });
-      setImportModel("");
       setModels(null);
       void fetchModels(false);
       setUpstreamDirty(false);

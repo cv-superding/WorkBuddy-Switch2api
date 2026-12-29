@@ -204,6 +204,36 @@ test("the initial routed model survives reordering and cannot silently switch on
   assert.deepEqual(requests(f).map(request => request.model), [first, other]);
 });
 
+test("saving settings keeps the selected model until the user replaces a missing one", async t => {
+  const cfg = configured();
+  cfg.domestic.model_routing = { mode: "local", ollama: true, lmstudio: false, free_only: false, local_model: "" };
+  let models = ["ollama/first", "ollama/chosen"];
+  const f = await page(t, {
+    getProxyConfig: async () => cfg,
+    getProxyModels: async () => ({ editions: [{ edition: "domestic", models }], models }),
+  });
+  change(select(f, "模型 ID"), "ollama/chosen");
+  f.render();
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, "ollama/chosen");
+  await write(f);
+  f.render();
+  assert.deepEqual(requests(f).map(request => request.model), ["ollama/chosen"]);
+
+  models = ["ollama/first"];
+  await button(f.tree, "保存").props.onClick();
+  await refresh(f);
+  assert.equal(select(f, "模型 ID").props.value, "");
+  assert.equal(button(f.tree, "一键导入").props.disabled, true);
+  await write(f);
+  assert.equal(requests(f).length, 1);
+  change(select(f, "模型 ID"), "ollama/first");
+  f.render();
+  await write(f);
+  assert.deepEqual(requests(f).map(request => request.model), ["ollama/chosen", "ollama/first"]);
+});
+
 test("refreshing a routed catalog requires a new selection when the selected model disappears", async t => {
   const cfg = configured();
   cfg.domestic.model_routing = { mode: "local", ollama: true, lmstudio: false, free_only: false, local_model: "" };
