@@ -35,9 +35,12 @@ fn confirmed_free(catalog: &EditionModels, model: &str) -> bool {
 
 /// Check the exact outgoing model on each attempt. A missing price is a policy
 /// refusal (None), so the transport retry loop never retries a price refusal.
+/// `payload` is the encoded `body` (possibly gzipped); `request` already carries
+/// the matching `Content-Type` / `Content-Encoding` headers.
 pub(super) async fn send_chat(
     request: reqwest::RequestBuilder,
     body: &Value,
+    payload: Vec<u8>,
     require_free: bool,
     catalog: impl std::future::Future<Output = Result<EditionModels, String>>,
 ) -> Option<reqwest::Result<reqwest::Response>> {
@@ -48,7 +51,7 @@ pub(super) async fn send_chat(
             return None;
         }
     }
-    Some(request.json(body).send().await)
+    Some(request.body(payload).send().await)
 }
 
 fn route_enabled(route: &ModelRouting, id: &str) -> bool {
@@ -236,7 +239,9 @@ mod tests {
                 Ok(from_config(&data))
             };
             let body = json!({"model":"chat-a", "messages":[{"role":"user","content":attempt.to_string()}]});
-            let sent = send_chat(client.post(&chat_url), &body, attempt != 4, catalog).await;
+            let request = client.post(&chat_url).header("Content-Type", "application/json");
+            let payload = serde_json::to_vec(&body).unwrap();
+            let sent = send_chat(request, &body, payload, attempt != 4, catalog).await;
             if matches!(attempt, 0 | 4) {
                 assert_eq!(sent.unwrap().unwrap().status(), StatusCode::OK);
             } else {
@@ -249,6 +254,67 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0]["messages"][0]["content"], "0");
         assert_eq!(recorded[1]["messages"][0]["content"], "4");
+    }
+
+    #[tokio::test]
+    async fn encoded_chat_payload_and_headers_reach_the_wire_together() {
+        use std::io::Read;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat", listener.local_addr().unwrap());
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let received = messages.clone();
+        let app = Router::new().route("/chat", post(move |headers: HeaderMap, body: Bytes| {
+            let received = received.clone();
+            async move {
+                received.lock().unwrap().push((headers, body));
+                StatusCode::OK
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let acc = json!({"uid":"wire-test","access_token":"fake-test-token"});
+        let body = json!({
+            "model":"chat-a",
+            "stream":true,
+            "messages":[{"role":"user","content":"验证 Unicode 与 gzip 请求体"}]
+        });
+        let mut expected = Vec::new();
+        for platform in [ClientPlatform::Windows, ClientPlatform::Linux] {
+            let headers = chat_headers_for(platform, &acc, None, Some("wire-test-session"), 1);
+            let payload = encode_chat_body(&headers, &body);
+            expected.push(payload.clone());
+            let mut request = client.post(&url);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let catalog = async {
+                Ok(from_config(&json!({"data":{"models":[{"id":"chat-a","credits":"x0"}]}})))
+            };
+            // Check the original JSON for price policy, then send its encoded bytes.
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_chat(request, &body, payload, true, catalog),
+            ).await.unwrap().unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        server.abort();
+        let recorded = messages.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for (index, (headers, bytes)) in recorded.iter().enumerate() {
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(bytes.as_ref(), expected[index].as_slice());
+            let decoded = if index == 1 {
+                assert_eq!(headers["content-encoding"], "gzip");
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut decoded).unwrap();
+                decoded
+            } else {
+                assert!(!headers.contains_key("content-encoding"));
+                bytes.to_vec()
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), body);
+        }
     }
 
     #[test]

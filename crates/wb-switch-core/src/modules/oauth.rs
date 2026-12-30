@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
-use crate::modules::edition::{desktop_user_agent, Edition};
+use crate::modules::edition::{desktop_user_agent_for, ClientPlatform, Edition};
 use crate::modules::{device_token, official};
 
 /// 官方桌面端登录/换 token 链路的公共头。
@@ -31,23 +31,45 @@ use crate::modules::{device_token, official};
 /// `token-issue` 列为设备令牌场景）。反代此前的扫码登录是「裸请求」，签发的
 /// 会话在第一次对话后就会被上游按非官方客户端吊销。
 async fn login_headers(edition: Edition, authorized: bool) -> HashMap<String, String> {
+    let device_token = if edition == Edition::Domestic {
+        device_token::current().await
+    } else {
+        None
+    };
+    login_headers_for(ClientPlatform::current(), edition, authorized, device_token)
+}
+
+fn login_headers_for(
+    platform: ClientPlatform,
+    edition: Edition,
+    authorized: bool,
+    device_token: Option<String>,
+) -> HashMap<String, String> {
+    let linux_domestic = platform.is_linux_domestic(edition);
     let mut h = HashMap::new();
     h.insert("Accept".to_string(), "application/json".to_string());
-    h.insert("User-Agent".to_string(), desktop_user_agent());
+    h.insert("User-Agent".to_string(), desktop_user_agent_for(platform, edition));
     h.insert("X-Product".to_string(), "SaaS".to_string());
     h.insert("X-Domain".to_string(), edition.api_domain().to_string());
     if edition == Edition::Domestic {
-        match device_token::current().await {
+        match device_token {
             Some(token) => {
                 h.insert("X-Device-Token".to_string(), token);
             }
             None => {
-                h.insert(
-                    "X-Device-Token-Error".to_string(),
-                    "TURING_UNAVAILABLE".to_string(),
-                );
+                let error = if linux_domestic {
+                    official::LINUX_DEVICE_TOKEN_ERROR
+                } else {
+                    "TURING_UNAVAILABLE"
+                };
+                h.insert("X-Device-Token-Error".to_string(), error.to_string());
             }
         }
+    }
+    // 官方 Linux 客户端的第一方请求统一带这三个头。登录请求本身没有抓到包，
+    // 这里按其它第一方请求的形态对齐。
+    if linux_domestic {
+        h.extend(official::linux_client_identity_headers());
     }
     if !authorized {
         for key in [
@@ -297,10 +319,70 @@ fn oauth_profile_email(profile: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn static_headers(mut h: HashMap<String, String>) -> HashMap<String, String> {
+        for key in official::trace_headers().keys() {
+            h.remove(key);
+        }
+        h
+    }
+
+    #[test]
+    fn linux_login_identity_applies_only_to_the_domestic_edition() {
+        let cn = login_headers_for(ClientPlatform::Linux, Edition::Domestic, false, None);
+        assert_eq!(cn["User-Agent"], "WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0");
+        assert_eq!(cn["X-Client-Platform"], "linux");
+        assert_eq!(cn["X-Client-Version"], "5.11.8");
+        assert_eq!(cn["X-Device-Token-Error"], official::LINUX_DEVICE_TOKEN_ERROR);
+
+        for authorized in [false, true] {
+            let linux = login_headers_for(
+                ClientPlatform::Linux, Edition::International, authorized, None,
+            );
+            assert!(!linux.keys().any(|k| k.starts_with("X-Client-")));
+            assert!(!linux.contains_key("X-Device-Token-Error"));
+            let windows = login_headers_for(
+                ClientPlatform::Windows, Edition::International, authorized, None,
+            );
+            assert_eq!(static_headers(linux), static_headers(windows));
+        }
+    }
+
     #[test]
     fn oauth_profile_without_email_does_not_use_nickname_or_uid() {
         let profile = json!({"uid": "u-1", "nickname": "同名用户"});
         assert_eq!(oauth_profile_email(&profile), None);
+    }
+
+    #[test]
+    fn login_authorization_headers_are_consistent_across_platforms_and_editions() {
+        for platform in [ClientPlatform::Windows, ClientPlatform::MacOs, ClientPlatform::Linux] {
+            for edition in [Edition::Domestic, Edition::International] {
+                for authorized in [false, true] {
+                    let headers = login_headers_for(platform, edition, authorized, None);
+                    assert_eq!(headers["X-Domain"], edition.api_domain());
+                    for key in [
+                        "X-No-Authorization",
+                        "X-No-User-Id",
+                        "X-No-Enterprise-Id",
+                        "X-No-Department-Info",
+                        "X-No-Tenant-Id",
+                    ] {
+                        assert_eq!(
+                            headers.get(key).map(String::as_str),
+                            (!authorized).then_some("true"),
+                        );
+                    }
+                    assert_eq!(
+                        headers.contains_key("X-Device-Token-Error"),
+                        edition == Edition::Domestic,
+                    );
+                    assert_eq!(
+                        headers.keys().any(|key| key.starts_with("X-Client-")),
+                        platform.is_linux_domestic(edition),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

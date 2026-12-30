@@ -179,6 +179,12 @@ jobs:
           npm test
           npm run build
 
+      - name: Core regression tests
+        shell: bash
+        env:
+          WB_SWITCH_HOME_OVERRIDE: ${{ runner.temp }}/wb-switch-core-tests
+        run: cargo test -p wb-switch-core --lib
+
       # issue #22 端到端回归：真实 switch 链路 + WB_SWITCH_HOME_OVERRIDE 沙箱。
       # 只在 macOS 执行：Linux 的 is_workbuddy_running 用 `pgrep -f workbuddy`，
       # 会命中仓库路径（workbuddy-switch）而自我跳过。

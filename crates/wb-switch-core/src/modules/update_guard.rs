@@ -1355,7 +1355,8 @@ mod tests {
         // 关键字段都要能算出来，不依赖机器上装没装 WorkBuddy。
         assert_eq!(s.env_name, UPDATE_URL_ENV);
         assert_eq!(s.blackhole, BLACKHOLE);
-        assert!(!s.cache_dirs.is_empty());
+        assert_eq!(s.supported, cfg!(target_os = "windows"));
+        assert_eq!(s.platform_note.is_some(), !s.supported);
         // 未启用时 disabled 必须是 false（除非用户自己设过黑洞地址）。
         if s.env_value.is_none() {
             assert!(!s.disabled);
