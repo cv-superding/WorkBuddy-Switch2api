@@ -2337,8 +2337,20 @@ fn model_routes() -> &'static Mutex<HashMap<String, u8>> {
     ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 本进程里已经成功拉过目录的版本（位掩码）。
+///
+/// 只有**两档目录都拉过**时，「某个模型只出现在一档」才能当成该档专属；
+/// 只拉过一边时另一边的列表还是未知的，拿去拦另一档只会误伤共享模型。
+fn loaded_model_editions() -> &'static Mutex<u8> {
+    static LOADED: std::sync::OnceLock<Mutex<u8>> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| Mutex::new(0))
+}
+
 /// 记下「这些模型**也**出现在这一档的列表里」。拉列表成功时调用（取并集，不覆盖）。
 fn remember_model_routes(edition: Edition, ids: &[String]) {
+    if let Ok(mut loaded) = loaded_model_editions().lock() {
+        *loaded |= edition_mask(edition);
+    }
     if let Ok(mut m) = model_routes().lock() {
         let bit = edition_mask(edition);
         for id in ids {
@@ -2349,15 +2361,32 @@ fn remember_model_routes(edition: Edition, ids: &[String]) {
 
 /// 某个 model **只**属于哪一档。
 ///
-/// 只在「恰好出现在一档的列表里」时返回 `Some`；**两档都有、或谁都没见过 → `None`** ——
-/// 这两种情况都不该拦，交给上游判定。（`deepseek-v4.1-flash` 这类「上游能用但没列出」的
+/// 只在「两档目录都拉过，且恰好出现在一档的列表里」时返回 `Some`；
+/// **两档都有、谁都没见过、或任一档还没拉过（未知）→ `None`** ——
+/// 这些情况都不该拦，交给上游判定。（`deepseek-v4.1-flash` 这类「上游能用但没列出」的
 /// 模型，可用 [`Endpoint::extra_models`] 显式放行。）
 pub fn model_edition(model: &str) -> Option<Edition> {
+    let loaded = loaded_model_editions()
+        .lock()
+        .map(|loaded| *loaded)
+        .unwrap_or(0);
     let mask = model_routes()
         .lock()
         .ok()
         .and_then(|m| m.get(model).copied())
         .unwrap_or(0);
+    model_edition_from_masks(mask, loaded)
+}
+
+/// `mask`：模型出现在哪几档列表；`loaded`：本进程已成功拉过哪几档列表。
+///
+/// 启动预热成功前、或某一档目录拉取失败时，`loaded` 缺一档 —— 这时不能下
+/// 「只属于某档」的结论，返回 `None` 让请求继续走，避免把共享模型误拦成 400。
+fn model_edition_from_masks(mask: u8, loaded: u8) -> Option<Edition> {
+    let both = MASK_DOMESTIC | MASK_INTERNATIONAL;
+    if loaded & both != both {
+        return None;
+    }
     match mask {
         MASK_DOMESTIC => Some(Edition::Domestic),
         MASK_INTERNATIONAL => Some(Edition::International),
@@ -4642,6 +4671,21 @@ async fn fetch_edition_models(
     }
 }
 
+/// 启动预热：入口起监听后主动拉一次本版模型目录，把 `model_routes` 填上。
+///
+/// 版本防火墙是按「这个模型出现在哪几档的目录里」判归属的；以前目录要等
+/// `/v1/models` 或「获取模型ID」才拉，重启后如果只拉过一版，另一版入口会把
+/// 两版共享的模型（如 `deepseek-v4.1-flash`）误判成专属并回 400。
+/// 失败不致命：防火墙在目录补全前不会下「只属于某版」的结论。
+async fn warm_model_routes(cfg: &ProxyConfig, edition: Edition) {
+    if let Err(err) = fetch_edition_models(cfg, edition).await {
+        eprintln!(
+            "[反代] {}启动预热模型目录失败（暂不拦截跨版模型）：{err}",
+            edition.label()
+        );
+    }
+}
+
 /// 「获取模型ID」：按版本分别拉。
 ///
 /// `edition` 传 `"domestic"` / `"international"` 只拉那一档；不传则**两档都拉**。
@@ -6374,6 +6418,15 @@ async fn run_endpoint_until(
         edition.label()
     );
     let _ = ready.send(Ok(addr));
+    // 监听就绪后后台预热本版模型目录：不等它，免得拖慢启动（预热前防火墙会放行，不会误拦）。
+    // 本地推理模式不碰云端目录；没有该版账号时也无从拉取。
+    let warm_enabled = st.endpoint.model_routing.mode != RoutingMode::Local && st.pool.has_edition(edition);
+    if warm_enabled {
+        let warm_cfg = Arc::clone(&st.cfg);
+        tokio::spawn(async move {
+            warm_model_routes(&warm_cfg, edition).await;
+        });
+    }
     axum::serve(listener, router(st))
         .with_graceful_shutdown(async {
             let _ = shutdown.await;
@@ -8389,6 +8442,9 @@ mod tests {
     /// 只有一档有的模型 → 判给那一档；**两档都有 → 两类都不判**（否则会互相误拦）。
     #[test]
     fn model_routes_union_not_overwrite() {
+        // 两档目录都拉过，版本防火墙才允许下「只属于某档」的结论。
+        remember_model_routes(Edition::Domestic, &[]);
+        remember_model_routes(Edition::International, &[]);
         remember_model_routes(Edition::International, &["intl-only-model".to_string()]);
         assert_eq!(
             model_edition("intl-only-model"),
@@ -8409,6 +8465,37 @@ mod tests {
         remember_model_routes(Edition::International, &["shared2".to_string()]);
         remember_model_routes(Edition::Domestic, &["shared2".to_string()]);
         assert_eq!(model_edition("shared2"), None);
+    }
+
+    /// 只拉过一档目录时不能判「只属于这一档」：另一档的目录还是未知的。
+    /// 冷启动（两档都没拉）和单档预热中都要放行，否则共享模型会被误拦成 400。
+    #[test]
+    fn model_edition_requires_both_catalogs_loaded() {
+        assert_eq!(model_edition_from_masks(0, 0), None, "两档都未知");
+        assert_eq!(
+            model_edition_from_masks(MASK_DOMESTIC, MASK_DOMESTIC),
+            None,
+            "只拉过国内版，不能判成国内专属"
+        );
+        assert_eq!(
+            model_edition_from_masks(MASK_INTERNATIONAL, MASK_DOMESTIC),
+            None,
+            "唯一记录来自未加载的那档，不能判"
+        );
+        let both = MASK_DOMESTIC | MASK_INTERNATIONAL;
+        assert_eq!(
+            model_edition_from_masks(MASK_DOMESTIC, both),
+            Some(Edition::Domestic)
+        );
+        assert_eq!(
+            model_edition_from_masks(MASK_INTERNATIONAL, both),
+            Some(Edition::International)
+        );
+        assert_eq!(
+            model_edition_from_masks(MASK_DOMESTIC | MASK_INTERNATIONAL, both),
+            None,
+            "两档都有 → 共享"
+        );
     }
 
     /// `extra_models` 并入 `/v1/models`：追加在末尾、去重、去空白、忽略空项。
