@@ -4671,18 +4671,30 @@ async fn fetch_edition_models(
     }
 }
 
-/// 启动预热：入口起监听后主动拉一次本版模型目录，把 `model_routes` 填上。
+/// 模型目录后台刷新间隔：上游上架/下架模型不需要重启，定时对齐即可。
+const MODEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// 目录刷新失败后的重试间隔：比成功间隔短得多，网络抖一下不至于等 6 小时。
+const MODEL_CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// 启动预热 + 定时刷新：入口起监听后先拉一次本版模型目录，之后定时再拉。
 ///
 /// 版本防火墙是按「这个模型出现在哪几档的目录里」判归属的；以前目录要等
 /// `/v1/models` 或「获取模型ID」才拉，重启后如果只拉过一版，另一版入口会把
 /// 两版共享的模型（如 `deepseek-v4.1-flash`）误判成专属并回 400。
-/// 失败不致命：防火墙在目录补全前不会下「只属于某版」的结论。
-async fn warm_model_routes(cfg: &ProxyConfig, edition: Edition) {
-    if let Err(err) = fetch_edition_models(cfg, edition).await {
-        eprintln!(
-            "[反代] {}启动预热模型目录失败（暂不拦截跨版模型）：{err}",
-            edition.label()
-        );
+/// 失败不致命：防火墙在目录补全前不会下「只属于某版」的结论，旧目录也会保留。
+async fn maintain_model_catalog(cfg: Arc<ProxyConfig>, edition: Edition) {
+    loop {
+        let delay = match fetch_edition_models(&cfg, edition).await {
+            Ok(_) => MODEL_CATALOG_REFRESH_INTERVAL,
+            Err(err) => {
+                eprintln!(
+                    "[反代] {}模型目录刷新失败（暂不拦截跨版模型，稍后重试）：{err}",
+                    edition.label()
+                );
+                MODEL_CATALOG_RETRY_INTERVAL
+            }
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -6418,13 +6430,13 @@ async fn run_endpoint_until(
         edition.label()
     );
     let _ = ready.send(Ok(addr));
-    // 监听就绪后后台预热本版模型目录：不等它，免得拖慢启动（预热前防火墙会放行，不会误拦）。
+    // 监听就绪后后台预热本版模型目录并定时刷新：不等它，免得拖慢启动（预热前防火墙会放行，不会误拦）。
     // 本地推理模式不碰云端目录；没有该版账号时也无从拉取。
     let warm_enabled = st.endpoint.model_routing.mode != RoutingMode::Local && st.pool.has_edition(edition);
     if warm_enabled {
         let warm_cfg = Arc::clone(&st.cfg);
         tokio::spawn(async move {
-            warm_model_routes(&warm_cfg, edition).await;
+            maintain_model_catalog(warm_cfg, edition).await;
         });
     }
     axum::serve(listener, router(st))
