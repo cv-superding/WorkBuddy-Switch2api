@@ -1596,6 +1596,31 @@ mod tests {
         })));
     }
 
+    #[test]
+    fn refresh_request_headers_preserve_credentials_across_platforms_and_editions() {
+        for platform in [ClientPlatform::Windows, ClientPlatform::MacOs, ClientPlatform::Linux] {
+            for edition in [Edition::Domestic, Edition::International] {
+                let mut account = json!({
+                    "edition": edition.key(),
+                    "uid": "fixture-user",
+                    "access_token": "fixture-at",
+                });
+                let headers = refresh_headers_for(platform, &account, "fixture-rt", None);
+                assert_eq!(headers["Authorization"], "Bearer fixture-at");
+                assert_eq!(headers["X-Refresh-Token"], "fixture-rt");
+                assert_eq!(headers["X-User-Id"], "fixture-user");
+                assert_eq!(
+                    headers.keys().any(|key| key.starts_with("X-Client-")),
+                    platform.is_linux_domestic(edition),
+                );
+                account.as_object_mut().unwrap().remove("access_token");
+                let refresh_only = refresh_headers_for(platform, &account, "fixture-rt", None);
+                assert!(!refresh_only.contains_key("Authorization"));
+                assert_eq!(refresh_only["X-Refresh-Token"], "fixture-rt");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn encrypted_access_refreshes_once_and_waiters_reuse_the_rotated_token() {
         use std::sync::atomic::{AtomicUsize, Ordering};

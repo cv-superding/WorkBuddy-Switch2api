@@ -354,6 +354,38 @@ mod tests {
     }
 
     #[test]
+    fn login_authorization_headers_are_consistent_across_platforms_and_editions() {
+        for platform in [ClientPlatform::Windows, ClientPlatform::MacOs, ClientPlatform::Linux] {
+            for edition in [Edition::Domestic, Edition::International] {
+                for authorized in [false, true] {
+                    let headers = login_headers_for(platform, edition, authorized, None);
+                    assert_eq!(headers["X-Domain"], edition.api_domain());
+                    for key in [
+                        "X-No-Authorization",
+                        "X-No-User-Id",
+                        "X-No-Enterprise-Id",
+                        "X-No-Department-Info",
+                        "X-No-Tenant-Id",
+                    ] {
+                        assert_eq!(
+                            headers.get(key).map(String::as_str),
+                            (!authorized).then_some("true"),
+                        );
+                    }
+                    assert_eq!(
+                        headers.contains_key("X-Device-Token-Error"),
+                        edition == Edition::Domestic,
+                    );
+                    assert_eq!(
+                        headers.keys().any(|key| key.starts_with("X-Client-")),
+                        platform.is_linux_domestic(edition),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn oauth_profile_keeps_factual_email() {
         let profile = json!({"email": " user@example.com "});
         assert_eq!(

@@ -7554,6 +7554,42 @@ mod tests {
     }
 
     #[test]
+    fn linux_chat_ids_are_isolated_between_accounts_and_stable_under_concurrency() {
+        let headers = |uid: &str| {
+            chat_headers_for(
+                ClientPlatform::Linux,
+                &json!({"access_token":"fake-test-token","uid":uid}),
+                None,
+                Some("concurrent-isolated-session"),
+                3,
+            )
+        };
+        let alice = headers("alice");
+        let bob = headers("bob");
+        for name in ["X-Conversation-ID", "X-Conversation-Request-ID", "X-B3-TraceId", "X-B3-ParentSpanId"] {
+            assert_ne!(alice[name], bob[name], "{name} must be scoped to the selected account");
+        }
+        let parallel = std::thread::scope(|scope| {
+            let workers = (0..8).map(|_| scope.spawn(|| headers("alice"))).collect::<Vec<_>>();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        let mut message_ids = std::collections::HashSet::new();
+        let mut span_ids = std::collections::HashSet::new();
+        for current in parallel {
+            for name in ["X-Conversation-ID", "X-Conversation-Request-ID", "X-B3-TraceId", "X-B3-ParentSpanId"] {
+                assert_eq!(current[name], alice[name], "{name} must remain stable within one turn");
+            }
+            assert!(message_ids.insert(current["X-Request-ID"].clone()));
+            assert!(span_ids.insert(current["X-B3-SpanId"].clone()));
+            assert_ne!(current["X-B3-SpanId"], "0000000000000000");
+            assert_eq!(
+                current["traceparent"],
+                format!("00-{}-{}-01", current["X-B3-TraceId"], current["X-B3-SpanId"]),
+            );
+        }
+    }
+
+    #[test]
     fn chat_body_is_gzipped_only_when_declared() {
         use std::io::Read;
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
