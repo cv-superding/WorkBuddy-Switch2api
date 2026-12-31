@@ -1,313 +1,141 @@
-import { t } from "@/lib/i18n";
-import { useEffect, useState } from "react";
-import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import type { DownloadEvent } from "@tauri-apps/plugin-updater";
-
+import { useEffect, useRef, useState } from "react";
+import { Check, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
-import { GITHUB_RELEASE_URL, openReleaseUrl, resolveUpdateProxy } from "@/lib/update";
-import type { UpdateInfo } from "@/lib/types";
+import { t } from "@/lib/i18n";
+import { GITHUB_RELEASE_URL, openReleaseUrl } from "@/lib/update";
+import { downloadPercent } from "@/lib/update-manager";
+import { updateStore, useUpdate } from "@/stores/update";
 
-type UpdateStage = "checking" | "downloading" | "latest" | "success" | "error";
-
-const UPDATE_CHECK_TIMEOUT_MS = 15_000;
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      reject(new Error(t("检查更新超时，请检查网络连接后重试")));
-    }, timeoutMs);
-
-    promise.then(resolve, reject).finally(() => window.clearTimeout(timer));
-  });
+export function formatUpdateBytes(bytes: number) {
+  const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  return safeBytes < 1024 * 1024 ? Math.round(safeBytes / 1024) + " KB" : (safeBytes / 1024 / 1024).toFixed(1) + " MB";
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+export function UpdateDownloadProgress({ compact = false }: { compact?: boolean }) {
+  const { received, total, phase } = useUpdate();
+  const percent = downloadPercent(received, total);
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className={compact ? "sr-only" : "flex min-w-0 flex-wrap justify-between gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground"}>
+        <span>{formatUpdateBytes(received)}{total > 0 && " / " + formatUpdateBytes(total)}</span>
+        <span>{phase === "verifying" ? t("正在校验签名…") : percent === undefined ? t("下载中…") : percent + "%"}</span>
+      </div>
+      <div role="progressbar" aria-label={t("下载更新包")} aria-valuemin={0} aria-valuemax={100}
+        aria-valuenow={percent} aria-valuetext={phase === "verifying" ? t("正在校验签名…") : undefined}
+        className="h-1.5 overflow-hidden rounded-full bg-primary/10">
+        <div className="h-full origin-left rounded-full bg-primary motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-linear"
+          style={{ transform: "scaleX(" + (percent === undefined ? 0.15 : percent / 100) + ")" }} />
+      </div>
+    </div>
+  );
 }
 
-/** 从 Tauri updater 返回的原始 manifest 中取出当前平台的安装包地址。 */
-function getDownloadUrl(rawJson: Record<string, unknown>): string | null {
-  if (typeof rawJson.url === "string") return rawJson.url;
-  if (!isRecord(rawJson.platforms)) return null;
-
-  const ua = navigator.userAgent;
-  const preferredTargets = ua.includes("Windows")
-    ? ["windows-x86_64-nsis", "windows-x86_64"]
-    : ua.includes("Linux")
-      ? ["linux-x86_64"]
-      : ua.includes("Intel")
-        ? ["darwin-x86_64", "darwin-aarch64"]
-        : ["darwin-aarch64", "darwin-x86_64"];
-  for (const target of preferredTargets) {
-    const platform = rawJson.platforms[target];
-    if (isRecord(platform) && typeof platform.url === "string") return platform.url;
-  }
-
-  for (const platform of Object.values(rawJson.platforms)) {
-    if (isRecord(platform) && typeof platform.url === "string") return platform.url;
-  }
-  return null;
+export function UpdateReleaseNotes({ notes }: { notes?: string }) {
+  return (
+    <section className="min-w-0 space-y-2">
+      <h3 className="text-sm font-medium">{t("这个版本更新了什么")}</h3>
+      {notes?.trim()
+        ? <div className="max-h-56 min-w-0 overflow-y-auto overscroll-contain whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border bg-muted/25 p-4 text-sm leading-6 text-muted-foreground">{notes}</div>
+        : <p className="break-words [overflow-wrap:anywhere] text-sm text-muted-foreground">{t("此版本未提供内置说明，可在发布页查看完整更新记录。")}</p>}
+    </section>
+  );
 }
 
-interface UpdateInstallDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  update: UpdateInfo | null;
-  proxy?: string;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-/** 统一的签名更新下载进度、成功和失败弹框。 */
-export function UpdateInstallDialog({
-  open,
-  onOpenChange,
-  update,
-  proxy,
-}: UpdateInstallDialogProps) {
-  const [stage, setStage] = useState<UpdateStage>("checking");
-  const [error, setError] = useState<string | null>(null);
-  const [targetVersion, setTargetVersion] = useState(update?.latest ?? t("新版本"));
-  const [received, setReceived] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [retry, setRetry] = useState(0);
-  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+export function UpdateInstallDialog({ onClose }: { onClose: () => void }) {
+  const state = useUpdate();
+  const { info, phase, open, error, checkError, checking } = state;
+  const [linkError, setLinkError] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
-  const releaseUrl = update?.releaseUrl ?? GITHUB_RELEASE_URL;
-
+  const restartInFlight = useRef(false);
+  const releaseInFlight = useRef(false);
+  const releaseRequest = useRef(0);
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
+    ++releaseRequest.current;
+    setLinkError(null);
+  }, [info?.latest, open]);
+  const downloading = phase === "downloading" || phase === "verifying";
+  const ready = phase === "ready";
+  const locked = phase === "installing" || restarting;
+  let title = info?.hasUpdate ? t("发现新版本 v{version}", { version: info.latest?.replace(/^v/, "") }) : t("检查应用更新");
+  if (phase === "checking") title = t("正在准备下载");
+  if (downloading) title = t("正在后台下载更新");
+  if (ready) title = t("更新已准备好");
+  if (phase === "installing") title = t("正在安装更新");
+  if (phase === "installed") title = t("更新已安装");
+  if (phase === "error") title = t("更新下载未完成");
 
-    setStage("checking");
-    setError(null);
-    setReceived(0);
-    setTotal(0);
-    setDownloadUrl(null);
-    setRestarting(false);
-    setTargetVersion(update?.latest ?? t("新版本"));
-
-    async function install() {
-      try {
-        if (api.isWebui()) {
-          throw new Error(t("浏览器 webui 模式不能直接安装桌面更新包"));
-        }
-
-        const { check } = await import("@tauri-apps/plugin-updater");
-        const configuredProxy = proxy === undefined
-          ? await api
-              .getGithubConfig()
-              .then((config) => config.proxy)
-              .catch(() => undefined)
-          : undefined;
-        const candidate = await withTimeout(
-          check({ proxy: resolveUpdateProxy(proxy, configuredProxy) }),
-          UPDATE_CHECK_TIMEOUT_MS,
-        );
-        if (cancelled) return;
-        if (!candidate) {
-          if (update?.hasUpdate) {
-            setError(t("发现新版本，但 GitHub Release 暂无可用的签名更新包"));
-            setStage("error");
-          } else {
-            setStage("latest");
-          }
-          return;
-        }
-
-        setTargetVersion(candidate.version);
-        setDownloadUrl(getDownloadUrl(candidate.rawJson));
-        setStage("downloading");
-        await candidate.downloadAndInstall((event: DownloadEvent) => {
-          if (cancelled) return;
-          if (event.event === "Started") {
-            setTotal(event.data.contentLength ?? 0);
-            setReceived(0);
-          } else if (event.event === "Progress") {
-            setReceived((current) => current + event.data.chunkLength);
-          }
-        });
-        if (!cancelled) setStage("success");
-      } catch (e) {
-        if (!cancelled) {
-          setError(api.asError(e));
-          setStage("error");
-        }
-      }
-    }
-
-    void install();
-    return () => {
-      cancelled = true;
-    };
-  }, [open, retry, update?.hasUpdate, update?.latest]);
-
-  const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
-  const busy = stage === "checking" || stage === "downloading";
-
-  async function openRelease() {
-    try {
-      await openReleaseUrl(releaseUrl);
-    } catch (e) {
-      setError(api.asError(e));
-    }
+  async function visitRelease() {
+    if (releaseInFlight.current) return;
+    releaseInFlight.current = true;
+    const request = ++releaseRequest.current;
+    setLinkError(null);
+    try { await openReleaseUrl(info?.releaseUrl || GITHUB_RELEASE_URL); }
+    catch (e) { if (request === releaseRequest.current) setLinkError(api.asError(e)); }
+    finally { releaseInFlight.current = false; }
   }
 
-  async function openDownload() {
-    if (!downloadUrl) return;
-    try {
-      await openReleaseUrl(downloadUrl);
-    } catch (e) {
-      setError(api.asError(e));
-    }
-  }
-
-  async function restartApp() {
+  async function restart() {
+    if (restartInFlight.current || updateStore.getState().phase !== "installed") return;
+    restartInFlight.current = true;
+    setLinkError(null);
     setRestarting(true);
-    try {
-      await api.relaunchApp();
-    } catch (e) {
-      setRestarting(false);
-      setError(t("重启失败：{p0}", { p0: (api.asError(e)) }));
-      setStage("error");
-    }
+    try { await api.relaunchApp(); }
+    catch (e) { restartInFlight.current = false; setLinkError(api.asError(e)); setRestarting(false); }
+  }
+
+  function close() {
+    if (restartInFlight.current || updateStore.getState().phase === "installing") return;
+    onClose();
+  }
+
+  function download() {
+    const current = updateStore.getState();
+    if (current.checking || !current.info?.hasUpdate || (current.phase !== "idle" && current.phase !== "error")) return;
+    void current.download();
+  }
+
+  function install() {
+    const current = updateStore.getState();
+    if (current.phase === "ready") void current.install();
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next && busy) return;
-        onOpenChange(next);
-      }}
-    >
-      <DialogContent showCloseButton={!busy && !restarting}>
+    <Dialog open={open} onOpenChange={next => { if (!next) close(); }}>
+      <DialogContent className="max-h-[90dvh] min-w-0 overflow-y-auto p-4 sm:max-w-lg sm:p-6" showCloseButton={!locked}>
         <DialogHeader>
-          <DialogTitle>
-            {stage === "checking" && "正在检查更新"}
-            {stage === "downloading" && t("正在升级到 v{p0}", { p0: (targetVersion) })}
-            {stage === "latest" && "当前已是最新版本"}
-            {stage === "success" && "更新已安装"}
-            {stage === "error" && "拉取更新失败"}
-          </DialogTitle>
-          <DialogDescription>
-            {stage === "checking" && "正在检查 GitHub Release 中的签名更新包，请稍候。"}
-            {stage === "downloading" && "请不要关闭应用，更新包下载完成后会安装到本机。"}
-            {stage === "latest" && "没有发现高于当前版本的签名更新包。"}
-            {stage === "success" && "更新包已安装，可以立即重启应用完成升级。"}
-            {stage === "error" && "自动更新未完成，你仍然可以从 GitHub Release 页面手动下载。"}
+          <div className="mb-2 grid size-10 place-items-center rounded-xl bg-primary/10 text-primary">
+            {ready || phase === "installed" ? <Check aria-hidden className="size-5" /> : <Download aria-hidden className="size-5" />}
+          </div>
+          <DialogTitle className="break-words [overflow-wrap:anywhere] pr-6">{title}</DialogTitle>
+          <DialogDescription className="break-words [overflow-wrap:anywhere]">
+            {ready || phase === "installing" ? t("安装可能退出并重启应用，请先保存正在进行的工作。")
+              : phase === "installed" ? t("重新启动应用以使用新版本。")
+              : t("下载期间可继续使用应用，完成后由你选择安装时间。")}
           </DialogDescription>
         </DialogHeader>
-
-        {stage === "checking" && (
-          <div className="flex items-center gap-2 rounded-md bg-muted/50 p-3 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" />
-            {t("正在连接公开 Release 更新源…")}
-          </div>
+        {info && <p className="break-words [overflow-wrap:anywhere] text-xs tabular-nums text-muted-foreground">
+          {t("当前版本")} {info.current ? "v" + info.current.replace(/^v/, "") : "—"}
+          {info.latest && <> <span className="px-2" aria-hidden>→</span> {"v" + info.latest.replace(/^v/, "")}</>}
+        </p>}
+        {downloading && <div className="rounded-xl border p-4"><UpdateDownloadProgress /></div>}
+        {(phase === "checking" || checking || phase === "installing") && (
+          <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 motion-safe:animate-spin" aria-hidden />
+            {phase === "installing" ? t("正在启动安装程序…") : t("正在连接公开 Release 更新源…")}</p>
         )}
-
-        {stage === "downloading" && (
-          <div className="space-y-2 rounded-md border p-3">
-            <div className="flex items-center justify-between text-sm">
-              <span className="flex items-center gap-2">
-                <Loader2 className="size-4 animate-spin text-primary" />
-                {t("下载更新包")}
-              </span>
-              <span className="font-mono text-xs text-muted-foreground">
-                {percent === null ? "下载中…" : `${percent}%`}
-              </span>
-            </div>
-            <div className="h-2 overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full rounded-full bg-primary transition-[width] duration-200"
-                style={{ width: `${percent ?? 30}%` }}
-              />
-            </div>
-            {total > 0 && (
-              <div className="text-right text-xs text-muted-foreground">
-                {formatBytes(received)} / {formatBytes(total)}
-              </div>
-            )}
-            {downloadUrl && (
-              <div className="border-t pt-2 text-xs">
-                <div className="text-muted-foreground">{t("下载地址（点击可手动下载）")}</div>
-                <button
-                  type="button"
-                  className="mt-1 flex w-full items-start gap-1 break-all text-left text-primary underline-offset-2 hover:underline"
-                  onClick={() => void openDownload()}
-                >
-                  <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-                  <span>{downloadUrl}</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {stage === "success" && (
-          <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-800">
-            v{targetVersion} 已准备完成，重启应用后生效。
-          </div>
-        )}
-
-        {stage === "error" && (
-          <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
-            <p className="text-destructive">{error || t("未知更新错误")}</p>
-            {downloadUrl && (
-              <button
-                type="button"
-                className="flex w-full items-start gap-1 break-all text-left text-primary underline-offset-2 hover:underline"
-                onClick={() => void openDownload()}
-              >
-                <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-                <span>{downloadUrl}</span>
-              </button>
-            )}
-            <p className="break-all text-xs text-muted-foreground">{releaseUrl}</p>
-          </div>
-        )}
-
-        <DialogFooter>
-          {stage === "error" && (
-            <>
-              <Button variant="outline" onClick={() => void openRelease()}>
-                <ExternalLink />
-                {t("打开 GitHub Release")}
-              </Button>
-              <Button onClick={() => setRetry((value) => value + 1)}>
-                <RefreshCw />
-                {t("重试")}
-              </Button>
-            </>
-          )}
-          {stage === "success" && (
-            <>
-              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={restarting}>
-                {t("立即关闭")}
-              </Button>
-              <Button onClick={() => void restartApp()} disabled={restarting}>
-                {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                {restarting ? t("正在重启…") : t("立即重启")}
-              </Button>
-            </>
-          )}
-          {(stage === "latest" || stage === "error") && (
-            <Button variant={stage === "error" ? "ghost" : "default"} onClick={() => onOpenChange(false)}>
-              {t("关闭")}
-            </Button>
-          )}
+        {[...new Set([error, checkError, linkError].filter(Boolean))].map(message => <p key={message} role="alert" className="break-words [overflow-wrap:anywhere] rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{message}</p>)}
+        {!checking && !checkError && info?.ok && !info.hasUpdate && <p role="status" className="text-sm text-muted-foreground">{t("当前已是最新版本")}</p>}
+        <UpdateReleaseNotes notes={info?.notes} />
+        {(downloading || ready || phase === "checking") && <p className="text-xs leading-5 text-muted-foreground">{t("可收起窗口继续使用。完全退出、重载界面或进入轻量模式后，需要重新下载。")}</p>}
+        <DialogFooter className="flex-wrap gap-2 [&>button]:h-auto [&>button]:min-h-9 [&>button]:min-w-0 [&>button]:max-w-full [&>button]:whitespace-normal">
+          <Button variant="ghost" onClick={() => void visitRelease()} disabled={locked}><ExternalLink aria-hidden />{t("查看发布页")}</Button>
+          {!locked && <Button variant="outline" onClick={close}>{downloading || phase === "checking" ? t("收起并继续使用") : ready ? t("稍后安装") : phase === "installed" ? t("稍后重启") : info?.hasUpdate ? t("稍后提醒") : t("关闭")}</Button>}
+          {phase === "idle" && info?.hasUpdate && <Button onClick={download} disabled={checking}><Download aria-hidden />{t("后台下载更新")}</Button>}
+          {phase === "error" && <Button onClick={download} disabled={checking}><RefreshCw aria-hidden />{t("重新下载")}</Button>}
+          {ready && <Button onClick={install}><Check aria-hidden />{t("立即安装")}</Button>}
+          {phase === "installed" && <Button onClick={() => void restart()} disabled={restarting}><RefreshCw aria-hidden />{t("立即重启")}</Button>}
+          {phase === "idle" && !info?.hasUpdate && <Button onClick={() => void state.check(state.proxy, true)} disabled={checking}><RefreshCw className={checking ? "motion-safe:animate-spin" : ""} aria-hidden />{t("检查更新")}</Button>}
         </DialogFooter>
       </DialogContent>
     </Dialog>

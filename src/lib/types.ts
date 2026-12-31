@@ -781,6 +781,7 @@ export interface UpdateInfo {
   latestTag?: string;
   hasUpdate?: boolean;
   releaseName?: string;
+  notes?: string;
   releaseUrl?: string;
   publishedAt?: string;
   error?: string;

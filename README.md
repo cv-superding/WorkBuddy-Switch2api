@@ -426,6 +426,11 @@ Token 统计页按来源展示 Token 总览和每日趋势，覆盖 WorkBuddy、
 
 发布产物带 Tauri updater 签名与清单，装过一次以后可以在应用内直接升级：
 
+- 启动和返回前台时会检查更新，侧栏底部持续显示可用版本或下载状态。「稍后提醒」会延后 24 小时，仍可随时从侧栏或设置打开。
+- 更新窗口展示当前版本、目标版本和发布说明。点击「后台下载更新」后，可收起窗口并继续切换账号、查看统计，下载进度会保留。
+- 下载完成并通过签名校验后，点击「立即安装」开始升级。请先保存工作，安装可能退出并重启应用。完全退出、重载界面或进入轻量模式后需要重新下载。
+- 旧版客户端若一直没有提示，可先从 [最新发布页](https://github.com/cv-superding/WorkBuddy-Switch2api/releases/latest) 下载一次新版安装包完成覆盖升级。
+
 - 每次 tag 发版，CI 会为四个平台产出 `.sig` 签名与 `latest.json` / `latest-<target>-<arch>.json`
 - 客户端从我们自己仓库的 Releases 拉清单（`tauri.conf.json` → `plugins.updater.endpoints`）
 - Linux 有两种安装形态，各发一份清单：AppImage（`latest-linux-x86_64.json`）与 deb（`latest-linux-deb-x86_64.json`）

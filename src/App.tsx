@@ -1,12 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeftRight, ArrowUp, ChartColumn, ChevronLeft, ChevronRight, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
+import { ArrowLeftRight, ChartColumn, ChevronLeft, ChevronRight, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { accountEdition, currentAccountLabel, preferredEdition } from "@/lib/current-account";
 import { defaultProfile, profileName, readProfile } from "@/lib/sidebar-profile";
 import * as api from "@/lib/api";
-import type { UpdateInfo } from "@/lib/types";
 import AccountsPage from "@/pages/AccountsPage";
 import ApiProxyPage from "@/pages/ApiProxyPage";
 import TransferPage from "@/pages/TransferPage";
@@ -17,8 +16,7 @@ import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { ProfileAvatar, ProfileEditor } from "@/components/sidebar-profile";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { PageErrorBoundary } from "@/components/error-boundary";
-import { UpdateInstallDialog } from "@/components/update-install-dialog";
-import { UpdateNoticeDialog } from "@/components/update-notice-dialog";
+import { ApplicationUpdateHost, UpdateStatus } from "@/components/update-center";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
@@ -88,33 +86,6 @@ function RouteLoading() {
   );
 }
 
-const UPDATE_NOTICE_SEEN_PREFIX = "wb-switch:update-notice:";
-
-function updateNoticeKey(info: UpdateInfo): string | null {
-  const version = info.latestTag || info.latest;
-  return version ? `${UPDATE_NOTICE_SEEN_PREFIX}${version}` : null;
-}
-
-function hasSeenUpdateNotice(info: UpdateInfo): boolean {
-  const key = updateNoticeKey(info);
-  if (!key) return true;
-  try {
-    return localStorage.getItem(key) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function markUpdateNoticeSeen(info: UpdateInfo): void {
-  const key = updateNoticeKey(info);
-  if (!key) return;
-  try {
-    localStorage.setItem(key, "1");
-  } catch {
-    // Private browsing or a locked-down WebView can reject localStorage.
-  }
-}
-
 function UpdateCenter({ running, collapsed = false }: { running: boolean | undefined; collapsed?: boolean }) {
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
@@ -129,47 +100,6 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
   const [profile, setProfile] = useState(() => demoModeEnabled ? defaultProfile : readProfile());
   const [editing, setEditing] = useState(false);
   const currentLabel = profileName(profile, account);
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [noticeOpen, setNoticeOpen] = useState(false);
-  const noticePrompted = useRef(false);
-
-  useEffect(() => {
-    let disposed = false;
-
-    async function checkForUpdate() {
-      try {
-        const result = await api.checkUpdate();
-        if (disposed) return;
-        const next = result.ok ? result : null;
-        setInfo(next);
-        const visible = typeof document === "undefined" || document.visibilityState !== "hidden";
-        if (
-          next?.hasUpdate &&
-          next.latest &&
-          visible &&
-          !noticePrompted.current &&
-          !hasSeenUpdateNotice(next)
-        ) {
-          noticePrompted.current = true;
-          markUpdateNoticeSeen(next);
-          setNoticeOpen(true);
-        }
-      } catch {
-        // 左下角只展示可操作的升级状态，网络错误不打扰正常使用。
-      }
-    }
-
-    void checkForUpdate();
-    const timer = window.setInterval(() => void checkForUpdate(), 30 * 60 * 1000);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  const hasUpdate = Boolean(info?.ok && info.hasUpdate && info.latest);
-
   return (
     <>
       <section
@@ -204,24 +134,7 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
             <span className="block text-xs text-muted-foreground tabular-nums">v{version || "?"}</span>
           </button>
         )}
-        {hasUpdate && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button type="button" variant="outline" size="icon" className="size-7 shrink-0 rounded-lg text-primary" aria-label={t("app.update")} onClick={() => setDialogOpen(true)}>
-                <ArrowUp strokeWidth={2.25} aria-hidden />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="top">{t("app.update")}</TooltipContent>
-          </Tooltip>
-        )}
       </section>
-      <UpdateNoticeDialog
-        open={noticeOpen}
-        onOpenChange={setNoticeOpen}
-        update={info}
-        onInstall={() => setDialogOpen(true)}
-      />
-      <UpdateInstallDialog open={dialogOpen} onOpenChange={setDialogOpen} update={info} />
     </>
   );
 }
@@ -402,9 +315,11 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
               </div>
             ))}
           </nav>
+          {(!api.isWebui() || demoModeEnabled) && <UpdateStatus collapsed={sidebarCollapsed} />}
           {(!api.isWebui() || demoModeEnabled) && (privacy ? <PrivacyProfile collapsed={sidebarCollapsed} /> : <UpdateCenter running={running} collapsed={sidebarCollapsed} />)}
         </div>
       </aside>
+      {(!api.isWebui() || demoModeEnabled) && <ApplicationUpdateHost />}
       <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", hasUnifiedTitleBar && "pt-8")}>
         {windows && <WindowsTitleBar />}
         {privacy && <PrivacyNotice />}

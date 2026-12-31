@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
-import { ArrowUpCircle, CircleCheck, ExternalLink, Loader2, Monitor, Moon, RefreshCw, Save, Sun } from "lucide-react";
+import { CircleCheck, ExternalLink, Loader2, Monitor, Moon, RefreshCw, Save, Sun } from "lucide-react";
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -18,11 +18,10 @@ import type {
   GithubConfig,
   RotateLog,
   RotateStatus,
-  UpdateInfo,
 } from "@/lib/types";
 import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import { cn } from "@/lib/utils";
-import { UpdateInstallDialog } from "@/components/update-install-dialog";
+import { UpdateSettings } from "@/components/update-center";
 import { CompanionSettings } from "@/components/companion-settings";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
@@ -748,9 +747,6 @@ function useAuthFile(): string | undefined {
 /** 自动更新：检查公开 GitHub Releases 源 + 安装签名更新。 */
 function UpdateCard() {
   const version = useAccountsStore((s) => s.status?.version);
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [installOpen, setInstallOpen] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [githubConfig, setGithubConfig] = useState<GithubConfig>({});
   const [proxyUrl, setProxyUrl] = useState("");
@@ -774,22 +770,6 @@ function UpdateCard() {
       cancelled = true;
     };
   }, []);
-
-  async function check() {
-    setChecking(true);
-    setMsg(null);
-    try {
-      const r = await api.checkUpdate(proxyUrl, true);
-      setInfo(r);
-      if (!r.ok) {
-        setMsg({ type: "err", text: r.message || r.error || t("settings.permission.failed") });
-      }
-    } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
-    } finally {
-      setChecking(false);
-    }
-  }
 
   async function saveProxy() {
     if (proxySavingRef.current) return;
@@ -874,43 +854,7 @@ function UpdateCard() {
           </Button></DemoAction>
         </div>
 
-        <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
-            {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("settings.update.checkUpdate")}
-          </Button></DemoAction>
-        </div>
-
-        {info?.ok && (
-          <Alert variant="default" className={cn("!w-auto mx-4 my-4 sm:mx-5", info.hasUpdate && "border-primary/35 bg-primary/[0.06]")}>
-            {info.hasUpdate && <ArrowUpCircle className="text-primary" />}
-            <AlertDescription className="space-y-2">
-              <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? t("settings.update.newVersion") : t("settings.update.checked")}</AlertTitle>
-              <div className="text-sm">
-                {info.hasUpdate
-                  ? t("settings.update.newVersionDetail", { latest: info.latest ?? "?", current: info.current ?? "?" })
-                  : t("settings.update.upToDate", { current: info.current ?? "?" })}
-                {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
-              </div>
-              {info.hasUpdate && (
-                <DemoAction><Button size="sm" onClick={() => setInstallOpen(true)}>
-                  <ArrowUpCircle />
-                  {t("settings.update.upgradeNow")}
-                </Button></DemoAction>
-              )}
-              {info.releaseUrl && (
-                <DemoAction><Button
-                  variant="link"
-                  size="sm"
-                  className="h-auto p-0"
-                  onClick={() => void openReleaseUrl(info.releaseUrl)}
-                >
-                  {t("settings.update.openRelease")}
-                </Button></DemoAction>
-              )}
-            </AlertDescription>
-          </Alert>
-        )}
+        <UpdateSettings proxy={proxyUrl} />
         {msg && (
           <Alert
             variant={msg.type === "err" ? "destructive" : "default"}
@@ -919,12 +863,6 @@ function UpdateCard() {
             <AlertDescription>{msg.text}</AlertDescription>
           </Alert>
         )}
-        <UpdateInstallDialog
-          open={installOpen}
-          onOpenChange={setInstallOpen}
-          update={info}
-          proxy={proxyUrl}
-        />
       </CardContent>
     </SettingsGroup>
   );

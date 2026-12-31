@@ -2,6 +2,7 @@
 """Merge per-platform updater JSON files into latest.json.
 
 Also:
+- fills every manifest's notes from docs/releases/<version>.md
 - copies latest-macos-*.json to latest-darwin-*.json (Tauri {{target}}=darwin)
 - injects windows-* platform entries into latest-macos-x86_64.json so already
   installed Windows apps (which still request the macOS Intel manifest) can
@@ -10,6 +11,7 @@ Also:
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -17,15 +19,15 @@ from pathlib import Path
 
 def load_manifests(directory: Path) -> list[tuple[Path, dict]]:
     items: list[tuple[Path, dict]] = []
-    for path in sorted(directory.glob("latest-*.json")):
+    for path in sorted(directory.glob("latest*.json")):
         if path.name == "latest.json":
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"无法读取更新清单 {path}: {exc}") from exc
         if not isinstance(data, dict):
-            continue
+            raise ValueError(f"更新清单必须为 JSON 对象: {path}")
         items.append((path, data))
     return items
 
@@ -86,11 +88,41 @@ def copy_macos_to_darwin(directory: Path) -> None:
         darwin_path.write_bytes(macos_path.read_bytes())
 
 
-def merge_directory(directory: Path) -> Path | None:
+def read_release_notes(version: str, notes_directory: Path | None = None) -> str:
+    if not version or any(char in version for char in ("/", "\\", "\0")):
+        raise ValueError(f"无效发布版本: {version!r}")
+    if notes_directory is None:
+        notes_directory = Path(__file__).resolve().parents[1] / "docs" / "releases"
+    path = notes_directory / f"{version}.md"
+    notes = path.read_text(encoding="utf-8")
+    if not notes.strip():
+        raise ValueError(f"发布说明不能为空: {path}")
+    return notes
+
+
+def merge_directory(
+    directory: Path,
+    notes_directory: Path | None = None,
+    expected_version: str | None = None,
+) -> Path | None:
     items = load_manifests(directory)
+    if not items:
+        return None
+    versions = {str(data.get("version") or "").strip() for _, data in items}
+    if len(versions) != 1 or "" in versions:
+        raise ValueError(f"更新清单版本不一致或为空: {sorted(versions)}")
     merged = merge_manifests(items)
     if merged is None:
         return None
+    version = merged["version"]
+    if expected_version is not None and version != expected_version:
+        raise ValueError(f"更新清单版本 {version} 与发布版本 {expected_version} 不一致")
+    notes = read_release_notes(version, notes_directory)
+    # 先完成校验，再同时更新平台清单、兼容别名和聚合清单。
+    for path, data in items:
+        data["notes"] = notes
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    merged["notes"] = notes
     latest = directory / "latest.json"
     latest.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     inject_windows_into_macos_intel(directory, merged)
@@ -103,6 +135,11 @@ def _self_test() -> None:
 
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
+        notes_directory = root / "release-notes"
+        notes_directory.mkdir()
+        notes_file = notes_directory / "0.1.19.md"
+        notes = "## 更新内容\n\n- 支持查看版本说明。\n"
+        notes_file.write_text(notes, encoding="utf-8")
         (root / "latest-macos-aarch64.json").write_text(
             json.dumps(
                 {
@@ -123,7 +160,7 @@ def _self_test() -> None:
             json.dumps(
                 {
                     "version": "0.1.19",
-                    "notes": "",
+                    "notes": "stale generated notes",
                     "pub_date": "2026-08-21T00:00:01Z",
                     "platforms": {
                         "darwin-x86_64": {
@@ -155,7 +192,7 @@ def _self_test() -> None:
             ),
             encoding="utf-8",
         )
-        latest = merge_directory(root)
+        latest = merge_directory(root, notes_directory, expected_version="0.1.19")
         assert latest is not None
         merged = json.loads(latest.read_text(encoding="utf-8"))
         assert merged["version"] == "0.1.19"
@@ -171,15 +208,61 @@ def _self_test() -> None:
         assert "darwin-x86_64" in macos_intel["platforms"]
         darwin = json.loads((root / "latest-darwin-x86_64.json").read_text(encoding="utf-8"))
         assert darwin == macos_intel
+        for path in root.glob("latest*.json"):
+            assert json.loads(path.read_text(encoding="utf-8"))["notes"] == notes, path
+        # 重复合并也应保留全部平台、说明及兼容别名。
+        merge_directory(root, notes_directory, expected_version="0.1.19")
+        assert json.loads(latest.read_text(encoding="utf-8")) == merged
+
+        def expect_failure(action, error_type, text):
+            before = {path: path.read_bytes() for path in root.glob("latest*.json")}
+            try:
+                action()
+            except error_type as exc:
+                assert text in str(exc), str(exc)
+            else:
+                raise AssertionError(f"expected {error_type.__name__}: {text}")
+            assert {path: path.read_bytes() for path in root.glob("latest*.json")} == before
+
+        expect_failure(
+            lambda: merge_directory(root, notes_directory, expected_version="0.1.20"),
+            ValueError,
+            "与发布版本",
+        )
+        notes_file.write_text(" \n", encoding="utf-8")
+        expect_failure(lambda: merge_directory(root, notes_directory), ValueError, "不能为空")
+        notes_file.unlink()
+        expect_failure(lambda: merge_directory(root, notes_directory), FileNotFoundError, "0.1.19.md")
+        notes_file.write_text(notes, encoding="utf-8")
+        windows = root / "latest-windows-x86_64.json"
+        data = json.loads(windows.read_text(encoding="utf-8"))
+        data["version"] = "0.1.20"
+        windows.write_text(json.dumps(data), encoding="utf-8")
+        expect_failure(lambda: merge_directory(root, notes_directory), ValueError, "版本不一致")
+        windows.write_text("{", encoding="utf-8")
+        expect_failure(lambda: merge_directory(root, notes_directory), ValueError, "无法读取更新清单")
         print("merge-update-manifests: self-test ok")
 
 
 def main() -> int:
-    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--version", help="Require this release version in every manifest")
+    parser.add_argument("--check-notes", metavar="VERSION", help="Validate the release notes only")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
         _self_test()
         return 0
-    directory = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
-    latest = merge_directory(directory)
+    try:
+        if args.check_notes:
+            read_release_notes(args.check_notes)
+            print(f"merge-update-manifests: 发布说明有效 {args.check_notes}")
+            return 0
+        latest = merge_directory(args.directory, expected_version=args.version)
+    except (OSError, ValueError) as exc:
+        print(f"merge-update-manifests: {exc}", file=sys.stderr)
+        return 1
     if latest is None:
         print("merge-update-manifests: 未找到可合并的 latest-*.json", file=sys.stderr)
         return 1

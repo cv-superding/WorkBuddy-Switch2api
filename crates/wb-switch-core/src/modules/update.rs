@@ -3,10 +3,11 @@
 //! 对照 server.py `load_github_config` / `save_github_config` /
 //! `compare_versions` / `update_check`。下载安装走 tauri-plugin-updater（整包更新）。
 //!
-//! 版本检查不走 GitHub API（避免 60 次/小时/IP 限流）：
+//! 版本号检查优先使用非 API 端点，避免 60 次/小时/IP 限流。
 //! 1. 主端点：release 资产的 updater manifest（下载不计 API 配额）；
 //! 2. 兜底端点：`/releases/latest` 的 302 `Location` 头解析 tag；
-//! 3. 成功结果进程级缓存 6 小时，缓存命中不发网络请求。
+//! 3. 成功结果缓存 30 分钟，手动检查绕过缓存。
+//! manifest 缺少说明时，独立限时请求公开 Release API 补取正文。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,18 +24,58 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_OWNER: &str = "cv-superding";
 pub const GITHUB_REPO: &str = "WorkBuddy-Switch2api";
 
-/// 成功结果缓存有效期（6 小时）。自动轮询（30 分钟）命中缓存，不发网络请求；
-/// 设置页手动检查传 force=true 绕过缓存强制刷新。
-const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
+const CACHE_TTL_SECS: i64 = 30 * 60;
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const RELEASE_NOTES_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 进程级内存缓存，只缓存 ok=true 的结果；失败不写缓存。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckCacheKey {
+    owner: String,
+    repo: String,
+    proxy: Option<String>,
+}
+
+impl CheckCacheKey {
+    fn new(owner: &str, repo: &str, proxy: Option<&str>) -> Self {
+        Self {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            proxy: proxy.map(str::to_string),
+        }
+    }
+}
+
 struct CachedCheck {
+    key: CheckCacheKey,
     checked_at: i64,
     value: Value,
 }
 
 static CACHE: Mutex<Option<CachedCheck>> = Mutex::new(None);
+
+fn cached_check(
+    cache: Option<&CachedCheck>,
+    key: &CheckCacheKey,
+    force: bool,
+    now: i64,
+) -> Option<Value> {
+    let entry = cache?;
+    if force || entry.key != *key || !(0..CACHE_TTL_SECS).contains(&(now - entry.checked_at)) {
+        return None;
+    }
+    Some(entry.value.clone())
+}
+
+fn cache_success(cache: &mut Option<CachedCheck>, key: CheckCacheKey, value: &Value, now: i64) {
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        *cache = Some(CachedCheck {
+            key,
+            checked_at: now,
+            value: value.clone(),
+        });
+    }
+}
 
 pub fn github_config_file() -> PathBuf {
     store_dir().join("github_config.json")
@@ -42,37 +83,12 @@ pub fn github_config_file() -> PathBuf {
 
 /// 读取更新源配置（兼容旧配置文件，但永不返回 token）。
 pub fn load_github_config() -> Value {
-    let mut owner = GITHUB_OWNER.to_string();
-    let mut repo = GITHUB_REPO.to_string();
-    let mut proxy = String::new();
     let f = github_config_file();
-    let mut should_normalize = false;
-    if f.exists() {
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(value) = v.get("owner").and_then(|v| v.as_str()) {
-                    if !value.trim().is_empty() {
-                        owner = value.to_string();
-                    }
-                }
-                if let Some(value) = v.get("repo").and_then(|v| v.as_str()) {
-                    if !value.trim().is_empty() {
-                        repo = value.to_string();
-                    }
-                }
-                if let Some(value) = v.get("proxy").and_then(|v| v.as_str()) {
-                    proxy = value.trim().to_string();
-                }
-                should_normalize = v.get("token").is_some();
-            }
-        }
-    }
-    // 旧版本截图/配置曾使用 changexbc/wb-switch；迁移到实际公开仓库。
-    if owner == "changexbc" && repo == "wb-switch" {
-        repo = GITHUB_REPO.to_string();
-        should_normalize = true;
-    }
-    let normalized = json!({"owner": owner, "repo": repo, "proxy": proxy});
+    let cfg = std::fs::read_to_string(&f)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let (normalized, should_normalize) = normalize_github_config(&cfg);
     if should_normalize {
         let _ = atomic_write(
             &f,
@@ -80,6 +96,39 @@ pub fn load_github_config() -> Value {
         );
     }
     normalized
+}
+
+fn normalize_github_config(cfg: &Value) -> (Value, bool) {
+    let mut owner = GITHUB_OWNER.to_string();
+    let mut repo = GITHUB_REPO.to_string();
+    let mut proxy = String::new();
+    let mut should_normalize = cfg.get("token").is_some();
+    if let Some(value) = cfg.get("owner").and_then(Value::as_str) {
+        if !value.trim().is_empty() {
+            owner = value.trim().to_string();
+            should_normalize |= owner != value;
+        }
+    }
+    if let Some(value) = cfg.get("repo").and_then(Value::as_str) {
+        if !value.trim().is_empty() {
+            repo = value.trim().to_string();
+            should_normalize |= repo != value;
+        }
+    }
+    if let Some(value) = cfg.get("proxy").and_then(Value::as_str) {
+        proxy = value.trim().to_string();
+        should_normalize |= proxy != value;
+    }
+    // 旧版本截图/配置曾使用 changexbc/wb-switch；迁移到实际公开仓库。
+    if owner.eq_ignore_ascii_case("changexbc")
+        && (repo.eq_ignore_ascii_case("wb-switch") || repo.eq_ignore_ascii_case(GITHUB_REPO))
+    {
+        owner = GITHUB_OWNER.to_string();
+        repo = GITHUB_REPO.to_string();
+        should_normalize = true;
+    }
+    let normalized = json!({"owner": owner, "repo": repo, "proxy": proxy});
+    (normalized, should_normalize)
 }
 
 /// 保存更新源配置；公开仓库不需要也不保存 GitHub token。
@@ -277,6 +326,7 @@ async fn fetch_update_info(
             "latestTag": tag,
             "hasUpdate": compare_versions(&latest, current) > 0,
             "releaseName": release_name,
+            "notes": manifest.get("notes").and_then(Value::as_str).unwrap_or(""),
             "releaseUrl": release_url,
             "publishedAt": published_at,
             "checkedAt": now_secs(),
@@ -293,24 +343,77 @@ async fn fetch_update_info(
         "latestTag": tag,
         "hasUpdate": compare_versions(&latest, current) > 0,
         "releaseName": tag,
+        "notes": "",
         "releaseUrl": release_url,
         "checkedAt": now_secs(),
     }))
 }
 
+fn needs_release_notes(result: &Value) -> bool {
+    result.get("ok").and_then(Value::as_bool) == Some(true)
+        && result
+            .get("notes")
+            .and_then(Value::as_str)
+            .map_or(true, |notes| notes.trim().is_empty())
+}
+
+fn apply_release_notes(result: &mut Value, release: &Value) {
+    if !needs_release_notes(result) || release.get("http_status").is_some() {
+        return;
+    }
+    if let Some(notes) = release
+        .get("body")
+        .and_then(Value::as_str)
+        .filter(|notes| !notes.trim().is_empty())
+    {
+        result["notes"] = json!(notes);
+    }
+}
+
+fn release_notes_api_url(owner: &str, repo: &str, tag: &str) -> reqwest::Url {
+    let mut url = reqwest::Url::parse("https://api.github.com/").expect("valid GitHub API URL");
+    url.path_segments_mut()
+        .expect("GitHub API URL supports path segments")
+        .extend(["repos", owner, repo, "releases", "tags", tag]);
+    url
+}
+
+async fn supplement_release_notes(
+    result: &mut Value,
+    owner: &str,
+    repo: &str,
+    proxy: Option<&str>,
+) {
+    if !needs_release_notes(result) {
+        return;
+    }
+    let Some(tag) = result.get("latestTag").and_then(Value::as_str) else {
+        return;
+    };
+    let url = release_notes_api_url(owner, repo, tag);
+    let headers = HashMap::from([
+        (
+            "Accept".to_string(),
+            "application/vnd.github+json".to_string(),
+        ),
+        ("User-Agent".to_string(), "wb-switch".to_string()),
+    ]);
+    // 独立超时，API 限流、断网或解析失败都保留已获取的有效版本信息。
+    if let Ok(release) = with_update_timeout(
+        RELEASE_NOTES_TIMEOUT,
+        http_request_with_proxy(url.as_str(), "GET", None, Some(&headers), proxy),
+    )
+    .await
+    {
+        apply_release_notes(result, &release);
+    }
+}
+
 /// 查询最新 Release，与本地版本对比。对照 server.py `update_check`。
 ///
 /// `force=true` 绕过缓存；未缓存的检查（manifest 候选与 302 兜底合计）最多等待 20 秒，
-/// 避免网络不可达时设置页的“检查更新”一直处于加载状态。
+/// 缺少说明时额外最多等待 3 秒补取正文，补取失败不影响版本检查结果。
 pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
-    if !force {
-        if let Some(cached) = CACHE.lock().unwrap().as_ref() {
-            if now_secs() - cached.checked_at < CACHE_TTL_SECS {
-                return cached.value.clone();
-            }
-        }
-    }
-
     let cfg = load_github_config();
     let owner = cfg
         .get("owner")
@@ -324,6 +427,12 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
         .to_string();
     let configured_proxy = cfg.get("proxy").and_then(Value::as_str);
     let proxy = effective_update_proxy(proxy, configured_proxy);
+    let key = CheckCacheKey::new(&owner, &repo, proxy);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(cached) = cached_check(cache.as_ref(), &key, force, now_secs()) {
+            return cached;
+        }
+    }
     let release_url = format!("https://github.com/{owner}/{repo}/releases/latest");
     let current = APP_VERSION.to_string();
 
@@ -332,7 +441,7 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
         fetch_update_info(&owner, &repo, proxy, &release_url, &current),
     )
     .await;
-    let value = match result {
+    let mut value = match result {
         Ok(Ok(value)) => value,
         Ok(Err((msg, code))) => json!({
             "ok": false,
@@ -354,11 +463,9 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
         }
     };
 
-    if value.get("ok").and_then(Value::as_bool) == Some(true) {
-        *CACHE.lock().unwrap() = Some(CachedCheck {
-            checked_at: now_secs(),
-            value: value.clone(),
-        });
+    supplement_release_notes(&mut value, &owner, &repo, proxy).await;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache_success(&mut cache, key, &value, now_secs());
     }
     value
 }
@@ -366,6 +473,134 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_legacy_owner_with_both_legacy_repo_names() {
+        for repo in ["wb-switch", GITHUB_REPO] {
+            let (cfg, changed) = normalize_github_config(&json!({
+                "owner": "changexbc",
+                "repo": repo,
+                "proxy": " http://proxy.test:7897 ",
+                "token": "legacy-token",
+            }));
+            assert!(changed);
+            assert_eq!(cfg["owner"], GITHUB_OWNER);
+            assert_eq!(cfg["repo"], GITHUB_REPO);
+            assert_eq!(cfg["proxy"], "http://proxy.test:7897");
+            assert!(cfg.get("token").is_none());
+        }
+    }
+
+    #[test]
+    fn config_migration_preserves_custom_repositories() {
+        for (owner, repo) in [
+            ("changexbc", "custom-updates"),
+            ("custom-owner", "wb-switch"),
+            ("custom-owner", GITHUB_REPO),
+            (GITHUB_OWNER, GITHUB_REPO),
+        ] {
+            let (cfg, changed) = normalize_github_config(&json!({
+                "owner": owner,
+                "repo": repo,
+                "proxy": "",
+            }));
+            assert!(!changed);
+            assert_eq!(cfg["owner"], owner);
+            assert_eq!(cfg["repo"], repo);
+        }
+    }
+
+    #[test]
+    fn update_cache_is_scoped_to_source_and_effective_proxy() {
+        let key = CheckCacheKey::new(
+            GITHUB_OWNER,
+            GITHUB_REPO,
+            effective_update_proxy(None, Some(" http://proxy.test:7897 ")),
+        );
+        let value = json!({"ok": true, "latest": "1.9.8"});
+        let mut cache = None;
+        cache_success(&mut cache, key.clone(), &value, 100);
+        let same_proxy = CheckCacheKey::new(
+            GITHUB_OWNER,
+            GITHUB_REPO,
+            effective_update_proxy(Some("http://proxy.test:7897"), None),
+        );
+        assert_eq!(
+            cached_check(cache.as_ref(), &same_proxy, false, 101),
+            Some(value)
+        );
+        for changed in [
+            CheckCacheKey::new("custom-owner", GITHUB_REPO, key.proxy.as_deref()),
+            CheckCacheKey::new(GITHUB_OWNER, "custom-updates", key.proxy.as_deref()),
+            CheckCacheKey::new(
+                GITHUB_OWNER,
+                GITHUB_REPO,
+                effective_update_proxy(None, Some("http://new-proxy.test:8080")),
+            ),
+            CheckCacheKey::new(
+                GITHUB_OWNER,
+                GITHUB_REPO,
+                effective_update_proxy(Some(""), key.proxy.as_deref()),
+            ),
+        ] {
+            assert_eq!(cached_check(cache.as_ref(), &changed, false, 101), None);
+        }
+    }
+
+    #[test]
+    fn update_cache_honors_force_expiry_and_does_not_cache_failures() {
+        let key = CheckCacheKey::new(GITHUB_OWNER, GITHUB_REPO, None);
+        let mut cache = None;
+        let failure = json!({"ok": false, "error": "offline"});
+        cache_success(&mut cache, key.clone(), &failure, 100);
+        assert!(cache.is_none());
+        let value = json!({"ok": true, "latest": "1.9.8"});
+        cache_success(&mut cache, key.clone(), &value, 100);
+        assert!(cached_check(cache.as_ref(), &key, false, 100 + CACHE_TTL_SECS - 1).is_some());
+        assert!(cached_check(cache.as_ref(), &key, false, 100 + CACHE_TTL_SECS).is_none());
+        assert!(cached_check(cache.as_ref(), &key, true, 101).is_none());
+        cache_success(&mut cache, key.clone(), &failure, 101);
+        assert_eq!(cached_check(cache.as_ref(), &key, false, 102), Some(value));
+    }
+
+    #[test]
+    fn release_notes_fill_missing_text_and_preserve_manifest_markdown() {
+        let mut value = json!({"ok": true, "notes": " \n", "latest": "1.9.8"});
+        let notes = "## 更新内容\n\n- 支持查看版本说明。\n";
+        apply_release_notes(&mut value, &json!({"body": notes}));
+        assert_eq!(value["notes"], notes);
+        apply_release_notes(&mut value, &json!({"body": "different release text"}));
+        assert_eq!(value["notes"], notes);
+        assert_eq!(value["latest"], "1.9.8");
+    }
+
+    #[test]
+    fn release_notes_api_failures_keep_valid_version_checks() {
+        let original = json!({
+            "ok": true, "notes": "", "latest": "1.9.8", "hasUpdate": true,
+        });
+        for response in [
+            json!({"http_status": 429, "body": "rate limited"}),
+            json!({"code": -1, "message": "offline"}),
+            json!({"body": null}),
+            json!({"body": " \n"}),
+        ] {
+            let mut value = original.clone();
+            apply_release_notes(&mut value, &response);
+            assert_eq!(value, original);
+        }
+        let mut failed_check = json!({"ok": false});
+        apply_release_notes(&mut failed_check, &json!({"body": "release notes"}));
+        assert_eq!(failed_check, json!({"ok": false}));
+    }
+
+    #[test]
+    fn release_notes_api_url_encodes_tag_as_one_segment() {
+        assert_eq!(
+            release_notes_api_url("owner", "repo", "v1.9.8/test").as_str(),
+            "https://api.github.com/repos/owner/repo/releases/tags/v1.9.8%2Ftest"
+        );
+    }
 
     #[test]
     fn updater_manifest_urls_macos_skips_duplicate_fallback() {
