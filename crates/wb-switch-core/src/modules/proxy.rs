@@ -45,6 +45,8 @@ mod proxy_config;
 
 mod local_inference;
 mod model_routing;
+mod catalog_refresh;
+use catalog_refresh::maintain_model_catalog;
 mod account_selection;
 use account_selection::{take_account, take_account_excluding};
 
@@ -2312,84 +2314,43 @@ fn enterprise_models_url(acc: &Value, path: &str) -> String {
     format!("{}{}", upstream_endpoint(acc), path)
 }
 
-/// 位掩码：某个模型出现在**哪几档**的模型列表里。
-const MASK_DOMESTIC: u8 = 1 << 0;
-const MASK_INTERNATIONAL: u8 = 1 << 1;
-
-fn edition_mask(e: Edition) -> u8 {
-    match e {
-        Edition::Domestic => MASK_DOMESTIC,
-        Edition::International => MASK_INTERNATIONAL,
-    }
-}
-
-/// 模型 id → **出现在哪几档的列表里**（位掩码），由「拉模型列表」这条路径**累加**写入。
-///
-/// 反代池里国内版和国际版的号是混着的，而两版的模型列表不一样：拿只属于另一版的 model
-/// 去打本版网关会被上游拒（`11102 only available for authorized users`）。所以请求进来先按
-/// model 查这张表，**确实只属于另一版**时才拦。
-///
-/// 🔴 **必须是累加，不能是覆盖**：两版列表有大量重叠（`glm-5.3` / `hy3` / `lite` …），
-/// 覆盖会让重叠模型被记成「后拉的那一档」，于是**另一档的入口连自己列表里的模型都 400 掉**。
-/// 实测踩过：国际版列表后拉之后，`7863` 发 `glm-5.3` 直接报「属于国际版」。
-fn model_routes() -> &'static Mutex<HashMap<String, u8>> {
-    static ROUTES: std::sync::OnceLock<Mutex<HashMap<String, u8>>> = std::sync::OnceLock::new();
-    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 本进程里已经成功拉过目录的版本（位掩码）。
-///
-/// 只有**两档目录都拉过**时，「某个模型只出现在一档」才能当成该档专属；
-/// 只拉过一边时另一边的列表还是未知的，拿去拦另一档只会误伤共享模型。
-fn loaded_model_editions() -> &'static Mutex<u8> {
-    static LOADED: std::sync::OnceLock<Mutex<u8>> = std::sync::OnceLock::new();
-    LOADED.get_or_init(|| Mutex::new(0))
-}
-
-/// 记下「这些模型**也**出现在这一档的列表里」。拉列表成功时调用（取并集，不覆盖）。
-fn remember_model_routes(edition: Edition, ids: &[String]) {
-    if let Ok(mut loaded) = loaded_model_editions().lock() {
-        *loaded |= edition_mask(edition);
-    }
-    if let Ok(mut m) = model_routes().lock() {
-        let bit = edition_mask(edition);
-        for id in ids {
-            *m.entry(id.clone()).or_insert(0) |= bit;
-        }
-    }
-}
-
-/// 某个 model **只**属于哪一档。
-///
-/// 只在「两档目录都拉过，且恰好出现在一档的列表里」时返回 `Some`；
-/// **两档都有、谁都没见过、或任一档还没拉过（未知）→ `None`** ——
-/// 这些情况都不该拦，交给上游判定。（`deepseek-v4.1-flash` 这类「上游能用但没列出」的
-/// 模型，可用 [`Endpoint::extra_models`] 显式放行。）
+/// 两版共用同一把缓存锁，避免请求在「目录已加载」和「保存模型列表」之间误判。
 pub fn model_edition(model: &str) -> Option<Edition> {
-    let loaded = loaded_model_editions()
-        .lock()
-        .map(|loaded| *loaded)
-        .unwrap_or(0);
-    let mask = model_routes()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(model).copied())
-        .unwrap_or(0);
-    model_edition_from_masks(mask, loaded)
+    let cache = model_cache().lock().ok()?;
+    catalog_edition(&cache, model, Instant::now())
 }
 
-/// `mask`：模型出现在哪几档列表；`loaded`：本进程已成功拉过哪几档列表。
-///
-/// 启动预热成功前、或某一档目录拉取失败时，`loaded` 缺一档 —— 这时不能下
-/// 「只属于某档」的结论，返回 `None` 让请求继续走，避免把共享模型误拦成 400。
-fn model_edition_from_masks(mask: u8, loaded: u8) -> Option<Edition> {
-    let both = MASK_DOMESTIC | MASK_INTERNATIONAL;
-    if loaded & both != both {
+/// 入口切换名单后，上一份目录可能仍在缓存中。只有本入口的目录与当前
+/// 名单匹配，才可以把目录中缺少的模型判为另一版专属。
+fn model_edition_for_endpoint(
+    cache: &HashMap<Edition, CachedModels>,
+    edition: Edition,
+    endpoint: &Endpoint,
+    model: &str,
+) -> Option<Edition> {
+    if endpoint.model_routing.free_only || cache.get(&edition)?.accounts != endpoint.accounts {
         return None;
     }
-    match mask {
-        MASK_DOMESTIC => Some(Edition::Domestic),
-        MASK_INTERNATIONAL => Some(Edition::International),
+    catalog_edition(cache, model, Instant::now())
+}
+
+fn catalog_edition(
+    cache: &HashMap<Edition, CachedModels>,
+    model: &str,
+    now: Instant,
+) -> Option<Edition> {
+    let listed = |edition| {
+        let entry = cache.get(&edition)?;
+        if !entry.routing_valid
+            || now.duration_since(entry.fetched) >= MODEL_CATALOG_REFRESH_INTERVAL
+        {
+            return None;
+        }
+        Some(entry.data.ids.iter().any(|id| id == model))
+    };
+    match (listed(Edition::Domestic)?, listed(Edition::International)?) {
+        (true, false) => Some(Edition::Domestic),
+        (false, true) => Some(Edition::International),
         _ => None,
     }
 }
@@ -3422,9 +3383,13 @@ fn with_degraded_header(mut resp: Response, degraded: &[String]) -> Response {
 /// 用 15 分钟内的新鲜缓存；过期缓存也能用 —— 客户端启动时至少拉过一次目录，
 /// 为了夹一个 token 数再打一次上游不划算。
 fn catalog_max_output(edition: Edition, model: &str) -> Option<u64> {
-    cached_models(edition)
-        .or_else(|| stale_models(edition))
-        .and_then(|c| c.meta.get(model).and_then(|m| m.max_output_tokens))
+    let cache = model_cache().lock().ok()?;
+    let entry = cache.get(&edition)?;
+    if entry.fetched.elapsed() > MODEL_CACHE_STALE {
+        return None;
+    }
+    entry.data.meta.get(model)
+        .and_then(|m| m.max_output_tokens)
         .filter(|n| *n > 0)
 }
 
@@ -4301,53 +4266,49 @@ struct EditionModels {
     source_url: String,
 }
 
-/// 目录缓存：客户端每次启动都会打 `/v1/models`，没必要每次都惊动上游。
-/// 参考同类项目的做法：成功缓存一段时间，上游暂时失败时仍可给客户端**过期但可用**的列表。
-#[derive(Clone)]
+/// 上游失败时保留同一名单的展示缓存，撤销本版的归属判断依据。
 struct CachedModels {
     fetched: Instant,
     data: EditionModels,
+    accounts: Vec<String>,
+    routing_valid: bool,
 }
 
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MODEL_CACHE_STALE: Duration = Duration::from_secs(24 * 60 * 60);
+const MODEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const MODEL_CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 fn model_cache() -> &'static Mutex<HashMap<Edition, CachedModels>> {
     static CACHE: OnceLock<Mutex<HashMap<Edition, CachedModels>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cached_models(edition: Edition) -> Option<EditionModels> {
+fn cached_models(edition: Edition, accounts: &[String], max_age: Duration) -> Option<EditionModels> {
     let cache = model_cache().lock().ok()?;
-    cache.get(&edition).and_then(|c| {
-        if c.fetched.elapsed() <= MODEL_CACHE_TTL {
-            Some(c.data.clone())
-        } else {
-            None
-        }
-    })
+    let entry = cache.get(&edition)?;
+    (entry.accounts == accounts && entry.fetched.elapsed() <= max_age).then(|| entry.data.clone())
 }
 
-fn stale_models(edition: Edition) -> Option<EditionModels> {
-    let cache = model_cache().lock().ok()?;
-    cache.get(&edition).and_then(|c| {
-        if c.fetched.elapsed() <= MODEL_CACHE_STALE {
-            Some(c.data.clone())
-        } else {
-            None
-        }
-    })
-}
-
-fn store_models_cache(edition: Edition, data: &EditionModels) {
-    if let Ok(mut cache) = model_cache().lock() {
+fn record_catalog_refresh(
+    cache: &mut HashMap<Edition, CachedModels>,
+    edition: Edition,
+    accounts: &[String],
+    result: &Result<EditionModels, String>,
+    now: Instant,
+) {
+    if let Ok(data) = result {
         cache.insert(
             edition,
             CachedModels {
-                fetched: Instant::now(),
+                fetched: now,
                 data: data.clone(),
+                accounts: accounts.to_vec(),
+                routing_valid: true,
             },
         );
+    } else if let Some(entry) = cache.get_mut(&edition) {
+        entry.routing_valid = false;
     }
 }
 
@@ -4500,26 +4461,17 @@ fn model_list_item(
 // ---------------------------------------------------------------- 取模型列表（桌面端按钮用）
 
 /// 从账号库里挑一个可用账号（必要时先刷新 token）。不参与轮转、不动失败冷却。
-async fn pick_account_of(cfg: &ProxyConfig, edition: Option<Edition>) -> Option<Value> {
-    // 名单取自**对应入口** —— 和 `eligible_accounts` 用同一套判据，别各写一份。
-    let want = edition
-        .map(|e| cfg.endpoint(e).accounts.clone())
-        .unwrap_or_default();
-    let acc = load_accounts().into_iter().find(|a| {
-        a.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-            && edition.map(|e| edition_of(a) == e).unwrap_or(true)
-            && (want.is_empty()
-                || a.get("uid")
-                    .and_then(Value::as_str)
-                    .map(|u| want.iter().any(|w| w == u))
-                    .unwrap_or(false))
-    })?;
+async fn pick_account_of(cfg: &ProxyConfig, edition: Edition) -> Option<Value> {
+    let allowed = &cfg.endpoint(edition).accounts;
+    let acc = load_accounts()
+        .into_iter()
+        .find(|a| proxy_ineligible_reason(edition, a, allowed).is_none())?;
     let exp = acc.get("expiresAt").and_then(Value::as_i64).unwrap_or(0);
     if exp - now_ms_i64() >= REFRESH_MARGIN_MS {
         return Some(acc);
     }
     match tokio::time::timeout(Duration::from_secs(30), refresh_account_token(acc.clone())).await {
-        Ok(refreshed) if refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true) => {
+        Ok(refreshed) if proxy_ineligible_reason(edition, &refreshed, allowed).is_none() => {
             Some(refreshed)
         }
         Ok(_) => None,
@@ -4610,16 +4562,12 @@ async fn fetch_enterprise_catalog(
     out.ok_or_else(|| errors.join("；"))
 }
 
-/// 拉某一档的模型目录（用**该档自己的账号**）。
-///
-/// 两路并发、互为兜底：`/v3/config`（主）+ 企业端点（补缺）。任何一路成功就用，
-/// 两路全失败时退回 24 小时内的缓存，而不是让客户端的 `/v1/models` 直接 502。
-/// 成功时顺手把「模型 → 版本」写进路由表，供 `/v1/chat/completions` 判版本。
+/// 主目录与企业端点并行查询。只有实际查到非空目录才算成功。
 async fn fetch_edition_models_uncached(
     cfg: &ProxyConfig,
     edition: Edition,
 ) -> Result<EditionModels, String> {
-    let acc = pick_account_of(cfg, Some(edition)).await.ok_or_else(|| {
+    let acc = pick_account_of(cfg, edition).await.ok_or_else(|| {
         format!(
             "没有可用的{}账号（需要重新登录、不在参与名单里，或账号库里就是没有这一档）",
             edition.label()
@@ -4645,57 +4593,24 @@ async fn fetch_edition_models_uncached(
     if catalog.ids.is_empty() {
         return Err("上游目录为空".into());
     }
-    remember_model_routes(edition, &catalog.ids);
     Ok(catalog)
 }
 
+/// 客户端可以回退到旧目录，后台调度只根据真实查询的结果决定下一次刷新时间。
 async fn fetch_edition_models(
     cfg: &ProxyConfig,
     edition: Edition,
+    refresh: bool,
 ) -> Result<EditionModels, String> {
-    if let Some(cached) = cached_models(edition) {
-        return Ok(cached);
-    }
-    match fetch_edition_models_uncached(cfg, edition).await {
-        Ok(catalog) => {
-            store_models_cache(edition, &catalog);
-            Ok(catalog)
+    let accounts = &cfg.endpoint(edition).accounts;
+    if !refresh {
+        if let Some(cached) = cached_models(edition, accounts, MODEL_CACHE_TTL) {
+            return Ok(cached);
         }
-        Err(err) => match stale_models(edition) {
-            Some(catalog) => {
-                eprintln!("[反代] {}模型目录刷新失败，暂用缓存：{err}", edition.label());
-                Ok(catalog)
-            }
-            None => Err(err),
-        },
     }
-}
-
-/// 模型目录后台刷新间隔：上游上架/下架模型不需要重启，定时对齐即可。
-const MODEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-/// 目录刷新失败后的重试间隔：比成功间隔短得多，网络抖一下不至于等 6 小时。
-const MODEL_CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
-
-/// 启动预热 + 定时刷新：入口起监听后先拉一次本版模型目录，之后定时再拉。
-///
-/// 版本防火墙是按「这个模型出现在哪几档的目录里」判归属的；以前目录要等
-/// `/v1/models` 或「获取模型ID」才拉，重启后如果只拉过一版，另一版入口会把
-/// 两版共享的模型（如 `deepseek-v4.1-flash`）误判成专属并回 400。
-/// 失败不致命：防火墙在目录补全前不会下「只属于某版」的结论，旧目录也会保留。
-async fn maintain_model_catalog(cfg: Arc<ProxyConfig>, edition: Edition) {
-    loop {
-        let delay = match fetch_edition_models(&cfg, edition).await {
-            Ok(_) => MODEL_CATALOG_REFRESH_INTERVAL,
-            Err(err) => {
-                eprintln!(
-                    "[反代] {}模型目录刷新失败（暂不拦截跨版模型，稍后重试）：{err}",
-                    edition.label()
-                );
-                MODEL_CATALOG_RETRY_INTERVAL
-            }
-        };
-        tokio::time::sleep(delay).await;
-    }
+    catalog_refresh::refresh(cfg, edition)
+        .await
+        .or_else(|err| cached_models(edition, accounts, MODEL_CACHE_STALE).ok_or(err))
 }
 
 /// 「获取模型ID」：按版本分别拉。
@@ -5748,7 +5663,10 @@ async fn chat_completions(
     //    「没列出」≠「不能用」（`deepseek-v4.1-flash` 正是如此）。显式声明优先于自动推断。
     let declared_here = st.endpoint.extra_models.iter().any(|m| m.trim() == model);
     if !declared_here {
-        if let Some(want) = model_edition(&model) {
+        let inferred = model_cache().lock().ok().and_then(|cache| {
+            model_edition_for_endpoint(&cache, st.edition, &st.endpoint, &model)
+        });
+        if let Some(want) = inferred {
             if want != st.edition {
                 let msg = format!(
                     "模型 `{model}` 属于{}，而当前入口是{}（{}）。请改用{}入口（{}）访问。",
@@ -6430,21 +6348,44 @@ async fn run_endpoint_until(
         edition.label()
     );
     let _ = ready.send(Ok(addr));
-    // 监听就绪后后台预热本版模型目录并定时刷新：不等它，免得拖慢启动（预热前防火墙会放行，不会误拦）。
-    // 本地推理模式不碰云端目录；没有该版账号时也无从拉取。
-    let warm_enabled = st.endpoint.model_routing.mode != RoutingMode::Local && st.pool.has_edition(edition);
-    if warm_enabled {
-        let warm_cfg = Arc::clone(&st.cfg);
-        tokio::spawn(async move {
-            maintain_model_catalog(warm_cfg, edition).await;
-        });
-    }
-    axum::serve(listener, router(st))
-        .with_graceful_shutdown(async {
-            let _ = shutdown.await;
-        })
+    let warm_cfg = Arc::clone(&st.cfg);
+    let catalog = maintain_model_catalog(&warm_cfg, edition);
+    serve_with_catalog(listener, st, shutdown, catalog)
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn serve_with_catalog(
+    listener: tokio::net::TcpListener,
+    st: AppState,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    catalog: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+
+    let warm_enabled = st.endpoint.model_routing.mode != RoutingMode::Local
+        && !st.endpoint.model_routing.free_only
+        && st.pool.has_edition(st.edition);
+    // Axum 会单独 spawn 关停信号。让入口本身持有预热 future，外部取消入口时
+    // 能同步释放正在等待的目录请求，即使调用方还保留着 shutdown 发送端。
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut server = axum::serve(listener, router(st))
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .into_future();
+    let wait_for_shutdown = async move {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {},
+            () = catalog, if warm_enabled => { let _ = shutdown.await; },
+        }
+    };
+    tokio::select! {
+        result = &mut server => return result,
+        () = wait_for_shutdown => drop(stop),
+    }
+    server.await
 }
 
 /// 阻塞式启动**国内版**入口（留给「只用一次、不接 UI」的调用方）。
@@ -6752,6 +6693,95 @@ pub fn restart_proxy_server() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_endpoint(mode: RoutingMode, free_only: bool, account: Edition) -> AppState {
+        let mut endpoint = Endpoint::default();
+        endpoint.model_routing.mode = mode;
+        endpoint.model_routing.free_only = free_only;
+        endpoint.model_routing.ollama = true;
+        AppState {
+            cfg: Arc::new(ProxyConfig::default()),
+            pool: Arc::new(Pool::new(vec![("fixture".into(), account)])),
+            edition: Edition::Domestic,
+            endpoint: Arc::new(endpoint),
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_catalog_stops_on_shutdown_or_external_cancellation() {
+        for mode in [RoutingMode::Cloud, RoutingMode::Smart] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let st = catalog_endpoint(mode, false, Edition::Domestic);
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let (request, pending) = tokio::sync::oneshot::channel::<()>();
+            let started = std::cell::Cell::new(false);
+            let mut endpoint = Box::pin(serve_with_catalog(listener, st, shutdown, async {
+                started.set(true);
+                let _ = pending.await;
+            }));
+            assert!(futures::poll!(endpoint.as_mut()).is_pending());
+            assert!(started.get() && !request.is_closed());
+            if mode == RoutingMode::Cloud {
+                stop.send(()).unwrap();
+                // 单线程运行时尚未调度 Axum 的关停任务，预热就应取消。
+                assert!(futures::poll!(endpoint.as_mut()).is_pending());
+                assert!(request.is_closed());
+                tokio::time::timeout(Duration::from_secs(2), endpoint)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                // 运行时和关停发送端都还在，直接取消入口。
+                drop(endpoint);
+                assert!(stop.is_closed());
+            }
+            assert!(request.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_catalog_completion_does_not_stop_the_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let st = catalog_endpoint(RoutingMode::Cloud, false, Edition::Domestic);
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let mut endpoint = Box::pin(serve_with_catalog(listener, st, shutdown, async {}));
+        assert!(futures::poll!(endpoint.as_mut()).is_pending());
+        assert!(!stop.is_closed());
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(2), endpoint)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_catalog_skips_ineligible_or_already_stopping_listeners() {
+        use Edition::{Domestic, International};
+        use RoutingMode::{Cloud, Local, Smart};
+
+        for (mode, free_only, account, stopping) in [
+            (Local, false, Domestic, false),
+            (Cloud, true, Domestic, false),
+            (Smart, true, Domestic, false),
+            (Smart, false, International, false),
+            (Cloud, false, Domestic, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let st = catalog_endpoint(mode, free_only, account);
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let mut endpoint = Box::pin(serve_with_catalog(listener, st, shutdown, async {
+                panic!("unexpected catalog request: {mode:?} {free_only} {account:?} {stopping}");
+            }));
+            if !stopping {
+                assert!(futures::poll!(endpoint.as_mut()).is_pending());
+            }
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), endpoint)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn chat_parser_preserves_valid_openai_payloads() {
@@ -8451,63 +8481,106 @@ mod tests {
         assert_eq!(owner_tag(Edition::International), "workbuddy-intl");
     }
 
-    /// 只有一档有的模型 → 判给那一档；**两档都有 → 两类都不判**（否则会互相误拦）。
-    #[test]
-    fn model_routes_union_not_overwrite() {
-        // 两档目录都拉过，版本防火墙才允许下「只属于某档」的结论。
-        remember_model_routes(Edition::Domestic, &[]);
-        remember_model_routes(Edition::International, &[]);
-        remember_model_routes(Edition::International, &["intl-only-model".to_string()]);
-        assert_eq!(
-            model_edition("intl-only-model"),
-            Some(Edition::International)
-        );
-        assert_eq!(model_edition("never-seen-model"), None);
-
-        // 🔴 同名模型被两档各记一次后，必须变成「都能用」，而不是被后写的那档覆盖。
-        // 实测踩过：国际版列表后拉之后，7863 发 `glm-5.3` 会被误报「属于国际版」。
-        remember_model_routes(Edition::Domestic, &["shared-model".to_string()]);
-        remember_model_routes(Edition::International, &["shared-model".to_string()]);
-        assert_eq!(
-            model_edition("shared-model"),
-            None,
-            "两档都列出过的模型不该被判成某一档，否则另一档的入口会被误拦"
-        );
-        // 顺序反过来也必须一样
-        remember_model_routes(Edition::International, &["shared2".to_string()]);
-        remember_model_routes(Edition::Domestic, &["shared2".to_string()]);
-        assert_eq!(model_edition("shared2"), None);
+    fn catalog_with_ids(ids: &[&str]) -> EditionModels {
+        EditionModels {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            meta: HashMap::new(),
+            source: "test".into(),
+            source_url: String::new(),
+        }
     }
 
-    /// 只拉过一档目录时不能判「只属于这一档」：另一档的目录还是未知的。
-    /// 冷启动（两档都没拉）和单档预热中都要放行，否则共享模型会被误拦成 400。
     #[test]
     fn model_edition_requires_both_catalogs_loaded() {
-        assert_eq!(model_edition_from_masks(0, 0), None, "两档都未知");
-        assert_eq!(
-            model_edition_from_masks(MASK_DOMESTIC, MASK_DOMESTIC),
-            None,
-            "只拉过国内版，不能判成国内专属"
-        );
-        assert_eq!(
-            model_edition_from_masks(MASK_INTERNATIONAL, MASK_DOMESTIC),
-            None,
-            "唯一记录来自未加载的那档，不能判"
-        );
-        let both = MASK_DOMESTIC | MASK_INTERNATIONAL;
-        assert_eq!(
-            model_edition_from_masks(MASK_DOMESTIC, both),
-            Some(Edition::Domestic)
-        );
-        assert_eq!(
-            model_edition_from_masks(MASK_INTERNATIONAL, both),
-            Some(Edition::International)
-        );
-        assert_eq!(
-            model_edition_from_masks(MASK_DOMESTIC | MASK_INTERNATIONAL, both),
-            None,
-            "两档都有 → 共享"
-        );
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        assert_eq!(catalog_edition(&cache, "shared", now), None);
+        for edition in Edition::ALL {
+            cache.clear();
+            let first = Ok(catalog_with_ids(&["shared", "exclusive"]));
+            record_catalog_refresh(&mut cache, edition, &[], &first, now);
+            assert_eq!(catalog_edition(&cache, "shared", now), None);
+            assert_eq!(catalog_edition(&cache, "exclusive", now), None);
+        }
+    }
+
+    #[test]
+    fn model_routes_union_not_overwrite() {
+        let now = Instant::now();
+        for order in [Edition::ALL, [Edition::International, Edition::Domestic]] {
+            let mut cache = HashMap::new();
+            for edition in order {
+                let result = Ok(catalog_with_ids(&["shared", edition.key()]));
+                record_catalog_refresh(&mut cache, edition, &[], &result, now);
+            }
+            assert_eq!(catalog_edition(&cache, "never-seen", now), None);
+            assert_eq!(catalog_edition(&cache, "shared", now), None);
+            for edition in Edition::ALL {
+                assert_eq!(catalog_edition(&cache, edition.key(), now), Some(edition));
+            }
+        }
+    }
+
+    #[test]
+    fn model_routes_refresh_removes_delisted_models() {
+        use Edition::{Domestic, International};
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        let domestic = Ok(catalog_with_ids(&["shared", "retired"]));
+        let international = Ok(catalog_with_ids(&["shared"]));
+        record_catalog_refresh(&mut cache, Domestic, &[], &domestic, now);
+        record_catalog_refresh(&mut cache, International, &[], &international, now);
+        assert_eq!(catalog_edition(&cache, "shared", now), None);
+        assert_eq!(catalog_edition(&cache, "retired", now), Some(Domestic));
+        let updated = Ok(catalog_with_ids(&["current"]));
+        record_catalog_refresh(&mut cache, Domestic, &[], &updated, now);
+        assert_eq!(catalog_edition(&cache, "shared", now), Some(International));
+        assert_eq!(catalog_edition(&cache, "retired", now), None);
+        assert_eq!(catalog_edition(&cache, "current", now), Some(Domestic));
+    }
+
+    #[test]
+    fn model_routes_wait_for_the_new_account_list_before_rejecting_a_model() {
+        use Edition::{Domestic, International};
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        let mut endpoint = Endpoint::default();
+        let domestic = Ok(catalog_with_ids(&["cn"]));
+        let international = Ok(catalog_with_ids(&["shared"]));
+        record_catalog_refresh(&mut cache, International, &[], &international, now);
+        record_catalog_refresh(&mut cache, Domestic, &[], &domestic, now);
+        let inferred = |cache: &HashMap<_, _>, endpoint: &Endpoint| {
+            model_edition_for_endpoint(cache, Domestic, endpoint, "shared")
+        };
+        assert_eq!(inferred(&cache, &endpoint), Some(International));
+        endpoint.accounts = vec!["new".into()];
+        assert_eq!(inferred(&cache, &endpoint), None);
+        let updated = Ok(catalog_with_ids(&["cn", "shared"]));
+        record_catalog_refresh(&mut cache, Domestic, &endpoint.accounts, &updated, now);
+        assert_eq!(inferred(&cache, &endpoint), None);
+        record_catalog_refresh(&mut cache, Domestic, &endpoint.accounts, &domestic, now);
+        assert_eq!(inferred(&cache, &endpoint), Some(International));
+    }
+
+    #[test]
+    fn model_routes_failure_keeps_display_cache_until_recovery() {
+        use Edition::{Domestic, International};
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        let domestic = Ok(catalog_with_ids(&["cn"]));
+        let international = Ok(catalog_with_ids(&["intl"]));
+        record_catalog_refresh(&mut cache, Domestic, &[], &domestic, now);
+        record_catalog_refresh(&mut cache, International, &[], &international, now);
+        let later = now + MODEL_CACHE_TTL;
+        record_catalog_refresh(&mut cache, Domestic, &[], &Err("offline".into()), later);
+        assert_eq!(cache[&Domestic].data.ids, ["cn"]);
+        assert_eq!(cache[&Domestic].fetched, now);
+        assert_eq!(catalog_edition(&cache, "intl", later), None);
+        assert_eq!(catalog_edition(&cache, "cn", later), None);
+        record_catalog_refresh(&mut cache, Domestic, &[], &domestic, later);
+        assert_eq!(catalog_edition(&cache, "intl", later), Some(International));
+        let expiry = now + MODEL_CATALOG_REFRESH_INTERVAL;
+        assert_eq!(catalog_edition(&cache, "cn", expiry), None);
     }
 
     /// `extra_models` 并入 `/v1/models`：追加在末尾、去重、去空白、忽略空项。

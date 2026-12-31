@@ -65,19 +65,12 @@ fn route_enabled(route: &ModelRouting, id: &str) -> bool {
 
 async fn cloud_catalog(cfg: &ProxyConfig, edition: Edition, refresh: bool, strict: bool) -> Result<EditionModels, String> {
     if strict {
-        let account = pick_account_of(cfg, Some(edition)).await.ok_or("没有可用的云端账号")?;
+        let account = pick_account_of(cfg, edition).await.ok_or("没有可用的云端账号")?;
         let client = cfg.apply_upstream_proxy(reqwest::Client::builder().timeout(Duration::from_secs(10)))
             .build().map_err(|e| e.to_string())?;
         return fetch_v3_catalog(&client, &account).await;
     }
-    if !refresh { return fetch_edition_models(cfg, edition).await; }
-    match fetch_edition_models_uncached(cfg, edition).await {
-        Ok(catalog) => {
-            store_models_cache(edition, &catalog);
-            Ok(catalog)
-        }
-        Err(err) => stale_models(edition).ok_or(err),
-    }
+    fetch_edition_models(cfg, edition, refresh).await
 }
 
 pub(super) async fn catalog(cfg: &ProxyConfig, edition: Edition, refresh: bool, request: Option<&str>) -> Result<EditionModels, String> {
