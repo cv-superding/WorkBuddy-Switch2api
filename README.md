@@ -21,6 +21,20 @@
   <sub>顶部横幅为 AI 生成的手绘风插画。下方为演示版实机截图，使用示例数据。</sub>
 </p>
 
+## 特别鸣谢
+
+<p align="center">
+  <a href="https://www.ipwo.net/?ref=githubsuperding"><img src="docs/images/ipwo.jpg" width="96%" alt="赞助商 IPWO 住宅代理，提供动态、静态及不限量住宅代理" /></a>
+</p>
+
+<p align="center">
+  <a href="https://www.ipwo.net/?ref=githubsuperding">IPWO</a> 提供动态住宅代理、静态住宅代理及不限量住宅代理，覆盖 195+ 地区，<br />
+  支持 HTTP(S) 和 SOCKS5 协议，适用于 AI API 访问、海外模型连接及多地区网络测试。<br />
+  动态代理支持 <strong>2 GB 免费测试</strong>，静态代理低至 <strong>9.9 元/月/条</strong>。折扣码：<code>0204</code>
+</p>
+
+---
+
 ## 从概览开始
 
 打开应用就能看到国内版和国际版的账号数、积分余额快照以及今日消耗。选择统计来源，切换近 7 天或 30 天的 Token 趋势。右上角的「生成编程报告」可以把用量汇总成一张分享卡片。
