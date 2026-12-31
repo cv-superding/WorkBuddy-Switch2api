@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -2381,11 +2381,8 @@ fn upstream_endpoint(acc: &Value) -> &'static str {
 }
 
 fn hex_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:032x}", nanos ^ 0x5eed_5eed_5eed_5eedu128)
+    // 连续读取系统时钟可能得到同一个时间戳，让每次调用独立生成追踪 ID。
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// 组装 chat 出站头族。
@@ -6693,6 +6690,19 @@ pub fn restart_proxy_server() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_ids_are_distinct_across_rapid_calls() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4096 {
+            let id = hex_id();
+            assert_eq!(id.len(), 32);
+            let uuid = uuid::Uuid::parse_str(&id).unwrap();
+            assert_eq!(uuid.get_version_num(), 4, "IDs must be independent of the clock");
+            assert_eq!(uuid.simple().to_string(), id);
+            assert!(seen.insert(id), "duplicate ID in a burst of requests");
+        }
+    }
 
     fn catalog_endpoint(mode: RoutingMode, free_only: bool, account: Edition) -> AppState {
         let mut endpoint = Endpoint::default();
