@@ -245,6 +245,8 @@ pub fn run() {
             commands::cache_move_open,
             commands::update_guard_status,
             commands::update_guard_set,
+            commands::update_guard_pick_dir,
+            commands::update_guard_remove_dir,
             commands::update_guard_clear_cache,
             commands::update_guard_set_frozen,
         ])

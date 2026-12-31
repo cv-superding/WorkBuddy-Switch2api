@@ -1056,12 +1056,40 @@ pub async fn update_guard_status() -> Result<Value, String> {
 
 /// POST /api/update-guard/set —— 开/关更新防护；开启时可顺带隔离已下载的包。
 #[tauri::command]
-pub async fn update_guard_set(disabled: bool, clear_cache: Option<bool>) -> Result<Value, String> {
+pub async fn update_guard_set(
+    disabled: bool,
+    clear_cache: Option<bool>,
+    edition: Option<Edition>,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        update_guard::set_disabled(disabled, clear_cache.unwrap_or(true))
+        update_guard::set_scope(disabled, clear_cache.unwrap_or(true), edition)
     })
     .await
     .map_err(|e| format!("设置更新防护异常：{e}"))?
+}
+
+/// 只允许从本机文件夹选择器登记安装目录。
+#[tauri::command]
+pub async fn update_guard_pick_dir(
+    app: tauri::AppHandle,
+) -> Result<Option<update_guard::GuardStatus>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let dir = folder.into_path().map_err(|e| e.to_string())?;
+        update_guard::add_manual_dir(&dir).map(Some)
+    })
+    .await
+    .map_err(|e| format!("选择安装目录异常：{e}"))?
+}
+
+#[tauri::command]
+pub async fn update_guard_remove_dir(dir: PathBuf) -> Result<update_guard::GuardStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || update_guard::remove_manual_dir(&dir))
+        .await
+        .map_err(|e| format!("移除安装目录异常：{e}"))?
 }
 
 /// POST /api/update-guard/clear-cache —— 只隔离缓存里已下载的包，不动开关。

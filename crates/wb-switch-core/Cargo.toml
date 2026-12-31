@@ -32,7 +32,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Cryptography"] }
 
 # Linux 密钥环：直接按 Secret Service（D-Bus）协议读 Safe Storage 密码，
 # 不依赖默认不安装的 secret-tool（上游 issue #80）。zbus 5.19.0 已在

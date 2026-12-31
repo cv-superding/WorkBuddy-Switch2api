@@ -1100,11 +1100,13 @@ export interface UpdateGuardCacheFile {
   modified: string;
 }
 
+export type UpdateGuardEdition = (typeof EDITIONS)[number]["value"];
+
 /** 一个 WorkBuddy 安装目录的身份（从 product.json 读出来）。 */
 export interface UpdateGuardInstall {
   dir: string;
   /** "domestic" | "international"；读不到就是 null。 */
-  edition: string | null;
+  edition: UpdateGuardEdition | null;
   label: string;
   dataDirName: string | null;
   endpoint: string | null;
@@ -1123,7 +1125,7 @@ export interface UpdateGuardInstall {
 export interface UpdateGuardStatus {
   supported: boolean;
   platformNote: string | null;
-  /** 总开关：更新源黑洞 + 所有安装都关掉了启动静默更新。 */
+  /** 双版防护通过更新源、启动设置、暂存包和目录冻结的全部核验。 */
   disabled: boolean;
   envName: string;
   envValue: string | null;
@@ -1137,6 +1139,13 @@ export interface UpdateGuardStatus {
   cacheActive: boolean;
   /** 暂存目录是不是已被冻结（显式拒绝写入）。这一层与版本无关。 */
   cacheFrozen: boolean;
+  /** 旧版服务端不返回以下字段。 */
+  cachePartiallyFrozen?: boolean;
+  cacheError?: string | null;
+  manualDirs?: string[];
+  /** 用户选择的范围，不能用来断言设置已经生效。 */
+  protectedEditions?: UpdateGuardEdition[];
+  preferencesError?: string | null;
   installs: UpdateGuardInstall[];
   /** 还没关掉「启动静默更新」的安装数。 */
   installsNeedingPatch: number;

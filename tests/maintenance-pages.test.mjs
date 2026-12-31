@@ -346,6 +346,8 @@ test("update guard never advertises full protection for incomplete snapshots, ev
     { cacheActive: true }, { cacheFrozen: false }, { envValue: null }, { installs: [] }, { disabled: false },
     { installsNeedingPatch: 1 }, { installs: [guardInstall(true)] }, { installs: [guardInstall(null)] },
     { installs: [{ ...guardInstall(false), userFlag: true }] },
+    { cachePartiallyFrozen: true }, { cacheError: "cannot check freeze" }, { preferencesError: "bad settings" },
+    { manualDirs: ["D:/Offline"] }, { protectedEditions: ["domestic"] },
   ]) {
     f.api.updateGuardStatus = async () => restoredGuard();
     f.api.updateGuardSet = async () => guardResult(protectedGuard(missing));
@@ -365,6 +367,145 @@ test("update guard never advertises full protection for incomplete snapshots, ev
     }
     assert.equal(f.toasts.success.length, 0);
     assert.equal(f.toasts.warning.splice(0).length, 1);
+  }
+});
+
+const intlInstall = (startup) => ({ ...guardInstall(startup), dir: "D:/AI", edition: "international", label: "国际版", isOversea: true });
+const singleGuard = (edition, patch = {}) => guardStatus({
+  manualDirs: [], protectedEditions: [edition], installsNeedingPatch: 1,
+  installs: [guardInstall(edition !== "domestic"), intlInstall(edition !== "international")], ...patch,
+});
+const chooseSingle = (driver, label) => {
+  const option = button(driver.render(), label);
+  assert.equal(option.props.disabled, false);
+  option.props.onClick();
+  return walk(driver.render(), (node) => node.type?.name === "Dialog" && node.props.open)[0];
+};
+
+test("single-edition guard confirms scope changes, does not isolate packages and verifies the selected edition separately", async (t) => {
+  const calls = [];
+  const f = await loadMaintenance(t, { api: {
+    updateGuardStatus: async () => protectedGuard({ protectedEditions: ["domestic", "international"], installs: [guardInstall(false), intlInstall(false)] }),
+    updateGuardSet: async (...args) => {
+      calls.push(args);
+      return guardResult(args[0] ? singleGuard(args[2], { cacheActive: true }) : restoredGuard({ protectedEditions: [] }));
+    },
+  } });
+  const driver = f.mount(f.UpdateGuardPage);
+  assert.equal(guardSwitch(await ready(driver)).checked, true);
+  const cn = chooseSingle(driver, "仅国内版");
+  assert.match(text(cn), /另一版.*恢复自动更新/);
+  assert.match(text(cn), /解除共享更新源.*解冻/);
+  assert.deepEqual(calls, []);
+  await click(cn, "确认关闭");
+  let tree = driver.render();
+  assert.equal(guardSwitch(tree).checked, false);
+  assert.match(text(tree), /已关闭国内版的启动静默更新/);
+  assert.match(text(tree), /有待处理的包/);
+  assert.doesNotMatch(text(tree), /部分防护|已启用防护/);
+  await click(chooseSingle(driver, "仅国际版"), "确认关闭");
+  tree = driver.render();
+  assert.match(text(tree), /已关闭国际版的启动静默更新/);
+  assert.equal(button(tree, "仅国内版").props["aria-pressed"], false);
+  assert.equal(button(tree, "仅国际版").props["aria-pressed"], true);
+  await click(tree, "恢复自动更新");
+  assert.deepEqual(calls, [[true, false, "domestic"], [true, false, "international"], [false, false]]);
+  assert.equal(f.toasts.success.length, 3);
+  assert.equal(f.toasts.warning.length, 0);
+});
+
+test("single-edition preference alone does not imply success after a failed write or incomplete readback", async (t) => {
+  const f = await loadMaintenance(t, { api: { updateGuardStatus: async () => singleGuard("international") } });
+  for (const result of [
+    guardResult(singleGuard("domestic", { protectedEditions: [] })),
+    guardResult(singleGuard("domestic", { protectedEditions: ["international"] })),
+    guardResult(singleGuard("domestic", { installs: [intlInstall(false)] })),
+    guardResult(singleGuard("domestic", { installs: [guardInstall(false), { ...guardInstall(null), dir: "D:/CN" }] })),
+    guardResult(singleGuard("domestic", { installs: [{ ...guardInstall(false), userFlag: true }] })),
+    guardResult(singleGuard("domestic", { preferencesError: "bad config" })),
+    guardResult(singleGuard("domestic"), { patchErrors: ["cannot restore Intl"] }),
+    guardResult(singleGuard("domestic"), { ok: false }),
+  ]) {
+    f.api.updateGuardSet = async () => result;
+    const driver = f.mount(f.UpdateGuardPage);
+    await ready(driver);
+    await click(chooseSingle(driver, "仅国内版"), "确认关闭");
+    const tree = driver.render();
+    assert.equal(guardSwitch(tree).checked, false);
+    assert.doesNotMatch(text(tree), /已关闭国内版的启动静默更新/);
+    assert.equal(f.toasts.success.length, 0);
+    assert.equal(f.toasts.warning.splice(0).length, 1);
+    for (const reason of result.patchErrors) assert.ok(text(tree).includes(reason));
+  }
+});
+
+test("desktop picker handles an empty scan, cancel, duplicate clicks, normalized roots and rejected removal", async (t) => {
+  const request = deferred(), calls = [];
+  const empty = guardStatus({ manualDirs: [], protectedEditions: [] });
+  const root = "C:\\WorkBuddy";
+  const f = await loadMaintenance(t, { desktop: true, api: {
+    updateGuardStatus: async () => empty,
+    updateGuardPickDir: () => { calls.push("pick"); return request.promise; },
+    updateGuardRemoveDir: async (dir) => { calls.push(dir); throw new Error("restore before removal"); },
+  } });
+  const driver = f.mount(f.UpdateGuardPage);
+  const tree = await ready(driver);
+  assert.match(text(tree), /安装根目录.*versions.*版本目录/);
+  assert.equal(button(tree, "仅国内版").props.disabled, true);
+  assert.equal(button(tree, "仅国际版").props.disabled, true);
+  confirmGuard(driver);
+  assert.match(text(driver.render()), /仅能设置共享更新源和暂存目录.*补齐防护/);
+  await click(driver.render(), "取消");
+  const pick = button(tree, "添加安装目录");
+  pick.props.onClick(); pick.props.onClick();
+  assert.equal(guardSwitch(driver.render()).disabled, true);
+  assert.deepEqual(calls, ["pick"]);
+  request.resolve(null);
+  await settle();
+  assert.equal(button(driver.render(), "添加安装目录").props.disabled, false);
+  assert.equal(button(driver.render(), "移除目录"), undefined);
+  f.api.updateGuardPickDir = async () => singleGuard("domestic", { manualDirs: [root] });
+  await click(driver.render(), "添加安装目录");
+  assert.equal(button(driver.render(), "仅国内版").props.disabled, false);
+  assert.doesNotMatch(text(driver.render()), /未识别到此安装/);
+  await click(driver.render(), "移除目录");
+  assert.deepEqual(calls, ["pick", root]);
+  assert.match(text(driver.render()), /restore before removal/);
+  assert.ok(button(driver.render(), "恢复自动更新"));
+  f.api.updateGuardRemoveDir = async () => empty;
+  await click(driver.render(), "移除目录");
+  assert.equal(button(driver.render(), "移除目录"), undefined);
+});
+
+test("missing manual folders remain visible, WebUI has no folder controls and legacy servers keep global actions only", async (t) => {
+  const f = await loadMaintenance(t, { api: { updateGuardStatus: async () => singleGuard("domestic", { manualDirs: ["D:/Offline"] }) } });
+  const tree = await ready(f.mount(f.UpdateGuardPage));
+  assert.match(text(tree), /未识别到此安装.*D:\/Offline/);
+  assert.equal(button(tree, "添加安装目录"), undefined);
+  assert.equal(button(tree, "移除目录"), undefined);
+  assert.ok(button(tree, "仅国内版"));
+  f.api.updateGuardStatus = async () => protectedGuard();
+  const legacy = await ready(f.mount(f.UpdateGuardPage));
+  assert.equal(guardSwitch(legacy).checked, true);
+  assert.equal(button(legacy, "仅国内版"), undefined);
+});
+
+test("partial freeze and cache errors expose both repair paths and cannot verify a thaw", async (t) => {
+  const f = await loadMaintenance(t);
+  for (const state of [{ cachePartiallyFrozen: true }, { cacheError: "ACL unavailable" }]) {
+    f.api.updateGuardStatus = async () => restoredGuard(state);
+    f.api.updateGuardSetFrozen = async () => guardResult(restoredGuard(state));
+    const driver = f.mount(f.UpdateGuardPage);
+    const tree = await ready(driver);
+    assert.match(text(tree), /部分冻结|ACL unavailable/);
+    if (state.cacheError) {
+      assert.match(text(tree), /更新包状态未知/);
+      assert.doesNotMatch(text(tree), /无待处理的包/);
+    }
+    assert.ok(button(tree, "冻结目录"));
+    await click(tree, "解冻");
+    assert.equal(f.toasts.warning.splice(0).length, 1);
+    assert.equal(f.toasts.success.length, 0);
   }
 });
 

@@ -51,6 +51,7 @@ import type {
   CacheMoveCleanupResult,
   CacheBackupItem,
   CacheVerifyResult,
+  UpdateGuardEdition,
   UpdateGuardStatus,
   UpdateGuardActionResult,
 } from "./types";
@@ -317,7 +318,6 @@ const CACHEABLE_READS = new Set([
   "transfer_scan",
   "cache_move_plan",
   "cache_move_verify",
-  "update_guard_status",
 ]);
 
 /**
@@ -328,6 +328,7 @@ const CACHEABLE_READS = new Set([
  * 刚缓存的 `get_accounts` 白刷掉 —— 缓存等于没有。
  */
 const LIVE_READS = new Set([
+  "update_guard_status", // 安装目录和启动配置随客户端更新变化，刷新必须重新扫描。
   "get_status",
   "get_proxy_status",
   "get_editions",
@@ -1067,7 +1068,7 @@ export function cacheMoveOpen(path: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 /**
- * 只读体检：开关状态 + 更新缓存内容 + 两个安装目录的身份。
+ * 只读体检：开关状态 + 更新缓存内容 + 自动发现与手动添加的安装目录。
  *
  * 要读注册表、扫安装目录，可能几百毫秒。
  */
@@ -1075,17 +1076,24 @@ export function updateGuardStatus(): Promise<UpdateGuardStatus> {
   return call("update_guard_status");
 }
 
-/**
- * 开/关「禁止 WorkBuddy 自动更新」。
- *
- * 开的时候会把更新源指到黑洞（用户级 `WORKBUDDY_UPDATE_URL`），并默认顺带
- * 隔离缓存里已下载的包 —— 只设环境变量拦不住已经下好的包。
- */
+/** 总开关保留旧参数格式。单版只关启动静默更新，不隔离共用缓存。 */
 export function updateGuardSet(
   disabled: boolean,
   clearCache = true,
+  edition?: UpdateGuardEdition,
 ): Promise<UpdateGuardActionResult> {
-  return call("update_guard_set", { disabled, clearCache });
+  return call("update_guard_set", edition ? { disabled, clearCache: false, edition } : { disabled, clearCache });
+}
+
+/** 由桌面宿主选择并登记本机安装目录。取消选择时不改变设置。 */
+export async function updateGuardPickDir(): Promise<UpdateGuardStatus | null> {
+  if (!isDesktop()) throw new Error(t("请在桌面端管理安装目录。"));
+  return call("update_guard_pick_dir");
+}
+
+export async function updateGuardRemoveDir(dir: string): Promise<UpdateGuardStatus> {
+  if (!isDesktop()) throw new Error(t("请在桌面端管理安装目录。"));
+  return call("update_guard_remove_dir", { dir });
 }
 
 /** 只隔离缓存里已下载的包，不动开关。 */

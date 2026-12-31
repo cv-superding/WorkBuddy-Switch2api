@@ -13,6 +13,37 @@ for (const tauri of [false, true]) {
   const channel = tauri ? "Tauri" : "WebUI";
   const route = (http, command) => tauri ? command : http;
 
+  test(`${channel}: guard reads always rescan, single-edition writes spare shared packages and only desktop manages folders`, async (t) => {
+    const f = await loadProxyApi(t, tauri);
+    f.respond(async () => null);
+    await f.api.updateGuardStatus();
+    await f.api.updateGuardStatus();
+    await f.api.updateGuardSet(true, true);
+    await f.api.updateGuardSet(true, false, "international");
+    await f.api.updateGuardSet(false, false);
+    const status = route("/update-guard/status", "update_guard_status");
+    const set = route("/update-guard/set", "update_guard_set");
+    assert.deepEqual(f.calls.splice(0), [
+      { target: status, args: tauri ? {} : undefined }, { target: status, args: tauri ? {} : undefined },
+      { target: set, args: { disabled: true, clearCache: true } },
+      { target: set, args: { disabled: true, clearCache: false, edition: "international" } },
+      { target: set, args: { disabled: false, clearCache: false } },
+    ]);
+    const dir = "C:/Apps/WorkBuddy";
+    if (tauri) {
+      assert.equal(await f.api.updateGuardPickDir(), null);
+      await f.api.updateGuardRemoveDir(dir);
+      assert.deepEqual(f.calls, [
+        { target: "update_guard_pick_dir", args: {} },
+        { target: "update_guard_remove_dir", args: { dir } },
+      ]);
+    } else {
+      await assert.rejects(f.api.updateGuardPickDir(), /桌面端/);
+      await assert.rejects(f.api.updateGuardRemoveDir(dir), /桌面端/);
+      assert.deepEqual(f.calls, []);
+    }
+  });
+
   if (tauri) test(`${channel}: explicit maintenance refresh bypasses snapshots without forwarding client options`, async (t) => {
     const f = await loadProxyApi(t, tauri);
     let reads = 0;

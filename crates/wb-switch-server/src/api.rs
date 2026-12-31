@@ -1144,15 +1144,21 @@ async fn api_update_guard_status() -> Response {
 }
 
 async fn api_update_guard_set(Json(body): Json<Value>) -> Response {
-    let disabled = body
-        .get("disabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let Some(disabled) = body.get("disabled").and_then(Value::as_bool) else {
+        return json_err("disabled 必须是布尔值".to_string(), StatusCode::BAD_REQUEST);
+    };
+    let edition = match body.get("edition") {
+        None | Some(Value::Null) => None,
+        Some(_) => match request_edition(&body, true) {
+            Ok(edition) => Some(edition),
+            Err(e) => return json_err(e, StatusCode::BAD_REQUEST),
+        },
+    };
     let clear = body
         .get("clearCache")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    match tokio::task::spawn_blocking(move || update_guard::set_disabled(disabled, clear)).await {
+    match tokio::task::spawn_blocking(move || update_guard::set_scope(disabled, clear, edition)).await {
         Ok(Ok(v)) => json_ok(v),
         Ok(Err(e)) => json_err(e, StatusCode::BAD_REQUEST),
         Err(e) => json_err(

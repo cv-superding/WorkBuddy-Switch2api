@@ -647,6 +647,11 @@ function updateGuardStatus(): UpdateGuardStatus {
     cacheText: "1.3 GB",
     cacheActive: false,
     cacheFrozen: true,
+    cachePartiallyFrozen: false,
+    cacheError: null,
+    manualDirs: [],
+    protectedEditions: ["domestic", "international"],
+    preferencesError: null,
     installs: [
       {
         dir: "F:\\AdobeAll\\WorkBuddy",

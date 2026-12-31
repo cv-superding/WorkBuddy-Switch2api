@@ -39,6 +39,8 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
       export { accountStore } from 'maintenance:store';
     `],
     ["maintenance:api", `
+      export const updateGuardPickDir = (...args) => api.updateGuardPickDir(...args);
+      export const updateGuardRemoveDir = (...args) => api.updateGuardRemoveDir(...args);
       export const api = {}; export const asError = (error) => String(error?.message ?? error); export const isDemoMode = () => false; export const isDesktop = () => Boolean(globalThis.window?.__TAURI_INTERNALS__); export const isWebui = () => !isDesktop();
       ${["cacheMovePlan", "cacheMoveVerify", "cacheMoveRun", "cacheMoveRollback", "cacheMoveCleanup", "cacheMoveOpen", "updateGuardStatus", "updateGuardSet", "updateGuardClearCache", "updateGuardSetFrozen", "getAutoCheckinConfig", "getCheckinLogs", "saveAutoCheckinConfig", "checkinAll", "getAutoRotateConfig", "getRotateStatus", "getRotateLogs", "saveAutoRotateConfig", "runRotate", "getGithubConfig", "saveGithubConfig", "checkUpdate", "getLaunchAtLoginEnabled", "setLaunchAtLoginEnabled"].map((key) => `export const ${key} = (...args) => api.${key}(...args);`).join("\n")}
     `],

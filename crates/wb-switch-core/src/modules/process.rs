@@ -639,18 +639,15 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_running_workbuddy_exe() -> Option<PathBuf> {
+pub(crate) fn windows_running_workbuddy_exes() -> Vec<PathBuf> {
     let script = "Get-Process -ErrorAction SilentlyContinue | \
          ForEach-Object { $p = ''; try { $p = $_.Path } catch {}; '{0}|{1}|{2}' -f $_.Id, $_.ProcessName, $p }";
-    let stdout = ps_output(script, 5)?;
-    for row in filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout)) {
-        if let Some(p) = row.exe_path {
-            if is_existing_workbuddy_exe(&p) {
-                return Some(p);
-            }
-        }
-    }
-    None
+    let Some(stdout) = ps_output(script, 5) else { return Vec::new() };
+    filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout))
+        .into_iter()
+        .filter_map(|row| row.exe_path)
+        .filter(|path| is_existing_workbuddy_exe(path))
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -669,7 +666,7 @@ fn windows_running_workbuddy_exe_for(edition: Edition) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_registry_exe_candidates() -> Vec<PathBuf> {
+pub(crate) fn windows_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
@@ -793,7 +790,7 @@ fn windows_versioned_exe_candidates_in(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// 命中且文件存在则写入缓存；缓存指向丢失文件则丢弃。
 #[cfg(target_os = "windows")]
 pub fn windows_workbuddy_exe_path() -> Option<PathBuf> {
-    if let Some(p) = windows_running_workbuddy_exe() {
+    if let Some(p) = windows_running_workbuddy_exes().into_iter().next() {
         persist_workbuddy_exe(&p);
         return Some(p);
     }
