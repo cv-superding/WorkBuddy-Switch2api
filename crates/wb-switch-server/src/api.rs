@@ -258,7 +258,15 @@ async fn api_status() -> Response {
         "version": update::APP_VERSION,
         "rateLimits": wb_switch_core::modules::rate_limit::active_limits()
             .into_iter()
-            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .map(|e| {
+                json!({
+                    "model": e.model,
+                    "resetAt": e.reset_at,
+                    "uid": e.uid,
+                    "edition": e.edition,
+                    "confirmed": e.confirmed,
+                })
+            })
             .collect::<Vec<_>>(),
     }))
 }
@@ -972,7 +980,7 @@ async fn api_proxy_usage(RawQuery(query): RawQuery) -> Response {
         .as_deref()
         .and_then(proxy::parse_edition_key)
         .unwrap_or(Edition::Domestic);
-    json_ok(proxy::load_usage_for(edition))
+    json_ok(proxy::load_usage_with_budgets(edition))
 }
 
 /// 清空用量。传了 `edition` 只清那一版；不传则两版都清。

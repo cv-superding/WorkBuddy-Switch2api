@@ -19,6 +19,29 @@ data: [DONE]
 
 "#;
 
+#[test]
+fn non_stream_aggregate_failure_records_unknown_budget_usage() {
+    let meta = usage_meta(Edition::Domestic);
+    let failure: Result<Value, String> = Err("upstream body was truncated".into());
+    let mut recorded = Vec::new();
+    record_aggregate_budget(&meta, &failure, |_, usage| {
+        recorded.push(usage.is_none());
+    });
+    assert_eq!(recorded, vec![true]);
+
+    let success: Result<Value, String> =
+        Ok(json!({"usage":{"prompt_tokens":2,"completion_tokens":1}}));
+    let mut recorded_tokens = Vec::new();
+    record_aggregate_budget(&meta, &success, |_, usage| {
+        recorded_tokens.push(
+            usage
+                .and_then(|value| value.get("prompt_tokens"))
+                .and_then(Value::as_u64),
+        );
+    });
+    assert_eq!(recorded_tokens, vec![Some(2)]);
+}
+
 #[tokio::test]
 async fn completed_stream_releases_lease_without_waiting_for_connection_close() {
     for edition in [Edition::Domestic, Edition::International] {
@@ -280,6 +303,10 @@ fn expired_model_reset_still_applies_rate_limit_backoff() {
         .is_none());
     let slot = pool.leases[0].lock().unwrap();
     assert!(slot.rate_until.is_some());
+    assert!(slot
+        .model_cooldowns
+        .get("model")
+        .is_some_and(|until| *until > Instant::now()));
     assert!(!lease_usable(&slot, Some(edition), Some("model")));
 }
 

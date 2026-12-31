@@ -37,6 +37,7 @@ use super::edition::{
     desktop_version_for, edition_of, ClientPlatform, Edition,
 };
 use super::official;
+use super::model_budget::{self, ModelBudgetRule};
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
 
@@ -48,6 +49,7 @@ mod model_routing;
 mod catalog_refresh;
 use catalog_refresh::maintain_model_catalog;
 mod account_selection;
+mod budget_guard;
 use account_selection::{take_account, take_account_excluding};
 
 #[cfg(test)]
@@ -117,6 +119,8 @@ const MAX_INFLIGHT_POOL: u32 = 8;
 /// 429 软冷却基数与封顶。
 const RATE_LIMIT_BASE: Duration = Duration::from_secs(600);
 const RATE_LIMIT_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+/// 60004 缺少可用重置时间时的保守模型冷却。
+const MODEL_QUOTA_FALLBACK_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 
 /// 5xx 熔断：连续失败达到阈值即断开，时长翻倍、封顶 6 小时。
 const BREAKER_THRESHOLD: u32 = 3;
@@ -983,6 +987,9 @@ pub struct Endpoint {
     pub expiry_priority: ExpiryPriorityConfig,
     #[serde(default, skip_serializing_if = "ModelRouting::is_default")]
     pub model_routing: ModelRouting,
+    /// Optional local rolling token budgets, independent for each account and model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_budgets: Vec<ModelBudgetRule>,
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1071,6 +1078,7 @@ impl Default for Endpoint {
             min_credits: 0.0,
             expiry_priority: ExpiryPriorityConfig::default(),
             model_routing: ModelRouting::default(),
+            model_budgets: Vec::new(),
         }
     }
 }
@@ -1356,6 +1364,7 @@ fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
     for edition in Edition::ALL {
         let ep = cfg.endpoint_mut(edition);
         ep.listen = proxy_config::normalize_listen(&ep.listen, default_listen_of(edition))?;
+        budget_guard::validate(ep)?;
     }
     local_inference::validate(&cfg)?;
     Ok(cfg)
@@ -1406,6 +1415,7 @@ fn save_proxy_edition_config_at<R>(
 ) -> Result<R, String> {
     // Validate before even reading/migrating configuration: invalid input has no disk/runtime effects.
     endpoint.normalize_listen(edition)?;
+    budget_guard::validate(&mut endpoint)?;
     proxy_config::update(
         || load_proxy_config_unlocked(path, false, read),
         |cfg| {
@@ -2085,19 +2095,37 @@ impl Pool {
         if failure.policy_denied() || failure.transient_code().is_some() {
             return None;
         }
-        let reset = rate_limit_reset_ms(text).or_else(|| {
+        let parsed_reset = rate_limit_reset_ms(text).or_else(|| {
             if status == StatusCode::TOO_MANY_REQUESTS { find_reset_datetime(text) } else { None }
-        }).filter(|until| *until > now_ms_i64());
+        });
+        let now_ms = now_ms_i64();
+        let reset = parsed_reset.filter(|until| *until > now_ms);
         if let Some(until) = reset {
             self.mark_model_failed_until(uid, edition, model, until);
-        } else if status == StatusCode::TOO_MANY_REQUESTS {
-            self.mark_rate_limited(uid, edition);
-        } else if status.is_server_error() {
-            self.mark_server_error(uid, edition);
-        } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && !is_edge_gateway_html_401(status, text)
-        {
-            self.mark_failed(uid, edition);
+        } else if failure.number() == Some(60004) && parsed_reset.is_none() {
+            // Some upstream wrappers omit the reset timestamp. Keep the quota
+            // scoped to this model and give the client a conservative cooldown.
+            let until = now_ms.saturating_add(MODEL_QUOTA_FALLBACK_COOLDOWN_MS);
+            self.mark_model_failed_until(uid, edition, model, until);
+            return Some(until);
+        } else {
+            if failure.number() == Some(60004) {
+                // The reset timestamp is already in the past, but the upstream
+                // still rejected this exact model. Keep a model-scoped pause so
+                // the next request cannot reinterpret it as account-only and
+                // migrate the bound conversation to another account.
+                let until = now_ms.saturating_add(MODEL_QUOTA_FALLBACK_COOLDOWN_MS);
+                self.mark_model_failed_until(uid, edition, model, until);
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                self.mark_rate_limited(uid, edition);
+            } else if status.is_server_error() {
+                self.mark_server_error(uid, edition);
+            } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                && !is_edge_gateway_html_401(status, text)
+            {
+                self.mark_failed(uid, edition);
+            }
         }
         reset
     }
@@ -4880,6 +4908,20 @@ pub fn load_usage_for(edition: Edition) -> Value {
     out
 }
 
+/// Include the independent rolling budget ledger without deriving it from resettable totals.
+pub fn load_usage_with_budgets(edition: Edition) -> Value {
+    let mut usage = load_usage_for(edition);
+    usage["modelBudgets"] = with_proxy_config(|cfg| {
+        let uids = proxy_accounts_for_config(edition, cfg).iter()
+            .filter_map(|account| account.get("uid")?.as_str().map(str::to_string)).collect::<Vec<_>>();
+        Ok(model_budget::snapshot(edition, &cfg.endpoint(edition).model_budgets, &uids, now_ms_i64()))
+    }).unwrap_or_else(|_| json!({
+        "edition": edition.key(), "generatedAt": now_ms_i64(), "trackingSince": null,
+        "rules": [], "entries": [], "error": "模型预算配置无法读取，请检查反代设置",
+    }));
+    usage
+}
+
 /// 清空统计。`edition` 为 `None` 时清**全部**（两版都清）。
 pub fn reset_usage(edition: Option<Edition>) -> Result<(), String> {
     let _g = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4915,6 +4957,9 @@ fn usage_credit(usage: Option<&Value>) -> f64 {
 }
 
 /// 累加一次请求到统计文件（请求量很小，直接读改写即可）。
+///
+/// 模型预算的观测由已接受上游响应的路径单独记录；普通请求错误没有发生
+/// 上游计费，不能在这里冒充零用量或未知用量。
 fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
     let prompt = usage_num(usage, "prompt_tokens");
     let completion = usage_num(usage, "completion_tokens");
@@ -4994,6 +5039,18 @@ fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
     if let Ok(text) = serde_json::to_string_pretty(&doc) {
         let _ = std::fs::write(usage_path(), text);
     }
+}
+
+/// Record one budget observation after an HTTP 200 upstream response was
+/// accepted. A non-streaming aggregate failure may already have consumed
+/// tokens, so it is an unknown observation rather than no observation.
+fn record_aggregate_budget(
+    meta: &UsageMeta,
+    result: &Result<Value, String>,
+    mut record: impl FnMut(&UsageMeta, Option<&Value>),
+) {
+    let usage = result.as_ref().ok().and_then(|json| json.get("usage"));
+    record(meta, usage);
 }
 
 /// 边转发边累积 SSE 原文，流结束时把用量记进统计。
@@ -5176,6 +5233,10 @@ async fn sse_pump<S>(
         let item = tokio::select! {
             _ = tx.closed() => {
                 record_usage(&meta, None, false);
+                // The upstream accepted this request and may already have
+                // charged tokens. Treat an interrupted stream without a final
+                // usage frame as unknown, not as zero.
+                budget_guard::record(&meta, None);
                 return;
             }
             item = upstream.next() => item,
@@ -5185,6 +5246,7 @@ async fn sse_pump<S>(
             Ok(chunk) => chunk,
             Err(e) => {
                 record_usage(&meta, None, false);
+                budget_guard::record(&meta, None);
                 let _ = tx
                     .send(Err(std::io::Error::new(
                         std::io::ErrorKind::Other,
@@ -5309,6 +5371,7 @@ async fn sse_pump<S>(
         .send(Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")))
         .await;
 
+    budget_guard::record(&meta, usage.as_ref());
     record_usage(&meta, usage.as_ref(), true);
 }
 
@@ -5693,6 +5756,9 @@ async fn chat_completions(
     }
 
     let session = session_key(&incoming);
+    if let Some(block) = budget_guard::session_blocked(&st, &model, session.as_deref()) {
+        return block.response();
+    }
     let Some((mut acc, first_lease)) = take_account(
         &st.pool,
         &st.cfg,
@@ -5702,6 +5768,7 @@ async fn chat_completions(
     )
     .await
     else {
+        if let Some(block) = budget_guard::pool_blocked(&st, &model) { return block.response(); }
         let active_uid = crate::modules::auth_file::active_client_uid_for(st.edition);
         let message = if st.pool.has_edition(st.edition) {
             let active_uid = active_uid.filter(|_| std::env::var_os("WB_SWITCH_RESERVE_ACTIVE_ACCOUNT").is_some());
@@ -5824,6 +5891,9 @@ async fn chat_completions(
     // 版本名在多处文案里要用（传输失败 / 渠道校验），提前取一次。
     let edition_label = st.edition.label();
     let resp = loop {
+        if let Some(block) = budget_guard::account_blocked(&st.cfg, lease_edition, &uid, &model) {
+            return block.response();
+        }
         let target_url = chat_url(&acc);
         let request_url = match node_bridge.as_ref() {
             Some(bridge) => format!("http://127.0.0.1:{}/v2/chat/completions", bridge.port),
@@ -5920,12 +5990,14 @@ async fn chat_completions(
         let rate_limited_until = st.pool.record_upstream_failure(
             &uid, lease_edition, &model, raw_status, &text, &failure,
         );
+        let model_limit = failure.number() == Some(60004) || rate_limited_until.is_some();
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         if transient.is_none()
+            && !model_limit
             && should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry)
         {
             account_retry += 1;
@@ -5983,7 +6055,11 @@ async fn chat_completions(
         );
         // Failure state was recorded before retry selection. Format the final response here.
         let status = StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let account_name = meta.nickname.clone();
+        let account_name = if meta.nickname.trim().is_empty() {
+            uid.clone()
+        } else {
+            meta.nickname.clone()
+        };
         // edition_label 已在循环外取好，这里不再重复定义。
         // Model limits retain the provider's reset time and leave other models available.
         if let Some(until_ms) = rate_limited_until {
@@ -5996,22 +6072,33 @@ async fn chat_completions(
                 "[反代] 账号「{account_name}」的模型 {model} 频率超限，已停止对该账号使用该模型至 {reset_at} (uid={uid})"
             );
             record_usage(&meta, None, false);
-            return (
+            let mut response = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
                     "error": {
                         "message": format!(
-                            "账号「{account_name}」的模型 {model} 使用频率已超限，已自动停止对该账号使用这个模型，将于 {reset_at} 自动恢复。该账号的其他模型仍可继续使用 —— 换个模型即可，无需重新登录。"
+                            "账号「{account_name}」的模型 {model} 已达上游额度或频率限制，将于 {reset_at} 自动恢复。为避免同一会话跨账号继续，当前绑定会话不会自动换号。请先保存项目日志和交接记录，再等待恢复、改用其他模型或新建会话。"
                         ),
-                        "type": "rate_limited",
+                        "type": "upstream_model_limit",
+                        "code": "model_quota_exhausted",
                         "account": account_name,
                         "model": model,
                         "resetAt": reset_at,
+                        "reset_at_ms": until_ms,
+                        "handoff_required": true,
                         "provider_error": text,
                     }
                 })),
             )
                 .into_response();
+            let seconds = until_ms
+                .saturating_sub(now_ms_i64())
+                .saturating_add(999)
+                / 1000;
+            if let Ok(value) = HeaderValue::from_str(&seconds.max(1).to_string()) {
+                response.headers_mut().insert("Retry-After", value);
+            }
+            return response;
         }
         // 本次实际生效的风控冷却时长，声明在分支外供下面的错误文案复用
         // （递增序列 3h/6h/12h/24h，每次不同）。
@@ -6129,7 +6216,9 @@ async fn chat_completions(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         with_degraded_header(resp, &degraded)
     } else {
-        let resp = match aggregate(Box::pin(resp.bytes_stream()), &model).await {
+        let aggregated = aggregate(Box::pin(resp.bytes_stream()), &model).await;
+        record_aggregate_budget(&meta, &aggregated, budget_guard::record);
+        let resp = match aggregated {
             Ok(json) => {
                 let usage = json.get("usage").cloned();
                 record_usage(&meta, usage.as_ref(), true);
@@ -6281,7 +6370,7 @@ async fn proxy_status(State(st): State<AppState>) -> impl IntoResponse {
 
 /// 本入口自己的用量统计（**只含本版**，不会把另一版的量混进来）。
 async fn usage_stats(State(st): State<AppState>) -> Response {
-    Json(load_usage_for(st.edition)).into_response()
+    Json(load_usage_with_budgets(st.edition)).into_response()
 }
 
 // ---------------------------------------------------------------- 启动

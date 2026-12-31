@@ -43,6 +43,7 @@ import { subscribeWorkbuddyRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
 import { displayName } from "@/lib/account-display";
 import { refreshNotice } from "@/lib/account-access";
+import { unconfirmedRateLimits } from "@/lib/rate-limits";
 import { accountEdition, currentAccountLabel, EDITION_TAB_KEY, isWorkbuddyCurrent, preferredEdition } from "@/lib/current-account";
 import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
@@ -616,6 +617,7 @@ export default function AccountsPage() {
   const editionAccounts = accounts.filter(
     (a) => isInternational(a) === (editionTab === "international"),
   );
+  const unknownRateLimits = unconfirmedRateLimits(status?.rateLimits);
   const creditOrderingReady =
     editionAccounts.length > 0 &&
     editionAccounts.every((account) => Boolean(creditMap[account.id]) && !creditLoadingMap[account.id]);
@@ -899,6 +901,16 @@ export default function AccountsPage() {
               成长中心（派猫猫）仍不可用。会话共享 / 复制作用于国际版自己的会话库；积分、Token 刷新和签到走
               <code className="mx-1 rounded bg-background px-1">www.workbuddy.ai</code>。
             </p>
+          )}
+          {unknownRateLimits.length > 0 && (
+            <Alert className="mb-3">
+              <AlertTitle>{t("发现无法确认账号归属的模型限额记录")}</AlertTitle>
+              <AlertDescription>
+                {t("旧日志或缓存没有明确记录账号 UID 与客户端版本，因此这些记录不会显示在任何账号卡片上。")}
+                {" "}
+                {unknownRateLimits.map((entry) => entry.model).join("、")}
+              </AlertDescription>
+            </Alert>
           )}
         {loading && accounts.length === 0 ? (
           <div role="status" className="flex items-center justify-center gap-2 rounded-xl border bg-card py-16 text-sm text-muted-foreground">

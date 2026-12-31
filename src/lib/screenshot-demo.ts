@@ -360,6 +360,14 @@ function rotateConfig(): AutoRotateConfig {
 }
 
 /** 反代页的演示数据（演示/Pages 构建里也要能完整渲染这一页）。 */
+const DEMO_BUDGET_RULE = {
+  model: "deepseek-v4.1-flash",
+  limit_tokens: 20_000_000,
+  window_hours: 24,
+  warn_percent: 80,
+  pause_percent: 95,
+};
+
 function proxyConfig(): ProxyConfig {
   // 故意不勾「使用全部账号」：分组列表只在按组挑选时才显示。
   // 账号**按版本各取一份** —— 国内版入口只用国内版的号，反之亦然。
@@ -375,6 +383,7 @@ function proxyConfig(): ProxyConfig {
       api_key: "",
       accounts: uidsOf("domestic"),
       extra_models: [],
+      model_budgets: [{ ...DEMO_BUDGET_RULE }],
     },
     international: {
       enabled: true,
@@ -383,6 +392,7 @@ function proxyConfig(): ProxyConfig {
       accounts: uidsOf("international"),
       // 演示「上游列表里没有、但本入口实测可用」的模型怎么声明。
       extra_models: ["deepseek-v4.1-flash"],
+      model_budgets: [{ ...DEMO_BUDGET_RULE }],
     },
   };
 }
@@ -478,7 +488,7 @@ function proxyStatus(): ProxyStatus {
   };
 }
 
-function proxyUsage(): ProxyUsage {
+function proxyUsage(edition: "domestic" | "international"): ProxyUsage {
   const accounts = hydratedAccounts();
   const byAccount: Record<string, UsageBucket> = {};
   const seeds: Array<[number, number, number, number, number]> = [
@@ -506,6 +516,30 @@ function proxyUsage(): ProxyUsage {
     { requests: 0, errors: 0, promptTokens: 0, completionTokens: 0, credit: 0 },
   );
   const now = Date.now();
+  const endpoint = (demoProxyConfig ?? proxyConfig())[edition];
+  const budgetRules = endpoint.model_budgets ?? [];
+  const selectedUids = new Set(endpoint.accounts);
+  const budgetAccounts = accounts.filter(account =>
+    account.group === "proxy" && (account.edition ?? "domestic") === edition &&
+    (selectedUids.size === 0 || selectedUids.has(account.uid ?? account.id)));
+  const budgetEntries = budgetAccounts.flatMap((account, accountIndex) => {
+    const uid = account.uid ?? account.id;
+    const targetPercent = edition === "domestic" && accountIndex === 0 ? 92 : 97;
+    return budgetRules.map(rule => ({
+      uid,
+      model: rule.model,
+      usedTokens: Math.round(rule.limit_tokens * targetPercent / 100),
+      limitTokens: rule.limit_tokens,
+      windowHours: rule.window_hours,
+      warnPercent: rule.warn_percent,
+      pausePercent: rule.pause_percent,
+      percent: targetPercent,
+      warning: targetPercent >= rule.warn_percent,
+      paused: targetPercent >= rule.pause_percent,
+      resumeAt: targetPercent >= rule.pause_percent ? now + 60 * 60 * 1000 : null,
+      missingUsageRequests: 0,
+    }));
+  });
   const recent = accounts.slice(0, 4).map((a, i) => ({
     ts: now - i * 137_000,
     uid: a.uid ?? a.id,
@@ -517,7 +551,21 @@ function proxyUsage(): ProxyUsage {
     completionTokens: [1_208, 2_461, 640, 0][i],
     credit: [12.406, 24.118, 5.902, 0][i],
   }));
-  return { updatedAt: now, total, byAccount, byModel, recent };
+  return {
+    updatedAt: now,
+    total,
+    byAccount,
+    byModel,
+    recent,
+    modelBudgets: {
+      edition,
+      generatedAt: now,
+      trackingSince: now - 24 * 60 * 60 * 1000,
+      error: null,
+      rules: structuredClone(budgetRules),
+      entries: budgetEntries,
+    },
+  };
 }
 
 /**
@@ -849,7 +897,7 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
       };
     }
     case "get_proxy_status": return proxyStatus();
-    case "get_proxy_usage": return proxyUsage();
+    case "get_proxy_usage": return proxyUsage(args?.edition === "international" ? "international" : "domestic");
     case "get_proxy_models": return proxyModels();
     case "scan_proxy_expiry_priority":
     case "get_proxy_expiry_priority_snapshot":

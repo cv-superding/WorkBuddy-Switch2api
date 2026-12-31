@@ -72,7 +72,15 @@ fn build_app_status() -> AppStatus {
         version: update::APP_VERSION.to_string(),
         rate_limits: rate_limit::active_limits()
             .into_iter()
-            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .map(|e| {
+                json!({
+                    "model": e.model,
+                    "resetAt": e.reset_at,
+                    "uid": e.uid,
+                    "edition": e.edition,
+                    "confirmed": e.confirmed,
+                })
+            })
             .collect(),
     }
 }
@@ -832,7 +840,7 @@ pub fn set_account_group(account_id: String, group: String) -> Result<Value, Str
 /// 不传 `edition` 时返回国内版（保持旧调用方可用），前端两个页面各自传自己的档位。
 #[tauri::command]
 pub fn get_proxy_usage(edition: Option<String>) -> Value {
-    proxy::load_usage_for(parse_edition(edition.as_deref()))
+    proxy::load_usage_with_budgets(parse_edition(edition.as_deref()))
 }
 
 /// 清空反代用量统计。不传 `edition` 时**两版都清**。

@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import type { ModelBudgetRule, ModelBudgetSnapshot } from "./model-budgets";
 // 与 Rust 后端命令返回结构对齐的类型定义（对照 server.py 各 API 响应）
 
 /** 本地显示字段偏好：note=备注名称 / phone=手机号 / nickname=昵称。 */
@@ -106,6 +107,12 @@ export interface AppStatus {
 export interface RateLimitEntry {
   model: string;
   resetAt: number;
+  /** 明确产生该提示的账号；旧日志可能没有这个字段。 */
+  uid?: string | null;
+  /** 明确产生该提示的客户端版本；旧日志可能没有这个字段。 */
+  edition?: "domestic" | "international" | string | null;
+  /** 只有 uid 与合法 edition 同时存在时才为 true。 */
+  confirmed?: boolean;
 }
 
 export interface OAuthStartResult {
@@ -251,6 +258,7 @@ export interface ModelRouting {
 }
 
 export interface ProxyEndpoint {
+  model_budgets?: ModelBudgetRule[];
   model_routing?: ModelRouting;
   /** Desktop-only change detector for model imports. */
   importRevision?: string;
@@ -472,6 +480,7 @@ export interface UsageBucket {
 
 /** 反代累计用量：总计 + 按账号 + 按模型 + 最近请求。 */
 export interface ProxyUsage {
+  modelBudgets?: ModelBudgetSnapshot;
   updatedAt?: number;
   total: UsageBucket;
   byAccount: Record<string, UsageBucket>;

@@ -45,6 +45,10 @@ fn pick_usable_account(
         let guard = guard?;
         let uid = guard.uid();
         let edition = guard.edition();
+        if super::budget_guard::paused(cfg, edition, uid, model) {
+            skipped.push((uid.to_string(), edition));
+            continue;
+        }
         if let Some(account) = accounts.iter().find(|account| {
             account.get("uid").and_then(Value::as_str) == Some(uid)
                 && edition_of(account) == edition

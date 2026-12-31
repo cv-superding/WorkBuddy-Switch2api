@@ -7,6 +7,18 @@ import { toast } from "sonner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { AgentImport } from "@/components/agent-import";
 import { ModelCenter } from "@/components/model-center";
+import { ModelBudgetSettings, ModelBudgetUsage } from "@/components/model-budget";
+import { copyToClipboard } from "@/lib/clipboard";
+import {
+  MODEL_BUDGET_HANDOFF_PROMPT,
+  modelBudgetRulesKey,
+  normalizeModelBudgetRules,
+  reconcileModelBudgetAlerts,
+  validateModelBudgetRules,
+  type ModelBudgetAlert,
+  type ModelBudgetAlertLevel,
+  type ModelBudgetAvailability,
+} from "@/lib/model-budgets";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -724,6 +736,8 @@ export default function ApiProxyPage({
   const [clearOpen, setClearOpen] = useState(false);
   const busy = saving || resettingUsage;
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [budgetReminder, setBudgetReminder] = useState<{ edition: typeof edition; alerts: ModelBudgetAlert[] } | null>(null);
+  const budgetAlertLevels = useRef<Map<string, ModelBudgetAlertLevel>>(new Map());
   // 「获取模型ID」：拉一次模型列表，弹窗展示 + 一键复制
   const [models, setModels] = useState<ProxyModels | null>(null);
   /** 当前选中的页签：配置 / 客户端连接 / 用量 */
@@ -754,6 +768,8 @@ export default function ApiProxyPage({
   useEffect(() => {
     lifecycle.current += 1;
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
+    budgetAlertLevels.current = new Map();
+    setBudgetReminder(null);
     setExpiryResult(null); setExpiryScanning(false); setExpiryOpen(false); setExpiryPreview(null);
     setExpiryPreviewLoading(false);
     setLoadErrors({}); setClearOpen(false);
@@ -799,12 +815,17 @@ export default function ApiProxyPage({
       void refreshExpiryPreview();
     };
     tick();
-    const timer = window.setInterval(tick, 15_000);
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
+    const refresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      tick();
+      if (!busyRef.current) void loadUsage();
+    };
+    const timer = window.setInterval(refresh, 15_000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", refresh);
     return () => {
       ++previewEpoch.current;
       if (typeof window !== "undefined") window.clearInterval(timer);
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", refresh);
     };
   }, [refreshExpiryPreview]);
 
@@ -875,12 +896,29 @@ export default function ApiProxyPage({
       if (life === lifecycle.current && run === accountsEpoch.current) { setAccounts(value.accounts); loadError("accounts"); }
     } catch (e) { if (life === lifecycle.current && run === accountsEpoch.current) loadError("accounts", e); }
   }
+  function syncBudgetReminder(value: ProxyUsage) {
+    const snapshot = value.modelBudgets;
+    if (!snapshot || snapshot.edition !== edition || snapshot.error) return;
+    const { active, fresh } = reconcileModelBudgetAlerts(snapshot.entries, budgetAlertLevels.current);
+    budgetAlertLevels.current = active;
+    if (fresh.length) {
+      setBudgetReminder({ edition, alerts: fresh });
+      return;
+    }
+    setBudgetReminder(current => current?.edition === edition && current.alerts.some(item => active.get(item.key) === item.level)
+      ? current : null);
+  }
   async function loadUsage() {
     const run = ++usageEpoch.current, life = lifecycle.current;
     setUsageLoading(true);
+    loadError("usage");
     try {
       const value = await api.getProxyUsage(edition);
-      if (life === lifecycle.current && run === usageEpoch.current) { setUsage(value); loadError("usage"); }
+      if (life === lifecycle.current && run === usageEpoch.current) {
+        setUsage(value);
+        syncBudgetReminder(value);
+        loadError("usage");
+      }
     } catch (e) { if (life === lifecycle.current && run === usageEpoch.current) loadError("usage", e); }
     finally { if (life === lifecycle.current && run === usageEpoch.current) setUsageLoading(false); }
   }
@@ -895,6 +933,9 @@ export default function ApiProxyPage({
         throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
       const { expiry_priority: priority, ...draft } = cfg[edition];
+      const normalizedModelBudgets = normalizeModelBudgetRules(draft.model_budgets ?? []);
+      const budgetError = validateModelBudgetRules(normalizedModelBudgets);
+      if (budgetError) throw new Error(budgetError);
       const routing = draft.model_routing;
       if (routing?.mode === "local" && !routing.ollama && !routing.lmstudio) {
         throw new Error(t("纯本地模式请至少启用一项本机服务"));
@@ -918,6 +959,7 @@ export default function ApiProxyPage({
         accounts: accountMode === "all" ? [] : [...draft.accounts],
         aliases: parseAliases(draft.aliases), extra_models: parseModels(draft.extra_models),
         api_keys: draft.api_keys.map((key) => ({ ...key, models: parseModels(key.models) })),
+        ...(draft.model_budgets !== undefined ? { model_budgets: normalizedModelBudgets } : {}),
       };
       const res = upstreamDirty
         ? await api.saveProxyEditionConfig(edition, snapshot, cfg.upstream_proxy?.trim() || null)
@@ -938,6 +980,9 @@ export default function ApiProxyPage({
         setMsg({ type: "ok", text: t("已保存并生效") });
       }
       await loadStatus();
+      // Re-read the saved rules immediately so the progress panel does not
+      // claim the just-saved configuration is still an unsaved draft.
+      void loadUsage();
     } catch (e) { if (life === lifecycle.current) setMsg({ type: "err", text: api.asError(e) }); }
     finally { busyRef.current = false; setSaving(false); }
   }
@@ -1113,6 +1158,28 @@ export default function ApiProxyPage({
     } catch (e) { if (life === lifecycle.current) setMsg({ type: "err", text: api.asError(e) }); }
     finally { busyRef.current = false; setResettingUsage(false); }
   }
+  async function copyBudgetReminder() {
+    try {
+      await copyToClipboard(t(MODEL_BUDGET_HANDOFF_PROMPT));
+      toast.success(t("交接提醒已复制"));
+    } catch (error) {
+      toast.error(t("复制交接提醒失败"), { description: api.asError(error) });
+    }
+  }
+  const budgetSnapshot = usage?.modelBudgets?.edition === edition ? usage.modelBudgets : null;
+  const budgetAvailability: ModelBudgetAvailability = loadErrors.usage
+    ? "error"
+    : !usage
+      ? "loading"
+      : usage.modelBudgets === undefined
+        ? "unsupported"
+        : budgetSnapshot
+          ? "ready"
+          : "mismatch";
+  const budgetDirty = Boolean(!usageLoading && budgetSnapshot && budgetAvailability === "ready" && !budgetSnapshot.error &&
+    modelBudgetRulesKey(ep?.model_budgets ?? []) !== modelBudgetRulesKey(budgetSnapshot.rules));
+  const currentBudgetReminder = budgetReminder?.edition === edition ? budgetReminder.alerts : null;
+  const budgetPausedAlerts = currentBudgetReminder?.filter(alert => alert.level === "paused").length ?? 0;
 
   return (
     <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
@@ -1134,6 +1201,23 @@ export default function ApiProxyPage({
           </AlertDescription>
         </Alert>
       ) : null)}
+
+      {currentBudgetReminder && currentBudgetReminder.length > 0 && (
+        <Alert role="region" aria-label={t("预算提醒")} variant="warning" className="mb-3">
+          <AlertDescription className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <span role="status" aria-live="polite" className="min-w-0 flex-1 leading-5">
+              {budgetPausedAlerts > 0
+                ? t("有 {count} 个账号模型条目已达到预算暂停条件，请先保存工作并更新项目日志和交接文档。", { count: currentBudgetReminder.length })
+                : t("有 {count} 个账号模型条目已接近预算上限，请及时保存工作并更新项目日志和交接文档。", { count: currentBudgetReminder.length })}
+            </span>
+            <span className="flex shrink-0 flex-wrap gap-2">
+              <Button type="button" size="sm" variant="outline" onClick={() => setTab("usage")}>{t("查看预算")}</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => { void copyBudgetReminder(); }}>{t("复制交接提醒")}</Button>
+              <Button type="button" size="sm" variant="ghost" aria-label={t("关闭预算提醒")} onClick={() => setBudgetReminder(null)}>{t("知道了")}</Button>
+            </span>
+          </AlertDescription>
+        </Alert>
+      )}
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as "settings" | "client" | "usage")} className="gap-4">
         <TabsList>
@@ -1165,6 +1249,8 @@ export default function ApiProxyPage({
                 onChange={model_routing => patchEndpoint({ model_routing })}
                 onBrowse={() => void fetchModels()}
               />
+              <ModelBudgetSettings rules={ep?.model_budgets ?? []} busy={busy}
+                onChange={model_budgets => patchEndpoint({ model_budgets })} />
 
               {/* 出网代理：反代请求上游时走它。留空 = 直连（且不跟随系统环境变量代理）。
                   社区实现（buddy-proxy / workbuddy2api-hub）都做了「固定出口」，
@@ -1483,6 +1569,10 @@ export default function ApiProxyPage({
         </TabsContent>
 
         <TabsContent value="usage">
+          <ModelBudgetUsage snapshot={budgetSnapshot}
+            accountLabel={uid => usageAccountLabel(uid)} loading={usageLoading}
+            availability={budgetAvailability} loadError={loadErrors.usage} dirty={budgetDirty}
+            onRefresh={() => { if (!busyRef.current) void loadUsage(); }} />
       <section aria-labelledby="proxy-usage-title">
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>

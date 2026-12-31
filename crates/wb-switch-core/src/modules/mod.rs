@@ -17,6 +17,7 @@ pub mod export_import;
 pub mod linux_keyring;
 pub mod oauth;
 pub mod node_bridge;
+pub mod model_budget;
 pub mod official;
 pub mod official_usage;
 pub mod process;

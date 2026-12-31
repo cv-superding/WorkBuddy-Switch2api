@@ -23,6 +23,7 @@ import { accountIdentity, displayName } from "@/lib/account-display";
 import { avatarTone } from "@/lib/avatar-tone";
 import { copyToClipboard } from "@/lib/clipboard";
 import { demoModeEnabled } from "@/lib/demo-mode";
+import { rateLimitsForAccount } from "@/lib/rate-limits";
 import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type RateLimitEntry, type TravelStatus } from "@/lib/types";
 
 function formatCredits(value: number): string {
@@ -234,15 +235,17 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-/** 免费额度恢复倒计时文案。 */
+/** 模型限额恢复倒计时文案。 */
 function formatRateLimitReset(resetAt: number): string {
   const ms = resetAt - Date.now();
-  if (ms <= 0) return t("即将恢复免费");
+  if (ms <= 0) return t("即将恢复模型使用");
   const mins = Math.ceil(ms / 60000);
-  if (mins < 60) return t("{p0} 分钟后恢复免费", { p0: String(mins) });
+  if (mins < 60) return t("{p0} 分钟后恢复模型使用", { p0: String(mins) });
   const hours = Math.floor(mins / 60);
   const rest = mins % 60;
-  return rest ? t("{p0} 小时 {p1} 分钟后恢复免费", { p0: String(hours), p1: String(rest) }) : t("{p0} 小时后恢复免费", { p0: String(hours) });
+  return rest
+    ? t("{p0} 小时 {p1} 分钟后恢复模型使用", { p0: String(hours), p1: String(rest) })
+    : t("{p0} 小时后恢复模型使用", { p0: String(hours) });
 }
 
 /** 恢复时刻的本地时分秒。 */
@@ -255,6 +258,7 @@ function formatResetClock(resetAt: number): string {
 export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, rateLimits = [], compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
+  const accountRateLimits = rateLimitsForAccount(rateLimits, account);
 
   // 完整号码只认自填的 phoneNote：官方下发的是脱敏号（151****8951），复制出去没有意义。
   async function copyPhone() {
@@ -331,17 +335,17 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           <TooltipContent side="top">{t("建议优先使用")}</TooltipContent>
         </Tooltip>
       )}
-      {workbuddyActive && rateLimits.length > 0 && (
+      {accountRateLimits.length > 0 && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型免费额度已用完")}>
+            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型限额冷却中")}>
               <Gauge className="size-3.5" />
             </Badge>
           </TooltipTrigger>
           <TooltipContent side="top" className="max-w-72 space-y-1 whitespace-normal">
-            <div className="font-medium">{t("模型免费额度已用完，仍可使用（消耗积分）")}</div>
-            {rateLimits.map((entry) => (
-              <div key={entry.model} className="text-muted-foreground">
+            <div className="font-medium">{t("模型返回限额提示，恢复前可能暂停使用该模型")}</div>
+            {accountRateLimits.map((entry) => (
+              <div key={`${entry.edition}:${entry.uid}:${entry.model}`} className="text-muted-foreground">
                 {entry.model} · {formatRateLimitReset(entry.resetAt)}（{formatResetClock(entry.resetAt)}）
               </div>
             ))}

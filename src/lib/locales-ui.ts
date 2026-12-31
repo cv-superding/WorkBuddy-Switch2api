@@ -6,8 +6,10 @@ import { reportEnglish } from "./locales-report";
 import { desktopPetEnglish } from "./locales-desktop-pet";
 import { diagnosticsEnglish } from "./locales-diagnostics";
 import { overviewEnglish } from "./locales-overview";
+import { modelBudgetEnglish } from "./locales-model-budget";
 
 export const UI_EN: Record<string, string> = {
+  ...modelBudgetEnglish,
   "这个版本更新了什么": "What's new",
   "此版本未提供内置说明，可在发布页查看完整更新记录。": "Read the full changelog on the release page.",
   "发现新版本 v{version}": "Version {version} is available",
@@ -786,6 +788,14 @@ export const UI_EN: Record<string, string> = {
   "{p0} 小时后恢复免费": "Free quota resets in {p0} h",
   "模型免费额度已用完": "Model free quota used up",
   "模型免费额度已用完，仍可使用（消耗积分）": "Model free quota is used up; still available using credits",
+  "即将恢复模型使用": "Model access resumes soon",
+  "{p0} 分钟后恢复模型使用": "Model access resumes in {p0} min",
+  "{p0} 小时 {p1} 分钟后恢复模型使用": "Model access resumes in {p0} h {p1} min",
+  "{p0} 小时后恢复模型使用": "Model access resumes in {p0} h",
+  "模型限额冷却中": "Model limit cooldown",
+  "模型返回限额提示，恢复前可能暂停使用该模型": "The model returned a limit notice and may be unavailable until it resets",
+  "发现无法确认账号归属的模型限额记录": "Found model limit records without confirmed account ownership",
+  "旧日志或缓存没有明确记录账号 UID 与客户端版本，因此这些记录不会显示在任何账号卡片上。": "Legacy logs or cache did not record both the account UID and client edition, so these notices are not assigned to any account card.",
   "正在保存自动旅行设置": "Saving auto-travel settings",
   "正在保存自动签到设置": "Saving auto check-in settings",
   "正在切换 CodeBuddy CLI 当前账号": "Switching the active CodeBuddy CLI account",
