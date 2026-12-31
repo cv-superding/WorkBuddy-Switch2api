@@ -245,6 +245,10 @@ def _self_test() -> None:
 
 
 def main() -> int:
+    # Windows CI may default to cp1252 even when release notes are UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, default=Path("."))
     parser.add_argument("--version", help="Require this release version in every manifest")
