@@ -136,6 +136,7 @@ static SWITCH_RUNNING: Mutex<bool> = Mutex::new(false);
 pub fn router() -> Router {
     Router::new()
         .route("/api/status", get(api_status))
+        .route("/api/free-quota", get(api_free_quota))
         .route("/api/accounts", get(api_accounts))
         .route("/api/codebuddy-cli/status", get(api_codebuddy_cli_status))
         .route(
@@ -246,6 +247,14 @@ fn json_err(e: String, code: StatusCode) -> Response {
 // 状态 / 账号
 // ---------------------------------------------------------------------------
 
+async fn api_free_quota(RawQuery(query): RawQuery) -> Response {
+    let force = query_param(query.as_deref(), "refresh")
+        .or_else(|| query_param(query.as_deref(), "force"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    json_ok(wb_switch_core::modules::rate_limit::free_quota_report(force).await)
+}
+
 async fn api_status() -> Response {
     // 桌面通道（commands.rs）同款：两个版本各读各的鉴权文件；
     // 展示字段口径走 core 的共享实现，别在这条路上重写一遍。
@@ -257,6 +266,7 @@ async fn api_status() -> Response {
         "appPath": auth_file::workbuddy_app_path().to_string_lossy(),
         "version": update::APP_VERSION,
         "rateLimits": wb_switch_core::modules::rate_limit::active_limits()
+            .await
             .into_iter()
             .map(|e| {
                 json!({

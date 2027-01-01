@@ -28,11 +28,12 @@ import { useAccountsStore } from "@/stores/accounts";
 import { watchCompanion } from "@/stores/companion";
 import { WindowsTitleBar } from "@/components/windows-title-bar";
 import { t, useLang } from "@/lib/i18n";
-import { LayoutDashboard, NotebookPen, Stethoscope } from "lucide-react";
+import { Gauge, LayoutDashboard, NotebookPen, Stethoscope } from "lucide-react";
 import { PrivacyButton, PrivacyNotice, PrivateWorkspace, PrivacyProfile } from "@/components/privacy";
 import { usePrivacyMode, isPrivacyMode, privacyShortcut, setPrivacyMode } from "@/stores/privacy";
 import OverviewPage from "@/pages/OverviewPage";
 
+const FreeQuotaPage = lazy(() => import("@/pages/FreeQuotaPage"));
 const ReportPage = lazy(() => import("@/pages/ReportPage"));
 const DiagnosticsPage = lazy(() => import("@/pages/DiagnosticsPage"));
 
@@ -145,6 +146,7 @@ const NAV_GROUPS = [
     items: [
       { path: "/", label: "概览", icon: LayoutDashboard },
       { path: "/accounts", label: "nav.accounts", icon: UsersRound },
+      { path: "/free-quota", label: "免费额度", icon: Gauge },
       { path: "/token-stats", label: "nav.tokenStats", icon: ChartColumn },
       { path: "/credit-stats", label: "nav.creditStats", icon: Sparkles },
       { path: "/report", label: "编程报告", icon: NotebookPen },
@@ -361,6 +363,7 @@ export default function App() {
           <Route element={<Layout privacy={privacy} />}>
             <Route path="/" element={<Home />} />
             <Route path="/accounts" element={<AccountsPage />} />
+            <Route path="/free-quota" element={<FreeQuotaPage />} />
             <Route path="/report" element={<ReportPage />} />
             <Route path="/diagnostics" element={<DiagnosticsPage />} />
             <Route path="/credit-stats" element={<CreditStatsPage />} />

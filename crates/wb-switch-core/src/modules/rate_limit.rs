@@ -1,8 +1,8 @@
-//! 模型限额提示解析。
+//! 模型限额提示解析与归属。
 //!
-//! 从 FinalStop hook 捕获的客户端 429 事件中解析“模型 + 恢复时间”，供账号卡片展示。
-//! 只有事件明确携带账号 UID 和版本时才能归属到账号；旧日志和旧缓存缺少身份字段时
-//! 保留为“未确认”，绝不会按当前登录账号猜测。
+//! 从 FinalStop hook 捕获的 429 事件中解析“模型 + 恢复时间”；缺少身份字段的旧事件
+//! 通过官方 `/v2/chat/rate-limit/progress` 的 `reset_at` 反查归属账号，命中唯一账号时
+//! 才写入 UID 与版本，避免按当前登录账号猜测。
 
 use std::{
     path::{Path, PathBuf},
@@ -12,9 +12,9 @@ use std::{
 
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::config;
+use super::{account, config, credits, edition::Edition, proxy};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -273,16 +273,351 @@ fn active_limits_at(state_file: &Path, events_file: &Path, now: i64) -> Vec<Rate
     state.events
 }
 
-/// 增量扫描 hook-events.jsonl，返回恢复窗口内的提示。
+const PROGRESS_PATH: &str = "/v2/chat/rate-limit/progress";
+const PROBE_TTL: Duration = Duration::from_secs(60);
+const RESET_TOLERANCE_MS: i64 = 5_000;
+
+#[derive(Debug, Clone)]
+struct ProgressQuota {
+    model: String,
+    status: String,
+    percent: Option<i64>,
+    reset_at_ms: i64,
+    shared_models: Vec<String>,
+}
+
+fn account_edition(acc: &Value) -> Option<Edition> {
+    match acc.get("edition").and_then(Value::as_str).map(str::trim) {
+        Some("domestic") => Some(Edition::Domestic),
+        Some("international") => Some(Edition::International),
+        _ => None,
+    }
+}
+
+fn parse_progress_models(response: &Value) -> Vec<ProgressQuota> {
+    let Some(models) = response.pointer("/data/models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .filter_map(|item| {
+            let model = item.get("model")?.as_str()?.trim();
+            let reset_secs = item.get("reset_at")?.as_i64().unwrap_or(0).max(0);
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("normal")
+                .trim()
+                .to_string();
+            let percent = item.get("percent").and_then(Value::as_i64);
+            let shared_models = item
+                .get("shared_models")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (!model.is_empty()).then(|| ProgressQuota {
+                model: model.to_string(),
+                status,
+                percent,
+                reset_at_ms: reset_secs.saturating_mul(1000),
+                shared_models,
+            })
+        })
+        .collect()
+}
+
+// 官方 percent 为已用比例，界面展示剩余比例
+fn remain_percent(quota: &ProgressQuota) -> i64 {
+    if quota.status.eq_ignore_ascii_case("normal") {
+        (100 - quota.percent.unwrap_or(0).clamp(0, 100)).max(0)
+    } else {
+        0
+    }
+}
+
+fn attribute_unconfirmed(
+    events: &[RateLimitEntry],
+    snapshots: &[(String, Edition, Vec<ProgressQuota>)],
+) -> Vec<RateLimitEntry> {
+    events
+        .iter()
+        .map(|entry| {
+            if entry.confirmed {
+                return entry.clone();
+            }
+            let mut matched: Vec<(String, Edition)> = Vec::new();
+            for (uid, edition, quotas) in snapshots {
+                let hit = quotas.iter().any(|quota| {
+                    quota.reset_at_ms > 0
+                        && quota.model.eq_ignore_ascii_case(&entry.model)
+                        && (quota.reset_at_ms - entry.reset_at).abs() <= RESET_TOLERANCE_MS
+                });
+                if hit {
+                    let key = (uid.clone(), *edition);
+                    if !matched.contains(&key) {
+                        matched.push(key);
+                    }
+                }
+            }
+            if matched.len() != 1 {
+                return entry.clone();
+            }
+            let (uid, edition) = matched.remove(0);
+            let mut updated = entry.clone();
+            updated.uid = Some(uid);
+            updated.edition = Some(edition.key().to_string());
+            updated.confirmed = true;
+            updated
+        })
+        .collect()
+}
+
+fn apply_confirmed_ownership(state_file: &Path, resolved: &[RateLimitEntry]) {
+    let _guard = scan_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _file_guard = acquire_scan_file_lock(state_file);
+    let (mut state, _) = load_state(state_file);
+    let mut dirty = false;
+    for item in resolved {
+        if !item.confirmed {
+            continue;
+        }
+        for existing in &mut state.events {
+            if !existing.confirmed
+                && existing.model == item.model
+                && existing.reset_at == item.reset_at
+                && existing.uid.is_none()
+                && existing.edition.is_none()
+            {
+                existing.uid = item.uid.clone();
+                existing.edition = item.edition.clone();
+                existing.confirmed = true;
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        if let Ok(text) = serde_json::to_string_pretty(&state) {
+            let _ = config::atomic_write(state_file, &text);
+        }
+    }
+}
+
+fn probe_gate() -> bool {
+    static LAST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let now = Instant::now();
+    if guard.map_or(true, |last| now.duration_since(last) >= PROBE_TTL) {
+        *guard = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
+async fn fetch_progress_snapshots(
+    models: &[String],
+) -> Vec<(String, Edition, Vec<ProgressQuota>)> {
+    let tasks = account::load_accounts().into_iter().filter_map(|acc| {
+        let edition = account_edition(&acc)?;
+        if acc.get("access_token").and_then(Value::as_str).is_none() {
+            return None;
+        }
+        let uid = acc
+            .get("uid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| acc.get("id").and_then(Value::as_str))
+            .map(str::to_string)?;
+        let body = json!({ "models": models });
+        Some(async move {
+            let url = format!("{}{PROGRESS_PATH}", progress_host(edition));
+            let response = credits::authenticated_post(&acc, &url, body).await;
+            let quotas = parse_progress_models(&response);
+            (!quotas.is_empty()).then_some((uid, edition, quotas))
+        })
+    });
+    futures::future::join_all(tasks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn progress_host(edition: Edition) -> &'static str {
+    match edition {
+        Edition::Domestic => "https://www.workbuddy.cn",
+        Edition::International => "https://www.workbuddy.ai",
+    }
+}
+
+/// 增量扫描 hook-events.jsonl，并通过官方进度接口补全旧事件的账号归属。
 ///
 /// 确认归属的条目按 `uid + edition + model` 独立保留，不会因切换账号而丢失或串号。
-/// 缺少明确身份的旧事件保留为未确认条目，界面不得把它显示在某一个账号上。
-pub fn active_limits() -> Vec<RateLimitEntry> {
+/// 只有官方进度里 `reset_at` 唯一匹配的账号才会被写入，否则仍保持未确认。
+pub async fn active_limits() -> Vec<RateLimitEntry> {
+    let state_file = state_path();
+    let events = active_limits_at(
+        &state_file,
+        &events_path(),
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let mut models: Vec<String> = events
+        .iter()
+        .filter(|entry| !entry.confirmed)
+        .map(|entry| entry.model.clone())
+        .collect();
+    if models.is_empty() || !probe_gate() {
+        return events;
+    }
+    models.sort();
+    models.dedup();
+    let snapshots = fetch_progress_snapshots(&models).await;
+    let resolved = attribute_unconfirmed(&events, &snapshots);
+    apply_confirmed_ownership(&state_file, &resolved);
     active_limits_at(
-        &state_path(),
+        &state_file,
         &events_path(),
         chrono::Utc::now().timestamp_millis(),
     )
+}
+
+const PROGRESS_BATCH_SIZE: usize = 20;
+
+fn quota_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 免费模型候选：优先取目录里标记为免费的模型，兜底并入历史限额模型。
+/// 官方进度接口会忽略该账号没有额度的模型，所以候选宽一点也不会污染结果。
+async fn free_model_candidates() -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    if let Ok(catalog) = proxy::fetch_models(None).await {
+        for edition in catalog["editions"].as_array().into_iter().flatten() {
+            if let Some(meta) = edition["modelsMeta"].as_object() {
+                for (id, item) in meta {
+                    if item["free"].as_bool() == Some(true) {
+                        models.push(id.clone());
+                    }
+                }
+            }
+        }
+        if models.is_empty() {
+            for id in catalog["models"].as_array().into_iter().flatten() {
+                if let Some(id) = id.as_str() {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+    let (state, _) = load_state(&state_path());
+    for entry in &state.events {
+        models.push(entry.model.clone());
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// 官方免费额度快照：逐账号查 `/v2/chat/rate-limit/progress`，不估算。
+/// 结果缓存 60 秒，`force = true` 用于页面手动刷新。
+pub async fn free_quota_report(force: bool) -> Value {
+    if !force {
+        let guard = quota_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < PROBE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let models = free_model_candidates().await;
+    let batches: Vec<Vec<String>> = models
+        .chunks(PROGRESS_BATCH_SIZE)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    let accounts = account::load_accounts();
+    let tasks = accounts.into_iter().filter_map(|acc| {
+        let edition = account_edition(&acc)?;
+        let uid = acc
+            .get("uid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| acc.get("id").and_then(Value::as_str))
+            .map(str::to_string)?;
+        let name = account::account_display_name(&acc);
+        let note = acc
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let url = format!("{}{PROGRESS_PATH}", progress_host(edition));
+        let batches = batches.clone();
+        let acc = acc.clone();
+        Some(async move {
+            let mut quotas: Vec<ProgressQuota> = Vec::new();
+            let calls = batches.iter().map(|batch| {
+                let body = json!({ "models": batch });
+                credits::authenticated_post(&acc, &url, body)
+            });
+            for response in futures::future::join_all(calls).await {
+                quotas.extend(parse_progress_models(&response));
+            }
+            quotas.sort_by(|a, b| a.model.cmp(&b.model));
+            let visible: Vec<Value> = quotas
+                .into_iter()
+                .filter(|q| {
+                    q.reset_at_ms > 0
+                        || q.percent.unwrap_or(0) > 0
+                        || !q.status.eq_ignore_ascii_case("normal")
+                })
+                .map(|q| {
+                    json!({
+                        "model": q.model,
+                        "status": q.status,
+                        "percent": remain_percent(&q),
+                        "resetAt": q.reset_at_ms,
+                        "sharedModels": q.shared_models,
+                    })
+                })
+                .collect();
+            json!({
+                "uid": uid,
+                "edition": edition.key(),
+                "name": name,
+                "note": note,
+                "quotas": visible,
+            })
+        })
+    });
+    let mut list: Vec<Value> = futures::future::join_all(tasks)
+        .await
+        .into_iter()
+        .filter(|acc| !acc["quotas"].as_array().map_or(false, Vec::is_empty))
+        .collect();
+    list.sort_by(|a, b| {
+        a["edition"]
+            .as_str()
+            .cmp(&b["edition"].as_str())
+            .then_with(|| a["uid"].as_str().cmp(&b["uid"].as_str()))
+    });
+    let report = json!({
+        "updatedAt": chrono::Utc::now().timestamp_millis(),
+        "accounts": list,
+    });
+    if !models.is_empty() {
+        let mut guard = quota_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), report.clone()));
+    }
+    report
 }
 
 #[cfg(test)]
@@ -505,5 +840,139 @@ mod tests {
         let cached: State =
             serde_json::from_str(&fs::read_to_string(temp.state()).unwrap()).unwrap();
         assert_eq!(cached.events.len(), 12);
+    }
+
+    #[test]
+    fn parses_official_progress_response() {
+        let response = json!({
+            "code": 0,
+            "data": {"models": [
+                {"model": "deepseek-v4.1-flash", "status": "pending_auth", "percent": 100, "reset_at": 1798851667},
+                {"model": "hy4.1-flash", "status": "normal", "percent": 6, "reset_at": 1798851763},
+                {"model": "no-reset", "status": "normal", "percent": 10, "reset_at": 0}
+            ]}
+        });
+        let quotas = parse_progress_models(&response);
+        assert_eq!(quotas.len(), 3);
+        assert_eq!(quotas[0].model, "deepseek-v4.1-flash");
+        assert_eq!(quotas[0].reset_at_ms, 1_798_851_667_000);
+        assert_eq!(quotas[2].reset_at_ms, 0);
+    }
+
+    #[test]
+    fn converts_used_percent_to_remaining() {
+        let normal = ProgressQuota {
+            model: "hy4.1-flash".to_string(),
+            status: "normal".to_string(),
+            percent: Some(64),
+            reset_at_ms: 1_798_851_763_000,
+            shared_models: Vec::new(),
+        };
+        assert_eq!(remain_percent(&normal), 36);
+        let exhausted = ProgressQuota {
+            status: "pending_auth".to_string(),
+            percent: Some(100),
+            ..normal.clone()
+        };
+        assert_eq!(remain_percent(&exhausted), 0);
+        let empty = ProgressQuota {
+            percent: None,
+            ..normal
+        };
+        assert_eq!(remain_percent(&empty), 100);
+    }
+
+    #[test]
+    fn parse_progress_models_keeps_status_percent_and_shared_models() {
+        let response = json!({
+            "code": 0,
+            "data": { "models": [
+                { "model": "hy4.1-flash", "status": "normal", "percent": 6, "reset_at": 1798851763 },
+                { "model": "deepseek-v4.1-flash", "status": "pending_auth", "percent": 100, "reset_at": 1798851667, "shared_models": ["deepseek-v4.1-flash-free"] },
+                { "model": "glm-5.3-flash", "status": "normal", "percent": 0, "reset_at": 0 }
+            ] }
+        });
+        let parsed = parse_progress_models(&response);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].status, "normal");
+        assert_eq!(parsed[0].percent, Some(6));
+        assert_eq!(parsed[0].reset_at_ms, 1_798_851_763_000);
+        assert_eq!(parsed[1].status, "pending_auth");
+        assert_eq!(parsed[1].shared_models, vec!["deepseek-v4.1-flash-free"]);
+        assert_eq!(parsed[2].reset_at_ms, 0);
+    }
+
+    #[test]
+    fn attributes_unconfirmed_entry_only_to_unique_reset_match() {
+        let entry = RateLimitEntry {
+            model: "deepseek-v4.1-flash".to_string(),
+            reset_at: 1_798_851_667_000,
+            uid: None,
+            edition: None,
+            confirmed: false,
+        };
+        let first = (
+            "u1".to_string(),
+            Edition::Domestic,
+            vec![ProgressQuota {
+                model: "deepseek-v4.1-flash".to_string(),
+                status: "pending_auth".to_string(),
+                percent: Some(100),
+                reset_at_ms: 1_798_851_667_000,
+                shared_models: Vec::new(),
+            }],
+        );
+        let resolved = attribute_unconfirmed(&[entry.clone()], &[first.clone()]);
+        assert!(resolved[0].confirmed);
+        assert_eq!(resolved[0].uid.as_deref(), Some("u1"));
+        assert_eq!(resolved[0].edition.as_deref(), Some("domestic"));
+
+        let second = (
+            "u2".to_string(),
+            Edition::Domestic,
+            vec![ProgressQuota {
+                model: "deepseek-v4.1-flash".to_string(),
+                status: "normal".to_string(),
+                percent: Some(6),
+                reset_at_ms: 1_798_851_667_000 + 1000,
+                shared_models: Vec::new(),
+            }],
+        );
+        let ambiguous = attribute_unconfirmed(&[entry.clone()], &[first, second]);
+        assert!(!ambiguous[0].confirmed);
+        assert_eq!(ambiguous[0].uid, None);
+    }
+
+    #[test]
+    fn probe_gate_allows_first_probe_and_throttles_followups() {
+        assert!(probe_gate());
+        assert!(!probe_gate());
+    }
+
+    #[test]
+    fn persist_confirmed_ownership_to_state() {
+        let temp = TempDir::new("ownership");
+        let legacy = serde_json::json!({
+            "offset": 0,
+            "events": [{
+                "model": "deepseek-v4.1-flash",
+                "resetAt": 1_798_851_667_000_i64,
+                "confirmed": false
+            }]
+        });
+        fs::write(temp.state(), serde_json::to_string(&legacy).unwrap()).unwrap();
+        let resolved = vec![RateLimitEntry {
+            model: "deepseek-v4.1-flash".to_string(),
+            reset_at: 1_798_851_667_000,
+            uid: Some("u1".to_string()),
+            edition: Some("domestic".to_string()),
+            confirmed: true,
+        }];
+        apply_confirmed_ownership(&temp.state(), &resolved);
+        let cached: State =
+            serde_json::from_str(&fs::read_to_string(temp.state()).unwrap()).unwrap();
+        assert_eq!(cached.events.len(), 1);
+        assert!(cached.events[0].confirmed);
+        assert_eq!(cached.events[0].uid.as_deref(), Some("u1"));
     }
 }
