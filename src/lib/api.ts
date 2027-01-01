@@ -38,6 +38,7 @@ import type {
   TravelStatus,
   UpdateInfo,
   EditionStatus,
+  FreeQuotaReport,
   TransferScan,
   TransferExportOptions,
   TransferExportResult,
@@ -175,6 +176,7 @@ type Route = { method: "GET" | "POST"; path: string };
 /** Tauri command → HTTP 路由映射（webui 模式）。 */
 const ROUTES: Record<string, Route> = {
   get_status: { method: "GET", path: "/api/status" },
+  get_free_quota: { method: "GET", path: "/api/free-quota" },
   get_accounts: { method: "GET", path: "/api/accounts" },
   get_codebuddy_cli_status: { method: "GET", path: "/api/codebuddy-cli/status" },
   install_codebuddy_cli_helper: { method: "POST", path: "/api/codebuddy-cli/install-helper" },
@@ -330,6 +332,7 @@ const CACHEABLE_READS = new Set([
 const LIVE_READS = new Set([
   "update_guard_status", // 安装目录和启动配置随客户端更新变化，刷新必须重新扫描。
   "get_status",
+  "get_free_quota",
   "get_proxy_status",
   "get_editions",
   "get_checkin_status",
@@ -437,6 +440,10 @@ export function uiReady(): void {
 
 export function getStatus(): Promise<AppStatus> {
   return call("get_status");
+}
+
+export function getFreeQuota(force = false): Promise<FreeQuotaReport> {
+  return call("get_free_quota", { force });
 }
 
 export function getAccounts(fresh = false): Promise<{ accounts: AccountMeta[] }> {

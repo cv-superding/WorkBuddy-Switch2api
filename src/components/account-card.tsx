@@ -4,6 +4,7 @@ import { accountAccessNotice } from "@/lib/account-access";
 import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Gauge, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -256,6 +257,7 @@ function formatResetClock(resetAt: number): string {
 }
 
 export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, rateLimits = [], compact = false }: Props) {
+  const navigate = useNavigate();
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
   const accountRateLimits = rateLimitsForAccount(rateLimits, account);
@@ -352,6 +354,17 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           </TooltipContent>
         </Tooltip>
       )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button type="button" onClick={() => navigate(`/free-quota?uid=${encodeURIComponent(account.uid ?? "")}`)}
+            className={cn(chipClass, "inline-flex items-center gap-1 px-1.5 hover:text-foreground")}
+            aria-label={t("查看免费额度")}>
+            <Gauge className="size-3.5" />
+            <span>{t("额度")}</span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{t("查看该账号的官方免费额度")}</TooltipContent>
+      </Tooltip>
     </>
   );
 

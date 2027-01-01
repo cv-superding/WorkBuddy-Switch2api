@@ -53,9 +53,21 @@ pub async fn get_status() -> Result<AppStatus, String> {
     // Windows 的运行状态检测会启动 tasklist 子进程。同步 command 默认在
     // Tauri 主线程执行，标题栏拖拽期间一旦焦点事件触发状态刷新，就会阻塞
     // 原生窗口消息循环。放入 blocking 线程，保持窗口移动与 IPC 查询解耦。
-    tauri::async_runtime::spawn_blocking(build_app_status)
+    let mut status = tauri::async_runtime::spawn_blocking(build_app_status)
         .await
-        .map_err(|error| format!("查询应用状态失败: {error}"))
+        .map_err(|error| format!("查询应用状态失败: {error}"))?;
+    status.rate_limits = rate_limit::active_limits()
+        .await
+        .into_iter()
+        .filter_map(|entry| serde_json::to_value(entry).ok())
+        .collect();
+    Ok(status)
+}
+
+/// GET /api/free-quota —— 官方免费额度快照（逐账号实时查询）。
+#[tauri::command]
+pub async fn get_free_quota(force: bool) -> Result<Value, String> {
+    Ok(rate_limit::free_quota_report(force).await)
 }
 
 fn build_app_status() -> AppStatus {
@@ -70,18 +82,7 @@ fn build_app_status() -> AppStatus {
             .to_string_lossy()
             .to_string(),
         version: update::APP_VERSION.to_string(),
-        rate_limits: rate_limit::active_limits()
-            .into_iter()
-            .map(|e| {
-                json!({
-                    "model": e.model,
-                    "resetAt": e.reset_at,
-                    "uid": e.uid,
-                    "edition": e.edition,
-                    "confirmed": e.confirmed,
-                })
-            })
-            .collect(),
+        rate_limits: Vec::new(),
     }
 }
 

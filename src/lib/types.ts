@@ -115,6 +115,27 @@ export interface RateLimitEntry {
   confirmed?: boolean;
 }
 
+export interface FreeQuotaItem {
+  model: string;
+  status: "normal" | "exhausted" | "pending_auth" | "authorized" | string;
+  percent: number | null;
+  resetAt: number;
+  sharedModels?: string[];
+}
+
+export interface FreeQuotaAccount {
+  uid: string;
+  edition: "domestic" | "international" | string;
+  name: string;
+  note: string;
+  quotas: FreeQuotaItem[];
+}
+
+export interface FreeQuotaReport {
+  updatedAt: number;
+  accounts: FreeQuotaAccount[];
+}
+
 export interface OAuthStartResult {
   loginId: string;
   verificationUri: string;
