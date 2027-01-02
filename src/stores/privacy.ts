@@ -44,8 +44,11 @@ export function setPrivacyMode(enabled: boolean, hideBalance = true): boolean {
 }
 
 export function isPrivacyMode() { return mode !== "off"; }
-export function usePrivacyMode() { return useSyncExternalStore(subscribe, isPrivacyMode); }
-export function useHiddenBalance() { return useSyncExternalStore(subscribe, () => mode === "hidden"); }
+export function usePrivacyMode() { return useSyncExternalStore(subscribe, isPrivacyMode, isPrivacyMode); }
+export function useHiddenBalance() {
+  const snapshot = () => mode === "hidden";
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
 
 export function privacyShortcut(event: KeyboardEvent) {
   return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey &&

@@ -8,14 +8,18 @@ const POSITION = "wb-switch:desktop-pet:position";
 export const PET_SIZES = [128, 176, 224];
 export const REST_MINUTES = [0, 25, 45, 60];
 
-type Preferences = { enabled: boolean; pinned: boolean; size: number; opacity: number; rest: number };
-const defaults: Preferences = { enabled: false, pinned: true, size: 176, opacity: 100, rest: 0 };
+type Preferences = { enabled: boolean; pinned: boolean; size: number; opacity: number; rest: number; panel: boolean; sleeping: boolean; idleMotion: boolean; reducedMotion: boolean };
+const defaults: Preferences = { enabled: false, pinned: true, size: 176, opacity: 100, rest: 0, panel: true, sleeping: false, idleMotion: true, reducedMotion: false };
 
 function readPreferences(): Preferences {
   try {
     const pref = JSON.parse(localStorage.getItem(PET_PREFS) || "null");
     return {
       enabled: pref.enabled === true, pinned: pref.pinned !== false,
+      panel: pref.panel !== false,
+      sleeping: pref.sleeping === true,
+      idleMotion: pref.idleMotion !== false,
+      reducedMotion: pref.reducedMotion === true,
       size: PET_SIZES.includes(pref.size) ? pref.size : defaults.size,
       opacity: Number.isInteger(pref.opacity) ? Math.min(100, Math.max(40, pref.opacity)) : 100,
       rest: REST_MINUTES.includes(pref.rest) ? pref.rest : 0,
@@ -84,7 +88,7 @@ export function watchDesktopPet(store: GateStore) {
       if (reset) {
         try { localStorage.removeItem(POSITION); } catch { /* Position can still be reset. */ }
       }
-      const options = show ? { pinned: prefs.pinned, size: prefs.size, position: position(), reset } : null;
+      const options = show ? { pinned: prefs.pinned, size: prefs.size, panel: prefs.panel, position: position(), reset } : null;
       try {
         await invoke("sync_desktop_pet", { options });
         useDesktopPet.setState({ failed: false });
@@ -101,7 +105,7 @@ export function watchDesktopPet(store: GateStore) {
   // Cover changes between module initialization and mounting the main window.
   useDesktopPet.setState({ prefs: readPreferences() });
   const unsubscribePrefs = useDesktopPet.subscribe(({ prefs }, { prefs: old }) => {
-    if (old.enabled !== prefs.enabled || old.size !== prefs.size || old.pinned !== prefs.pinned) sync();
+    if (old.enabled !== prefs.enabled || old.size !== prefs.size || old.pinned !== prefs.pinned || old.panel !== prefs.panel) sync();
   });
   const closed = listen("desktop-pet-closed", () => {
     if (!stopped) updatePet({ enabled: false });

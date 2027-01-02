@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeftRight, ChartColumn, ChevronLeft, ChevronRight, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UsersRound, X } from "lucide-react";
+import { ArrowLeftRight, Cat, ChartColumn, ChevronLeft, ChevronRight, CircleAlert, Globe, HardDrive, Loader2, Menu, Network, RotateCcw, Settings, ShieldCheck, Sparkles, UserRound, UsersRound, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { accountEdition, currentAccountLabel, preferredEdition } from "@/lib/current-account";
@@ -8,15 +8,17 @@ import { defaultProfile, profileName, readProfile } from "@/lib/sidebar-profile"
 import * as api from "@/lib/api";
 import AccountsPage from "@/pages/AccountsPage";
 import ApiProxyPage from "@/pages/ApiProxyPage";
+import FreeTokensPage from "@/pages/FreeTokensPage";
 import TransferPage from "@/pages/TransferPage";
 import CacheMovePage from "@/pages/CacheMovePage";
 import UpdateGuardPage from "@/pages/UpdateGuardPage";
 import SettingsPage from "@/pages/SettingsPage";
+import CompanionPage from "@/pages/CompanionPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { ProfileAvatar, ProfileEditor } from "@/components/sidebar-profile";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { PageErrorBoundary } from "@/components/error-boundary";
-import { ApplicationUpdateHost, UpdateStatus } from "@/components/update-center";
+import { ApplicationUpdateHost } from "@/components/update-center";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
@@ -29,7 +31,7 @@ import { watchCompanion } from "@/stores/companion";
 import { WindowsTitleBar } from "@/components/windows-title-bar";
 import { t, useLang } from "@/lib/i18n";
 import { LayoutDashboard, NotebookPen, Stethoscope } from "lucide-react";
-import { PrivacyButton, PrivacyNotice, PrivateWorkspace, PrivacyProfile } from "@/components/privacy";
+import { PrivacyButton, PrivacyNotice, PrivacyWorkspaceBoundary } from "@/components/privacy";
 import { usePrivacyMode, isPrivacyMode, privacyShortcut, setPrivacyMode } from "@/stores/privacy";
 import OverviewPage from "@/pages/OverviewPage";
 
@@ -86,7 +88,7 @@ function RouteLoading() {
   );
 }
 
-function UpdateCenter({ running, collapsed = false }: { running: boolean | undefined; collapsed?: boolean }) {
+function UpdateCenter({ running, collapsed = false, privacy = false }: { running: boolean | undefined; collapsed?: boolean; privacy?: boolean }) {
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const preferred = preferredEdition();
@@ -99,7 +101,8 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
   const accountPath = displayedEdition === preferred ? "/accounts" : "/accounts?tab=" + displayedEdition;
   const [profile, setProfile] = useState(() => demoModeEnabled ? defaultProfile : readProfile());
   const [editing, setEditing] = useState(false);
-  const currentLabel = profileName(profile, account);
+  const currentLabel = privacy ? t("匿名用户") : profileName(profile, account);
+  useEffect(() => { if (privacy) setEditing(false); }, [privacy]);
   return (
     <>
       <section
@@ -109,11 +112,11 @@ function UpdateCenter({ running, collapsed = false }: { running: boolean | undef
         )}
         title={`${currentLabel} · v${version || "?"}`}
       >
-        <Dialog open={editing} onOpenChange={setEditing}>
+        <Dialog open={editing && !privacy} onOpenChange={setEditing}>
           <DialogTrigger asChild>
             <button type="button" className="ui-press relative grid size-10 shrink-0 place-items-center rounded-full hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring"
-              aria-label={t("编辑头像和名字")} title={t("编辑头像和名字")}>
-              <ProfileAvatar avatar={profile.avatar} photo={profile.photo} name={currentLabel} />
+              disabled={privacy} aria-label={t(privacy ? "匿名用户" : "编辑头像和名字")} title={t(privacy ? "匿名用户" : "编辑头像和名字")}>
+              {privacy ? <span className="grid size-9 place-items-center rounded-full bg-secondary text-muted-foreground"><UserRound className="size-4" aria-hidden /></span> : <ProfileAvatar avatar={profile.avatar} photo={profile.photo} name={currentLabel} />}
               <StatusDot on={Boolean(running)} className="absolute right-1 bottom-1 size-2 ring-2 ring-sidebar" />
             </button>
           </DialogTrigger>
@@ -148,6 +151,7 @@ const NAV_GROUPS = [
       { path: "/token-stats", label: "nav.tokenStats", icon: ChartColumn },
       { path: "/credit-stats", label: "nav.creditStats", icon: Sparkles },
       { path: "/report", label: "编程报告", icon: NotebookPen },
+      { path: "/companion", label: "彗星喵", icon: Cat },
     ],
   },
   {
@@ -155,6 +159,7 @@ const NAV_GROUPS = [
     items: [
       { path: "/api-proxy/domestic", label: "nav.proxyDomestic", icon: Network },
       { path: "/api-proxy/international", label: "nav.proxyInternational", icon: Globe },
+        { path: "/free-tokens", label: "无限 Token", icon: Sparkles },
     ],
   },
   {
@@ -172,7 +177,7 @@ const NAV_GROUPS = [
 function navigationMode() {
   if (typeof window === "undefined" || !window.matchMedia) return "wide";
   if (!window.matchMedia("(min-width: 40rem)").matches) return "mobile";
-  return window.matchMedia("(min-width: 900px)").matches ? "wide" : "compact";
+  return window.matchMedia("(min-width: 768px)").matches ? "wide" : "compact";
 }
 
 function Layout({ privacy = false }: { privacy?: boolean } = {}) {
@@ -180,13 +185,8 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
   const { pathname } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
   const [mode, setMode] = useState(navigationMode);
-  const [wideCollapsed, setWideCollapsed] = useState(() => {
-    try {
-      return localStorage.getItem("wb-switch.sidebar-collapsed") === "1";
-    } catch {
-      return false;
-    }
-  });
+  // Each new window starts expanded; a manual collapse lasts for this session.
+  const [wideCollapsed, setWideCollapsed] = useState(false);
   const compactOpen = mode === "compact" && menuOpen;
   const sidebarCollapsed = mode === "wide" ? wideCollapsed : !menuOpen;
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -213,16 +213,9 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
   function toggleSidebar() {
     if (mode !== "wide") return setMenuOpen(open => !open);
     setWideCollapsed(!wideCollapsed);
-    try {
-      localStorage.setItem("wb-switch.sidebar-collapsed", wideCollapsed ? "0" : "1");
-    } catch {
-      // The sidebar also works when storage is unavailable.
-    }
   }
 
   const page = NAV_GROUPS.flatMap((group) => group.items).find((item) => item.path === pathname);
-  // ReportPage clears identity and repaints before display. Keep its filters and layout mounted.
-  const privateWorkspace = privacy && pathname !== "/report";
   useLang(); // 语言切换时整棵树重渲染
   useEffect(() => {
     void useAccountsStore.getState().refreshStatus();
@@ -235,7 +228,7 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
   useEffect(watchCompanion, []);
 
   return (
-    <div className="relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">
+    <div className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background sm:flex-row">
       {hasUnifiedTitleBar && <div data-tauri-drag-region className="fixed inset-x-0 top-0 z-50 h-8" aria-hidden />}
       {compactOpen && <>
         <div className="w-16 shrink-0" aria-hidden />
@@ -243,14 +236,14 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
       </>}
       <aside
         className={cn(
-          "flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-5 short-window:pb-2",
-          mode === "compact" ? (compactOpen ? "absolute inset-y-0 left-0 z-30 w-[214px] shadow-lg" : "w-16 px-2")
-            : wideCollapsed ? "min-[900px]:w-16 min-[900px]:px-2" : "min-[900px]:w-[192px] min-[1100px]:w-[214px]",
+          "app-sidebar flex max-h-[85dvh] shrink-0 flex-col border-sidebar-border bg-sidebar px-3 text-sidebar-foreground max-sm:border-b sm:max-h-none sm:border-r sm:pb-4 short-window:pb-2",
+          mode === "compact" ? (compactOpen ? "absolute inset-y-0 left-0 z-30 w-56 shadow-lg" : "w-16 px-2")
+            : wideCollapsed ? "min-[768px]:w-16 min-[768px]:px-2" : "min-[768px]:w-52 min-[1100px]:w-56",
           hasUnifiedTitleBar ? "pt-11" : "sm:pt-5 short-window:pt-2",
         )}
       >
         <div className={cn(
-          "flex items-center gap-2.5 px-1 max-sm:py-2 sm:mb-6 short-window:mb-2",
+          "flex items-center gap-2 px-1 max-sm:py-2 sm:mb-7 short-window:mb-3",
           sidebarCollapsed && "sm:justify-center",
         )}>
           <Button
@@ -265,15 +258,15 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
             title={t(sidebarCollapsed ? "app.expandSidebar" : "app.collapseSidebar")}
             onClick={toggleSidebar}
           >
-            <AppIconMark size={38} />
+            <AppIconMark size={34} />
             <span className="absolute -bottom-0.5 -right-0.5 hidden size-4 items-center justify-center rounded-full border border-sidebar bg-sidebar-accent text-sidebar-primary sm:flex" aria-hidden>
               {sidebarCollapsed ? <ChevronRight className="size-3" /> : <ChevronLeft className="size-3" />}
             </span>
           </Button>
           <div className={cn("min-w-0", sidebarCollapsed && "sm:hidden")} title={t("app.brand")}>
-            <div className="font-display text-[17px] leading-5 font-bold tracking-tight">WorkBuddy</div>
+            <div className="font-display truncate text-[16px] leading-5 font-bold tracking-tight">WorkBuddy</div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-display text-[13px] font-medium text-muted-foreground">Switch2api</span>
+              <span className="text-[11px] font-medium tracking-wide text-muted-foreground">Switch2api</span>
               {demoModeEnabled && (
                 <Badge variant="secondary" className="rounded-sm border-0 bg-sidebar-accent px-1 py-0 text-[10px] text-sidebar-primary">
                   {t("app.demoMode")}
@@ -290,10 +283,10 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
           onClick={event => {
             if (menuOpen && (event.target as Element).closest("a,[data-sidebar-link]")) setMenuOpen(false);
           }}>
-          <nav className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain max-sm:gap-2 sm:max-[900px]:gap-3 short-window:gap-1.5" aria-label={t("app.mainNav")}>
+          <nav className="sidebar-scroll flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain max-sm:gap-2 short-window:gap-2" aria-label={t("app.mainNav")}>
             {NAV_GROUPS.map(({ title, items }) => (
-              <div key={title ?? "settings"} className={cn("shrink-0 space-y-1 short-window:space-y-0.5", !title && "sticky bottom-0 mt-auto bg-sidebar")}>
-                {title && !sidebarCollapsed && <div className="mb-2 px-3 text-xs font-medium text-muted-foreground max-sm:hidden short-window:hidden">{t(title)}</div>}
+              <div key={title ?? "settings"} className="shrink-0 space-y-1 short-window:space-y-0.5">
+                {title && !sidebarCollapsed && <div className="mb-2 px-3 text-[10px] font-semibold tracking-wider text-muted-foreground/80 max-sm:hidden short-window:hidden">{t(title)}</div>}
                 {items.map(({ path, label, icon: Icon }) => (
                   <Tooltip key={path}>
                     <TooltipTrigger asChild>
@@ -301,7 +294,7 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
                         to={path}
                         end
                         className={cn(
-                          "flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm text-sidebar-foreground/80 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary short-window:min-h-8 short-window:py-1.5",
+                          "sidebar-link flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-[13px] font-medium text-sidebar-foreground/75 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring/60 focus-visible:ring-inset aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-primary short-window:min-h-8 short-window:py-1.5",
                           sidebarCollapsed && "sm:justify-center sm:px-2",
                         )}
                       >
@@ -315,19 +308,18 @@ function Layout({ privacy = false }: { privacy?: boolean } = {}) {
               </div>
             ))}
           </nav>
-          {(!api.isWebui() || demoModeEnabled) && <UpdateStatus collapsed={sidebarCollapsed} />}
-          {(!api.isWebui() || demoModeEnabled) && (privacy ? <PrivacyProfile collapsed={sidebarCollapsed} /> : <UpdateCenter running={running} collapsed={sidebarCollapsed} />)}
+          {(!api.isWebui() || demoModeEnabled) && <UpdateCenter running={running} collapsed={sidebarCollapsed} privacy={privacy} />}
         </div>
       </aside>
       {(!api.isWebui() || demoModeEnabled) && <ApplicationUpdateHost />}
-      <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", hasUnifiedTitleBar && "pt-8")}>
+      <div className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", hasUnifiedTitleBar && "pt-8")}>
         {windows && <WindowsTitleBar />}
         {privacy && <PrivacyNotice />}
-        <main inert={compactOpen} className="isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
-          <PageErrorBoundary key={privateWorkspace ? "private:" + pathname : pathname} label={page && t(page.label)} privacy={privacy}>
-            <Suspense fallback={<RouteLoading />}>
-              {privateWorkspace ? <PrivateWorkspace path={pathname} /> : <Outlet />}
-            </Suspense>
+        <main inert={compactOpen} className="app-main isolate min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+          <PageErrorBoundary key={pathname} label={page && t(page.label)} privacy={privacy}>
+            <PrivacyWorkspaceBoundary path={pathname}>
+              <Suspense fallback={<RouteLoading />}><Outlet /></Suspense>
+            </PrivacyWorkspaceBoundary>
           </PageErrorBoundary>
         </main>
       </div>
@@ -369,10 +361,12 @@ export default function App() {
             <Route path="/api-proxy" element={<Navigate to="/api-proxy/domestic" replace />} />
             <Route path="/api-proxy/domestic" element={<ApiProxyPage edition="domestic" />} />
             <Route path="/api-proxy/international" element={<ApiProxyPage edition="international" />} />
+            <Route path="/free-tokens" element={<FreeTokensPage />} />
             <Route path="/transfer" element={<TransferPage />} />
             <Route path="/cache-move" element={<CacheMovePage />} />
             <Route path="/update-guard" element={<UpdateGuardPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/companion" element={<CompanionPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

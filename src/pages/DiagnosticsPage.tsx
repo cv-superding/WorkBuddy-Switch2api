@@ -74,7 +74,7 @@ function ReportPreview({ checks }: { checks: Checks }) {
     }
   }
   return (
-    <Dialog onOpenChange={() => { revision.current++; setFeedback(undefined); }}>
+    <Dialog privacySafe onOpenChange={() => { revision.current++; setFeedback(undefined); }}>
       <DialogTrigger asChild>
         <Button variant="outline"><FileText aria-hidden />{t("预览报告")}</Button>
       </DialogTrigger>

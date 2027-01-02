@@ -7,8 +7,10 @@ import { desktopPetEnglish } from "./locales-desktop-pet";
 import { diagnosticsEnglish } from "./locales-diagnostics";
 import { overviewEnglish } from "./locales-overview";
 import { modelBudgetEnglish } from "./locales-model-budget";
+import { freeTokensEnglish } from "./locales-free-tokens";
 
 export const UI_EN: Record<string, string> = {
+  ...freeTokensEnglish,
   ...modelBudgetEnglish,
   "这个版本更新了什么": "What's new",
   "此版本未提供内置说明，可在发布页查看完整更新记录。": "Read the full changelog on the release page.",

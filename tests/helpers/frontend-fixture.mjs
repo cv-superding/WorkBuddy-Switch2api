@@ -40,12 +40,15 @@ export async function loadFrontend(t, { privacyPages = false } = {}) {
       export { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
       export { useWorkbuddyStatusRefresh } from ${JSON.stringify(`${source}/lib/use-workbuddy-status-refresh.ts`)};
       export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
+      export { default as OverviewPage } from ${JSON.stringify(`${source}/pages/OverviewPage.tsx`)};
       export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
       ${privacyPages ? `
         export { default as ReportPage } from ${JSON.stringify(`${source}/pages/ReportPage.tsx`)};
         export { default as DiagnosticsPage } from ${JSON.stringify(`${source}/pages/DiagnosticsPage.tsx`)};
         export { setPrivacyMode } from ${JSON.stringify(`${source}/stores/privacy.ts`)};
+        export { PrivacyWorkspaceBoundary, PrivacyText } from ${JSON.stringify(`${source}/components/privacy.tsx`)};
+        export { usePrivacyOverlay } from ${JSON.stringify(`${source}/lib/privacy-overlay.ts`)};
       ` : ""}
       export { ProfileEditor } from ${JSON.stringify(`${source}/components/sidebar-profile.tsx`)};
       export { WindowsTitleBar } from ${JSON.stringify(`${source}/components/windows-title-bar.tsx`)};
@@ -81,6 +84,8 @@ export async function loadFrontend(t, { privacyPages = false } = {}) {
       export const getCreditExpiry = (...args) => call("getCreditExpiry", args, () => ({ ok: false }));
       export const getCreditStatistics = (...args) => call("getCreditStatistics", args);
       export const getTokenStatistics = (...args) => call("getTokenStatistics", args);
+      export const getCachedTokenStatistics = (...args) => overrides.get("getCachedTokenStatistics")?.(...args);
+      export const getCachedCreditStatistics = () => overrides.get("getCachedCreditStatistics")?.();
       export const copyToClipboard = (...args) => call("copyToClipboard", args);
       export const transferScan = (...args) => call("transferScan", args);
       export const transferPickOpen = (...args) => call("transferPickOpen", args);
@@ -128,7 +133,8 @@ export async function loadFrontend(t, { privacyPages = false } = {}) {
         if (![`${source}/App.tsx`, `${source}/components/windows-title-bar.tsx`, `${source}/components/sidebar-profile.tsx`,
           `${source}/lib/use-workbuddy-status-refresh.ts`,
           `${source}/pages/DiagnosticsPage.tsx`, `${source}/pages/ReportPage.tsx`, `${source}/stores/privacy.ts`,
-          `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
+          `${source}/components/privacy.tsx`, `${source}/lib/privacy-overlay.ts`,
+          `${source}/pages/AccountsPage.tsx`, `${source}/pages/OverviewPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
         for (const node of parsed.statements) {
@@ -156,6 +162,7 @@ export async function loadFrontend(t, { privacyPages = false } = {}) {
           if (replacement) edits.push({ start: node.moduleSpecifier.getStart(parsed), end: node.moduleSpecifier.end, text: JSON.stringify(replacement) });
         }
         for (const edit of edits.reverse()) code = code.slice(0, edit.start) + edit.text + code.slice(edit.end);
+        code = code.replace(/^import\s+["'][^"']+\.css["'];?\s*$/gm, "");
         // Expose only in tests; production exports and routing stay unchanged.
         if (filename === `${source}/App.tsx`) code += "\nexport { Layout, UpdateCenter };\n";
         if (filename === `${source}/pages/TransferPage.tsx`) {

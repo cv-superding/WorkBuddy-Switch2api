@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, Check, Download, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { UpdateDownloadProgress, UpdateInstallDialog, UpdateReleaseNotes } from "@/components/update-install-dialog";
@@ -9,6 +9,8 @@ import { subscribeWorkbuddyRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { downloadPercent, updateBusy } from "@/lib/update-manager";
 import { cn } from "@/lib/utils";
 import { updateStore, useUpdate } from "@/stores/update";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { readLastUpdateCheck, readUpdateSchedule, updateCheckDue, UPDATE_SCHEDULE_EVENT, UPDATE_SCHEDULE_KEY, type UpdateSchedule } from "@/lib/update-schedule";
 
 const REMINDER_DELAY = 24 * 60 * 60 * 1000;
 const reminders = new Map<string, number>();
@@ -51,23 +53,53 @@ function dismissUpdate(version?: string) {
 export function ApplicationUpdateHost() {
   const { info, phase, open, checking } = useUpdate();
   const active = useRef<AbortSignal | undefined>(undefined);
+  const checkedThisRun = useRef(false);
   useEffect(() => {
     if (demoModeEnabled || !api.isDesktop()) return;
-    const unsubscribe = subscribeWorkbuddyRefresh(signal => {
+    function refresh(signal?: AbortSignal) {
+      if (!signal) signal = active.current;
+      if (!signal) return;
       if (signal.aborted) return;
       active.current = signal;
       const state = updateStore.getState();
-      const interval = state.checkError ? 2 * 60 * 1000 : 30 * 60 * 1000;
-      if (!state.checking && (!state.lastChecked || Date.now() - state.lastChecked >= interval)) void state.check();
+      const lastChecked = Math.max(state.lastChecked ?? 0, readLastUpdateCheck());
+      const retrying = state.checkError && readUpdateSchedule() !== "off" && Date.now() - (state.lastChecked ?? 0) >= 2 * 60_000;
+      if (!state.checking && (retrying || updateCheckDue(readUpdateSchedule(), lastChecked, checkedThisRun.current))) {
+        checkedThisRun.current = true;
+        void state.check();
+      }
       // Focus can resume with unchanged metadata, so remind in this callback too.
       remindUpdate();
-    });
-    return () => { active.current = undefined; unsubscribe(); };
+    }
+    const unsubscribe = subscribeWorkbuddyRefresh(refresh);
+    const changed = () => { checkedThisRun.current = false; refresh(); };
+    window.addEventListener(UPDATE_SCHEDULE_EVENT, changed);
+    return () => { active.current = undefined; unsubscribe(); window.removeEventListener(UPDATE_SCHEDULE_EVENT, changed); };
   }, []);
   useEffect(() => {
     if (!demoModeEnabled && api.isDesktop() && active.current && !active.current.aborted) remindUpdate();
   }, [info, phase, open, checking]);
   return <UpdateInstallDialog onClose={() => dismissUpdate(info?.latest)} />;
+}
+
+export function UpdateScheduleSettings() {
+  const [schedule, setSchedule] = useState(readUpdateSchedule);
+  useEffect(() => {
+    const sync = () => setSchedule(readUpdateSchedule());
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, []);
+  function change(value: string) {
+    try { localStorage.setItem(UPDATE_SCHEDULE_KEY, value); } catch { return; }
+    setSchedule(value as UpdateSchedule);
+    window.dispatchEvent(new Event(UPDATE_SCHEDULE_EVENT));
+  }
+  return <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3 sm:px-5">
+    <div className="min-w-0 flex-1"><label htmlFor="update-schedule" className="text-sm font-medium">{t("自动检查更新")}</label><p className="mt-1 text-xs text-muted-foreground">{t("默认每次启动时检查，也可以按天或按周检查。")}</p></div>
+    <Select value={schedule} onValueChange={change}><SelectTrigger id="update-schedule" className="w-44"><SelectValue /></SelectTrigger><SelectContent>
+      <SelectItem value="startup">{t("每次启动时")}</SelectItem><SelectItem value="daily">{t("每天一次")}</SelectItem><SelectItem value="weekly">{t("每周一次")}</SelectItem><SelectItem value="off">{t("关闭自动检查")}</SelectItem>
+    </SelectContent></Select>
+  </div>;
 }
 
 export function UpdateStatus({ collapsed = false }: { collapsed?: boolean }) {

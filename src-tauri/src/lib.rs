@@ -3,8 +3,11 @@
 mod agent_import;
 mod commands;
 mod companion_star;
+mod free_tokens;
 #[cfg(desktop)]
 mod desktop_pet;
+#[cfg(desktop)]
+mod agent_watch;
 mod diagnostics;
 #[cfg(desktop)]
 mod tray;
@@ -24,6 +27,9 @@ pub(crate) fn is_screenshot_demo() -> bool {
 fn spawn_background_loops() {
     // OpenAI 兼容反代：proxy.json 里 enabled=true 时才监听（默认关闭）。
     wb_switch_core::modules::proxy::spawn_from_config();
+    tauri::async_runtime::spawn(async {
+        wb_switch_core::modules::free_tokens::restore_from_config().await;
+    });
 
     tauri::async_runtime::spawn(async move {
         wb_switch_core::modules::expiry_priority::run_auto_rescan_loop().await;
@@ -131,6 +137,7 @@ pub fn run() {
 
     let app = builder
         .setup(|app| {
+            wb_switch_core::modules::free_tokens::set_access_checker(free_tokens::access_checker);
             // 更新防护自愈：只要用户之前开过防护（更新源还指在黑洞上），
             // 每次启动就把该补的层补一遍并隔离新下载的包。
             // 需要它是因为**重装/升级会覆盖 `resources/`**、把 product.json 那层抹掉
@@ -157,6 +164,8 @@ pub fn run() {
             // README 截图模式只渲染前端虚构数据，禁止读取账号后执行签到、轮换或保活。
             if !is_screenshot_demo() {
                 spawn_background_loops();
+                #[cfg(desktop)]
+                agent_watch::start(app.handle().clone());
             }
             // 白屏自愈：前端挂载后会调 ui_ready，等不到就 reload → 再不行就用干净 profile 重建。
             webview_guard::spawn_watchdog(app.handle().clone());
@@ -181,11 +190,26 @@ pub fn run() {
             commands::export_accounts_to_path,
             commands::save_companion_report,
             companion_star::check_companion_star,
+            companion_star::companion_star_expires_at,
+            free_tokens::check_infinite_tokens_star,
+            free_tokens::get_free_tokens_settings,
+            free_tokens::save_free_tokens_settings,
+            free_tokens::get_free_tokens_models,
+            free_tokens::test_free_tokens_model,
+            free_tokens::start_free_tokens,
+            free_tokens::stop_free_tokens,
+            companion_star::start_companion_github_login,
+            companion_star::get_companion_github_login,
+            companion_star::cancel_companion_github_login,
             diagnostics::get_environment_diagnostics,
             #[cfg(desktop)]
             desktop_pet::sync_desktop_pet,
             #[cfg(desktop)]
             desktop_pet::desktop_pet_action,
+            #[cfg(desktop)]
+            agent_watch::get_agent_watch,
+            #[cfg(desktop)]
+            agent_watch::save_agent_watch,
             commands::preview_import_accounts,
             commands::import_accounts,
             commands::switch_account,
@@ -229,6 +253,7 @@ pub fn run() {
             commands::get_proxy_models,
             #[cfg(desktop)]
             agent_import::import_agent_model,
+            agent_import::free_tokens::import_free_token_models,
             commands::scan_proxy_expiry_priority,
             commands::get_proxy_expiry_priority_preview,
             commands::get_proxy_expiry_priority_snapshot,

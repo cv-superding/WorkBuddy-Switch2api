@@ -2,9 +2,12 @@ import * as React from "react";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 
 import { cn } from "@/lib/utils";
+import { usePrivacyOverlay, type PrivacyOverlayProps } from "@/lib/privacy-overlay";
 
-function DropdownMenu(props: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
+function DropdownMenu({ open, defaultOpen, onOpenChange, privacySafe, ...props
+}: React.ComponentProps<typeof DropdownMenuPrimitive.Root> & Pick<PrivacyOverlayProps, "privacySafe">) {
+  const visibility = usePrivacyOverlay({ open, defaultOpen, onOpenChange, privacySafe });
+  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} {...visibility} />;
 }
 
 function DropdownMenuTrigger(props: React.ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {

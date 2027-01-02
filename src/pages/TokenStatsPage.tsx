@@ -2,6 +2,7 @@ import { getLang, t } from "@/lib/i18n";
 import { dateKey, inRange, rangeBounds, type DateBounds, type RangeKey } from "@/lib/stats-range";
 import { StatsDateRange, StatsRangePicker } from "@/components/stats-range";
 import { StatMetric, StatMetrics } from "@/components/stats-metrics";
+import { useCachedTokenStatistics } from "@/lib/use-statistics-cache";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, ReactNode } from "react";
 import {
@@ -34,6 +35,8 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart";
 import { DemoAction } from "@/components/demo-action";
+import { PrivacyText } from "@/components/privacy";
+import { usePrivacyMode } from "@/stores/privacy";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -877,6 +880,7 @@ function Ranking({
   controls?: ReactNode;
 }) {
   const rows = groups.slice(0, RANKING_LIMIT);
+  const privacy = usePrivacyMode();
 
   return (
     <Card className="min-w-0 gap-0 rounded-xl py-0 shadow-none">
@@ -896,8 +900,8 @@ function Ranking({
                 <span className="w-5 shrink-0 font-mono text-muted-foreground">
                   {String(index + 1).padStart(2, "0")}
                 </span>
-                <span className="min-w-0 flex-1 truncate font-medium" title={row.key}>
-                  {row.key}
+                <span className="min-w-0 flex-1 truncate font-medium" title={privacy ? undefined : row.key}>
+                  <PrivacyText>{row.key}</PrivacyText>
                 </span>
                 <span
                   className="shrink-0 tabular-nums"
@@ -931,6 +935,7 @@ function Ranking({
 
 function SessionRanking({ groups, denominator }: { groups: TokenStatsGroup[]; denominator: number }) {
   const rows = groups.slice(0, RANKING_LIMIT);
+  const privacy = usePrivacyMode();
 
   return (
     <section className="min-w-0 space-y-2.5" aria-labelledby="token-sessions-title">
@@ -954,12 +959,12 @@ function SessionRanking({ groups, denominator }: { groups: TokenStatsGroup[]; de
                     {String(index + 1).padStart(2, "0")}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium" title={label} aria-label={label}>
-                      {label}
+                    <div className="truncate font-medium" title={privacy ? undefined : label} aria-label={privacy ? undefined : label}>
+                      <PrivacyText>{label}</PrivacyText>
                     </div>
                     {detail && (
-                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={detail}>
-                        {detail}
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={privacy ? undefined : detail}>
+                        <PrivacyText>{detail}</PrivacyText>
                       </div>
                     )}
                   </div>
@@ -1190,9 +1195,11 @@ function TokenStatsLoadingSkeleton() {
 }
 
 export default function TokenStatsPage() {
-  const [stats, setStats] = useState<TokenStatistics | null>(null);
+  const cachedStats = useCachedTokenStatistics();
+  const [loadedStats, setStats] = useState<TokenStatistics | null>(() => api.getCachedTokenStatistics() ?? null);
+  const stats = cachedStats ?? loadedStats;
   const [active, setActive] = useState<SourceKey>(readPreferredTokenSource);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !api.getCachedTokenStatistics());
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
 
@@ -1314,7 +1321,7 @@ export default function TokenStatsPage() {
           <CircleAlert />
           <AlertTitle>{t("统计加载失败")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
-            <span>{error}</span>
+            <PrivacyText>{error}</PrivacyText>
             <Button size="sm" variant="outline" onClick={() => setReload((value) => value + 1)}>
               {t("重试")}
             </Button>

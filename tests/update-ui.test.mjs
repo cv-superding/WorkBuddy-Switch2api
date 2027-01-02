@@ -19,6 +19,32 @@ function text(node) {
 const button = (tree, label) => elements(tree, node => node.type.name === "Button" && text(node) === label)[0];
 const calls = (fixture, name) => fixture.calls.filter(call => call.name === name);
 
+test("privacy allows update checks and retries while hiding private network diagnostics", async t => {
+  const f = await loadUpdateUi(t);
+  const privateError = "proxy private-user:private-password at C:\\Users\\PrivateUser\\proxy.json";
+  f.mockApi("checkUpdate", async () => { throw new Error(privateError); });
+  f.setPrivacyMode(true);
+  f.store.getState().show();
+  await f.store.getState().check("", true);
+  const dialog = f.createView(f.UpdateInstallDialog);
+  let tree = dialog.render();
+  assert.equal(tree.props.privacySafe, true);
+  assert.equal(tree.props.open, true);
+  assert.match(text(tree), /更新失败，点击重试/);
+  assert.doesNotMatch(text(tree), /private-user|private-password|PrivateUser|proxy\.json/);
+
+  f.setPrivacyMode(false);
+  assert.ok(text(dialog.render()).includes(privateError));
+  f.setPrivacyMode(true);
+  f.mockApi("checkUpdate", async () => release());
+  button(tree, "检查更新").props.onClick();
+  await settle();
+  tree = dialog.render();
+  assert.equal(tree.props.open, true);
+  assert.equal(f.store.getState().phase, "idle");
+  assert.ok(button(tree, "后台下载更新"));
+});
+
 test("automatic checks wait for the foreground and only remind, with no native download", async t => {
   const f = await loadUpdateUi(t);
   f.mockApi("checkUpdate", async () => release());
@@ -34,6 +60,29 @@ test("automatic checks wait for the foreground and only remind, with no native d
   assert.equal(calls(f, "package").length, 0);
   host.driver.unmount();
   assert.equal(f.subscribers.size, 0);
+});
+
+test("the default startup schedule checks once and disabling it prevents later checks", async t => {
+  const f = await loadUpdateUi(t);
+  f.storage.delete("wb-switch:update-schedule");
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  f.mockApi("checkUpdate", async () => ({ok:true,hasUpdate:false,current:"1.9.9"}));
+  const host = f.createView(f.ApplicationUpdateHost);
+  host.render();
+  f.foreground();
+  await settle();
+  assert.equal(calls(f, "checkUpdate").length, 1);
+  now += 7 * 24 * 60 * 60_000;
+  f.background();
+  f.foreground();
+  await settle();
+  assert.equal(calls(f, "checkUpdate").length, 1);
+  f.storage.set("wb-switch:update-schedule", "off");
+  window.dispatchEvent(new Event("wb-switch:update-schedule-change"));
+  f.refresh();
+  await settle();
+  assert.equal(calls(f, "checkUpdate").length, 1);
 });
 
 test("a snoozed release reminds after 24 hours on foreground recovery and aborted ticks are ignored", async t => {

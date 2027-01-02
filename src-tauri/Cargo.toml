@@ -42,6 +42,9 @@ indexmap = { version = "1.9", features = ["std"] }
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
+# The updater uses reqwest 0.13; enable OS proxy discovery for both its checks
+# and asset downloads even though the plugin disables reqwest's defaults.
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
 wb-switch-core = { path = "../crates/wb-switch-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -30,7 +30,7 @@ const outfits = { plain: "星星", hat: "帽子", glasses: "眼镜", laptop: "�
 const scarfNames = ["薄荷绿", "葡萄紫", "珊瑚橙", "晴空蓝"];
 const scenery = [Trees, House, Sparkles];
 
-function Wardrobe({ days }: { days: number }) {
+export function Wardrobe({ days }: { days: number }) {
   const companion = useCompanion(s => s.companion);
   const next = SCENE_MILESTONES.find(item => days < item.days);
   return (

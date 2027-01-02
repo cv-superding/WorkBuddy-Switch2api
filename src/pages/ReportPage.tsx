@@ -7,7 +7,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { getTokenStatistics, isDesktop } from "@/lib/api";
+import { getTokenStatistics, getCachedTokenStatistics, isDesktop } from "@/lib/api";
+import { useCachedTokenStatistics } from "@/lib/use-statistics-cache";
 import {
   codingReport, REPORT_PERIODS, REPORT_SOURCES, reportAlias, reportBounds, reportSnapshot,
   type ReportPeriod, type ReportSnapshot, type ReportSource,
@@ -26,7 +27,7 @@ function ReportSelect<K extends string>({ label, options, value, onChange }: {
   return (
     <div className="min-w-0 space-y-2">
       <span className="text-sm font-medium">{label}</span>
-      <Select value={value} onValueChange={id => onChange(id as K)}>
+      <Select privacySafe value={value} onValueChange={id => onChange(id as K)}>
         <SelectTrigger className="w-full bg-card" aria-label={label}><SelectValue /></SelectTrigger>
         <SelectContent>
           {(Object.keys(options) as K[]).map(id => <SelectItem key={id} value={id}>{t(options[id])}</SelectItem>)}
@@ -39,9 +40,15 @@ function ReportSelect<K extends string>({ label, options, value, onChange }: {
 export default function ReportPage() {
   const language = useLang();
   const privacy = usePrivacyMode();
-  const [snapshot, setSnapshot] = useState<ReportSnapshot>();
+  const cachedStats = useCachedTokenStatistics();
+  const [loadedSnapshot, setSnapshot] = useState<ReportSnapshot | undefined>(() => {
+    const cached = getCachedTokenStatistics();
+    return cached ? reportSnapshot(cached) : undefined;
+  });
+  const cachedSnapshot = useMemo(() => cachedStats && reportSnapshot(cachedStats), [cachedStats]);
+  const snapshot = cachedSnapshot ?? loadedSnapshot;
   const [scan, setScan] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !getCachedTokenStatistics());
   const [failed, setFailed] = useState(false);
   const [source, setSource] = useState<ReportSource>("all");
   const [period, setPeriod] = useState<ReportPeriod>("week");

@@ -36,7 +36,12 @@ export function DesktopPetSettings({ compact = false }: { compact?: boolean }) {
         save({ enabled });
       }} />
     </div>
+    {!compact && <div className="mt-4 grid gap-3 rounded-xl bg-muted/40 p-3 text-xs text-muted-foreground">
+      <label className="flex items-center justify-between gap-3"><span>{t("自然小动作")}<span className="mt-1 block text-[11px]">{t("呼吸、眨眼、摆尾，偶尔伸个懒腰。")}</span></span><Switch checked={prefs.idleMotion} onCheckedChange={idleMotion => save({ idleMotion })} /></label>
+      <label className="flex items-center justify-between gap-3"><span>{t("减少动态效果")}<span className="mt-1 block text-[11px]">{t("保留表情和状态，停用循环与互动动画。")}</span></span><Switch checked={prefs.reducedMotion} onCheckedChange={reducedMotion => save({ reducedMotion })} /></label>
+    </div>}
     {verified && prefs.enabled && !compact && <div className="mt-3 grid min-w-0 gap-x-6 gap-y-3 rounded-xl bg-muted/50 p-3 text-xs sm:grid-cols-2">
+      <label className="flex items-center justify-between gap-3">{t("悬浮用量面板")}<Switch checked={prefs.panel} onCheckedChange={panel => save({ panel })} /></label>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span>{t("桌宠大小")}</span>
         <div role="group" aria-label={t("桌宠大小")} className="flex rounded-lg border bg-card p-0.5">

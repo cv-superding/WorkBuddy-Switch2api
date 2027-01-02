@@ -15,7 +15,7 @@ function find(node, matches) {
 const button = (tree, label) => find(tree, ({ props }) => props.onClick && Children.toArray(props.children).includes(label));
 const message = (tree, role) => find(tree, ({ props }) => props.role === role)?.props.children;
 
-test("privacy keeps the report outlet mounted but still replaces sensitive routes", async t => {
+test("privacy keeps every route outlet mounted with a stable error boundary", async t => {
   const fixture = await loadFrontend(t, { privacyPages: true });
   let privacy = false;
   const driver = fixture.createHookDriver(() => fixture.Layout({ privacy }));
@@ -24,12 +24,70 @@ test("privacy keeps the report outlet mounted but still replaces sensitive route
     fixture.setLocation({ pathname });
     return find(driver.render(), node => node.type?.getDerivedStateFromError);
   }
-  const before = boundary("/report", false);
-  const after = boundary("/report", true);
-  assert.equal(after.key, before.key);
-  assert.equal(after.props.privacy, true);
-  assert.equal(after.props.children.props.children.type, before.props.children.props.children.type);
-  assert.notEqual(boundary("/accounts", false).key, boundary("/accounts", true).key);
+  for (const path of ["/report", "/accounts", "/token-stats", "/credit-stats", "/settings"]) {
+    const before = boundary(path, false);
+    const after = boundary(path, true);
+    assert.equal(after.key, before.key);
+    assert.equal(after.props.privacy, true);
+    assert.equal(after.props.children.type, before.props.children.type);
+  }
+});
+
+test("privacy boundary makes unaudited content inert without replacing its children", async t => {
+  const fixture = await loadFrontend(t, { privacyPages: true });
+  const child = { privateState: "preserved" };
+  let path = "/settings";
+  const driver = fixture.createHookDriver(() => fixture.PrivacyWorkspaceBoundary({ path, children: child }));
+  const before = driver.render();
+  fixture.setPrivacyMode(true);
+  const after = driver.render();
+  const content = after.props.children[0];
+  assert.equal(content.props.children, before.props.children[0].props.children);
+  assert.equal(content.props.inert, true);
+  assert.equal(content.props["aria-hidden"], true);
+  assert.equal(after.props["data-privacy-blocked"], true);
+  path = "/report";
+  assert.equal(driver.render().props["data-privacy-blocked"], undefined);
+  fixture.setPrivacyMode(false);
+  path = "/settings";
+  assert.equal(driver.render().props.children[0].props.inert, undefined);
+});
+
+test("privacy text retains original dimensions while hiding the original from accessibility", async t => {
+  const fixture = await loadFrontend(t, { privacyPages: true });
+  const driver = fixture.createHookDriver(() => fixture.PrivacyText({ children: "123,456.78", balance: true }));
+  const before = driver.render();
+  fixture.setPrivacyMode(true);
+  const after = driver.render();
+  assert.equal(after.props.children[0].props.children, before.props.children[0].props.children);
+  assert.equal(after.props.children[0].props["aria-hidden"], true);
+  assert.equal(after.props["data-private"], true);
+  assert.equal(after.props.children[1].props.children, "••••");
+});
+
+test("privacy closes portals and clears their open state without reopening after unmasking", async t => {
+  const fixture = await loadFrontend(t, { privacyPages: true });
+  const changes = [];
+  let options = { defaultOpen: true, onOpenChange: open => changes.push(open) };
+  const driver = fixture.createHookDriver(() => fixture.usePrivacyOverlay(options));
+  assert.equal(driver.render().open, true);
+  driver.commit();
+  fixture.setPrivacyMode(true);
+  assert.equal(driver.render().open, false);
+  driver.commit();
+  driver.render().onOpenChange(true);
+  assert.deepEqual(changes, []);
+  fixture.setPrivacyMode(false);
+  assert.equal(driver.render().open, false);
+  options = { open: true, onOpenChange: open => changes.push(open) };
+  assert.equal(driver.render().open, true);
+  driver.commit();
+  fixture.setPrivacyMode(true);
+  assert.equal(driver.render().open, false);
+  driver.commit();
+  assert.deepEqual(changes, [false]);
+  options = { open: true, privacySafe: true };
+  assert.equal(driver.render().open, true);
 });
 
 test("diagnostics exposes safe inline copy feedback and discards late results after closing", async t => {

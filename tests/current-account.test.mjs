@@ -11,6 +11,12 @@ function elements(node, predicate) {
   ];
 }
 
+function text(node) {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (isValidElement(node)) return Children.toArray(node.props.children).map(text).join("");
+  return "";
+}
+
 const current = (uid, fields = {}) => ({ uid, nickname: null, email: null, ...fields });
 const account = (id, uid, fields = {}) => ({ id, uid, nickname: null, email: null, ...fields });
 const status = (domestic = null, international = null) => ({
@@ -40,7 +46,7 @@ async function setup(t, accounts, appStatus) {
         .flatMap((child) => isValidElement(child) ? Children.toArray(child.props.children) : [child])
         .find((child) => typeof child === "string");
       return {
-        name: label.props.children,
+        name: text(label.props.children),
         productName,
         cards: elements(tree, (node) => node.props.account && typeof node.props.workbuddyActive === "boolean")
           .map(({ props }) => ({ id: props.account.id, active: props.workbuddyActive })),

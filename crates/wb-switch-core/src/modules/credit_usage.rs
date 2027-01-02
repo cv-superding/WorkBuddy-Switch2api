@@ -606,8 +606,10 @@ pub async fn get_statistics(refresh: bool) -> Value {
     let accounts = load_accounts();
     let mut statistics =
         build_statistics(&load_snapshots(), &load_checkin_logs(), &accounts, at_ms);
-    statistics["officialUsage"] =
-        official_usage::official_usage_for_statistics(&accounts, at_ms, refresh).await;
+    let official = official_usage::official_usage_for_statistics(&accounts, at_ms, refresh).await;
+    if !official.is_null() {
+        statistics["officialUsage"] = official;
+    }
     statistics
 }
 

@@ -1,6 +1,27 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/* Respond to the available card width, including the expanded desktop sidebar. */
+.stats-metrics { container: stat-metrics / inline-size; }
+.stats-metrics-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
+.stat-metric { container-type: inline-size; border-color: color-mix(in oklab, var(--border) 60%, transparent); }
+.stat-metric + .stat-metric { border-block-start-width: 1px; }
+.stat-metric-value {
+  font-size: clamp(1.125rem, 16cqi, 1.625rem);
+  overflow-wrap: anywhere;
+}
+.stat-metric-value > .privacy-text { max-width: 100%; }
+@container stat-metrics (min-width: 26rem) {
+  .stats-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-metric:nth-child(-n + 2) { border-block-start-width: 0; }
+  .stat-metric:nth-child(even) { border-inline-start-width: 1px; }
+}
+@container stat-metrics (min-width: 44rem) {
+  .stats-metrics-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .stat-metric { border-block-start-width: 0; }
+  .stat-metric + .stat-metric { border-block-start-width: 0; border-inline-start-width: 1px; }
+}
+
 @custom-variant dark (&:is(.dark *));
 @custom-variant short-window {
   @media (min-width: 40rem) and (max-height: 40rem) {
@@ -10,24 +31,24 @@
 
 :root {
   color-scheme: light;
-  --background: #f5f7f9;
-  --foreground: #19262f;
+  --background: #f6f8fa;
+  --foreground: #202d36;
   --card: #fff;
   --card-foreground: var(--foreground);
   --popover: var(--card);
   --popover-foreground: var(--foreground);
-  --primary: #08765f;
+  --primary: #0a7b63;
   --primary-foreground: #fff;
-  --secondary: #edf1f4;
+  --secondary: #f0f3f5;
   --secondary-foreground: #394958;
   --muted: var(--secondary);
-  --muted-foreground: #586a79;
-  --accent: #e9eff2;
+  --muted-foreground: #647581;
+  --accent: #edf3f1;
   --accent-foreground: var(--foreground);
   --destructive: #c33340;
   --destructive-foreground: #fff;
-  --border: #dfe5e9;
-  --input: #cdd7df;
+  --border: #e2e8ec;
+  --input: #d8e0e5;
   --ring: var(--primary);
   --brand: var(--primary);
   --brand-foreground: var(--primary-foreground);
@@ -36,14 +57,14 @@
   --chart-3: oklch(0.398 0.07 227.392);
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
-  --radius: 0.625rem;
+  --radius: 0.75rem;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --sidebar: var(--card);
   --sidebar-foreground: var(--foreground);
   --sidebar-primary: var(--primary);
   --sidebar-primary-foreground: var(--primary-foreground);
-  --sidebar-accent: #e0f4ec;
+  --sidebar-accent: #e7f4ee;
   --sidebar-accent-foreground: var(--sidebar-primary);
   --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
@@ -169,6 +190,38 @@
 }
 
 @layer components {
+  .sidebar-scroll {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .sidebar-scroll::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  .sidebar-link {
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+  .app-main {
+    scrollbar-gutter: stable;
+  }
+  .app-main :where(h1, h2, h3) {
+    text-wrap: balance;
+  }
+  .app-main :where(h1) {
+    letter-spacing: -0.035em;
+  }
+  .app-main :where([data-slot="card"]) {
+    box-shadow: 0 1px 2px rgb(22 39 49 / 0.025);
+  }
+  .overview-panel {
+    box-shadow: 0 2px 6px rgb(22 39 49 / 0.018);
+  }
+  .overview-chart {
+    background-image: repeating-linear-gradient(to top, transparent 0, transparent 39px, var(--border) 39px, var(--border) 40px);
+    background-size: 100% calc(100% - 28px);
+    background-repeat: no-repeat;
+  }
   :root[data-ui-input="pointer"] :is(.ui-press, [data-slot="switch"], [data-slot="switch-thumb"]) {
     transition: background-color 150ms ease, color 150ms ease;
   }
@@ -266,4 +319,8 @@
   [aria-label="Token 总览"] {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-link { transition: none; }
 }

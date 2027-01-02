@@ -18,14 +18,14 @@ test("the dog button collapses and expands the desktop sidebar", async (t) => {
 
   const expanded = driver.render();
   const aside = elements(expanded, (node) => node.type === "aside")[0];
-  assert.match(aside.props.className, /min-\[900px\]:w-\[192px\]/);
+  assert.match(aside.props.className, /min-\[768px\]:w-52/);
   const collapse = elements(expanded, (node) => node.props["aria-label"] === "app.collapseSidebar")[0];
   assert.ok(collapse, "dog mark is an accessible sidebar toggle");
   collapse.props.onClick();
 
   const collapsed = driver.render();
   const collapsedAside = elements(collapsed, (node) => node.type === "aside")[0];
-  assert.match(collapsedAside.props.className, /min-\[900px\]:w-16/);
+  assert.match(collapsedAside.props.className, /min-\[768px\]:w-16/);
   assert.ok(elements(collapsed, (node) => node.props["aria-label"] === "app.expandSidebar")[0]);
 });
 
@@ -38,8 +38,8 @@ function renderAndCommit(driver) {
 test("a compact window opens labelled navigation and keeps its wide-window preference separate", async t => {
   const fixture = await loadFrontend(t);
   fixture.mockApi("getStatus", async () => ({ running: false }));
-  let width = 820;
-  window.matchMedia = query => ({ matches: width >= (query.includes("40rem") ? 640 : 900) });
+  let width = 720;
+  window.matchMedia = query => ({ matches: width >= (query.includes("40rem") ? 640 : 768) });
   const writes = [];
   localStorage.setItem = (...args) => writes.push(args);
   const driver = fixture.createHookDriver(fixture.Layout);
@@ -69,7 +69,7 @@ test("a compact window opens labelled navigation and keeps its wide-window prefe
   const open = render();
   assert.equal(open.toggle["aria-expanded"], true);
   assert.match(open.panel.className, /absolute/);
-  assert.match(open.panel.className, /w-\[214px\]/);
+  assert.match(open.panel.className, /w-56/);
   assert.doesNotMatch(open.label.className ?? "", /sr-only|hidden/);
   assert.equal(open.content.inert, true);
   window.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
@@ -82,19 +82,21 @@ test("a compact window opens labelled navigation and keeps its wide-window prefe
   assert.equal(render().toggle["aria-expanded"], false);
   assert.deepEqual(writes, []);
 
-  const wide = resize(900);
+  const wide = resize(768);
   assert.equal(wide.toggle["aria-expanded"], true);
   wide.toggle.onClick();
   assert.equal(render().toggle["aria-expanded"], false);
-  resize(899).toggle.onClick();
+  resize(767).toggle.onClick();
   assert.equal(render().content.inert, true);
   const mobile = resize(639);
   assert.equal(mobile.toggle["aria-expanded"], false);
   mobile.toggle.onClick();
   assert.equal(render().toggle["aria-expanded"], true);
   assert.equal(render().backdrop, undefined);
-  assert.equal(resize(900).toggle["aria-expanded"], false);
-  assert.deepEqual(writes, [["wb-switch.sidebar-collapsed", "1"]]);
+  assert.equal(resize(768).toggle["aria-expanded"], false);
+  assert.deepEqual(writes, []);
+  const reopened = fixture.createHookDriver(fixture.Layout);
+  assert.ok(elements(reopened.render(), node => node.props["aria-label"] === "app.collapseSidebar").length, "a new window starts expanded");
 });
 
 test("Windows controls keep drag separate, ignore stale resize responses and restore a native caption on failure", async t => {

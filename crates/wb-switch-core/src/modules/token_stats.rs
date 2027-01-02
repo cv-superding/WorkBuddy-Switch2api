@@ -8,12 +8,17 @@
 //! 的 `requests[].usage` 中；消息正文文件（`messages/`）不会被扫描。
 
 use chrono::{Datelike, Local, Timelike};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[path = "token_stats_cache.rs"]
+mod scan_cache;
+#[path = "token_stats_activity.rs"]
+pub mod activity;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct Usage {
     input: u64,
     output: u64,
@@ -200,14 +205,14 @@ fn timestamp(value: &Value) -> Option<i64> {
         })
 }
 
-fn date(value: &Value) -> Option<String> {
-    let timestamp = timestamp(value)?;
+fn date(at: Option<i64>) -> Option<String> {
+    let timestamp = at?;
     chrono::DateTime::from_timestamp_millis(timestamp)
         .map(|date| date.with_timezone(&Local).format("%Y-%m-%d").to_string())
 }
 
-fn hour(value: &Value) -> Option<String> {
-    let timestamp = timestamp(value)?;
+fn hour(at: Option<i64>) -> Option<String> {
+    let timestamp = at?;
     chrono::DateTime::from_timestamp_millis(timestamp).map(|date| {
         let local = date.with_timezone(&Local);
         format!("{}-{}", local.weekday().num_days_from_monday(), local.hour())
@@ -341,17 +346,28 @@ struct SourceCollector {
     parse_errors: u64,
     coverage_start_at: Option<i64>,
     coverage_end_at: Option<i64>,
+    latest_usage_at: Option<i64>,
+    undated_records: u64,
     session_key_counts: HashMap<String, usize>,
 }
 
 impl SourceCollector {
+    // Keep data availability independent of the selected report range.
+    fn note_usage(&mut self, at: Option<i64>) {
+        if let Some(at) = at {
+            self.latest_usage_at = Some(self.latest_usage_at.map_or(at, |current| current.max(at)));
+        } else {
+            self.undated_records = self.undated_records.saturating_add(1);
+        }
+    }
+
     fn note_parse_error(&mut self) {
         self.parse_errors = self.parse_errors.saturating_add(1);
     }
 
-    fn add(&mut self, usage: Usage, value: &Value, project: &str) {
+    fn add_record(&mut self, usage: Usage, at: Option<i64>, model: &str, project: &str) {
         self.total.add(usage);
-        let model_name = model(value);
+        let model_name = model.to_string();
         self.models
             .entry(model_name.clone())
             .or_default()
@@ -360,7 +376,7 @@ impl SourceCollector {
             .entry(project.to_string())
             .or_default()
             .add(usage);
-        if let Some(day) = date(value) {
+        if let Some(day) = date(at) {
             self.daily.entry(day.clone()).or_default().add(usage);
             self.daily_by_model
                 .entry(model_name)
@@ -369,10 +385,10 @@ impl SourceCollector {
                 .or_default()
                 .add(usage);
         }
-        if let Some(hour) = hour(value) {
+        if let Some(hour) = hour(at) {
             self.hours.entry(hour).or_default().add(usage);
         }
-        if let Some(timestamp) = timestamp(value) {
+        if let Some(timestamp) = at {
             self.coverage_start_at = Some(
                 self.coverage_start_at
                     .map_or(timestamp, |current| current.min(timestamp)),
@@ -430,11 +446,18 @@ impl SourceCollector {
             "parseErrors": self.parse_errors,
             "coverageStartAt": self.coverage_start_at,
             "coverageEndAt": self.coverage_end_at,
+            "latestUsageAt": self.latest_usage_at,
+            "undatedRecords": self.undated_records,
         })
     }
 }
 
+#[cfg(test)]
 fn source(root: PathBuf, name: &str, cutoff: Option<i64>) -> Value {
+    source_cached(root, name, cutoff, &mut scan_cache::ScanCache::default())
+}
+
+fn source_cached(root: PathBuf, name: &str, cutoff: Option<i64>, cache: &mut scan_cache::ScanCache) -> Value {
     let mut paths = Vec::new();
     files(&root, &mut paths);
     let mut collector = SourceCollector::default();
@@ -448,54 +471,34 @@ fn source(root: PathBuf, name: &str, cutoff: Option<i64>) -> Value {
             .unwrap_or("未知会话")
             .to_string();
         let fallback_project = project_name(&root, path);
-        let Ok(file) = std::fs::File::open(path) else {
+        let Some(projection) = cache.read(path) else {
             collector.note_parse_error();
             continue;
         };
 
         let mut session_totals = Totals::default();
         let mut session_project: Option<String> = None;
-        let mut ai_title: Option<String> = None;
-        let mut summary: Option<String> = None;
+        collector.parse_errors = collector.parse_errors.saturating_add(projection.parse_errors);
 
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                collector.note_parse_error();
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                collector.note_parse_error();
-                continue;
-            };
-            // Title metadata belongs to the whole JSONL session file. Read it
-            // before applying the usage cutoff so an older title can still
-            // label usage that falls inside the selected range. aiTitle has
-            // precedence over summary regardless of event order.
-            if let Some(title) = non_empty_text(value.get("aiTitle")) {
-                ai_title = Some(title);
-            }
-            if let Some(value) = non_empty_text(value.get("summary")) {
-                summary = Some(value);
-            }
+        for record in &projection.records {
+            collector.note_usage(record.timestamp);
             // Records with a missing timestamp are excluded from a bounded
             // range rather than guessed from file mtime or browser time.
-            if cutoff.is_some_and(|minimum| timestamp(&value).is_none_or(|ts| ts < minimum)) {
+            if cutoff.is_some_and(|minimum| record.timestamp.is_none_or(|ts| ts < minimum)) {
                 continue;
             }
-            let Some(usage) = usage(&value) else {
-                continue;
-            };
-            let project = record_project(&value, &fallback_project);
+            let usage = record.usage;
+            let project = if record.project.is_empty() { &fallback_project } else { &record.project };
             if session_project.is_none() {
                 session_project = Some(project.clone());
             }
             session_totals.add(usage);
-            collector.add(usage, &value, &project);
+            collector.add_record(usage, record.timestamp, &record.model, project);
         }
 
         collector.push_session(
             session_id,
-            ai_title.or(summary),
+            projection.title.clone().or_else(|| projection.summary.clone()),
             session_project.unwrap_or(fallback_project),
             session_totals,
         );
@@ -727,19 +730,15 @@ fn ide_session_id(path: &Path) -> String {
 /// 追加——所以各份长短不一、内容并不完全相同，会话 id 也可能被重随机（插件侧
 /// `CopyIdPolicy::AlwaysNew`）。会话身份因此不能按目录名判，只能按「同一个起点请求」判。
 /// 指标里的条数/总量用于挑出最完整的那份，作为该会话的标题、模型与项目归属。
-fn ide_file_weight(path: &Path) -> Option<(String, usize, u64)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<Value>(&text).ok()?;
-    let requests = value.get("requests")?.as_array()?;
+fn ide_file_weight(projection: &scan_cache::Projection) -> Option<(String, usize, u64)> {
+    let requests = projection.ide_records.as_ref()?;
     let mut key: Option<String> = None;
     let mut count = 0usize;
     let mut total = 0u64;
     for request in requests {
-        let Some(usage) = ide_request_usage(request) else {
-            continue;
-        };
+        let usage = request.usage;
         if key.is_none() {
-            key = ide_request_fingerprint(request, &usage, ide_request_timestamp(request));
+            key = request.fingerprint.clone();
         }
         count += 1;
         total = total.saturating_add(usage_total(usage));
@@ -754,7 +753,7 @@ fn ide_file_weight(path: &Path) -> Option<(String, usize, u64)> {
 /// 一律计入。
 fn collect_ide_requests(
     collector: &mut SourceCollector,
-    requests: &[Value],
+    requests: &[scan_cache::IdeRecord],
     cutoff: Option<i64>,
     model_name: &str,
     project: &str,
@@ -762,36 +761,39 @@ fn collect_ide_requests(
     session_totals: &mut Totals,
 ) {
     for request in requests {
-        let ts = ide_request_timestamp(request);
+        let ts = request.timestamp;
+        collector.note_usage(ts);
         if cutoff.is_some_and(|minimum| ts.is_none_or(|value| value < minimum)) {
             continue;
         }
-        let Some(usage) = ide_request_usage(request) else {
-            continue;
-        };
-        if let Some(fingerprint) = ide_request_fingerprint(request, &usage, ts) {
+        let usage = request.usage;
+        if let Some(fingerprint) = &request.fingerprint {
             // 同一请求已在另一份副本里计过。
-            if !seen.insert(fingerprint) {
+            if !seen.insert(fingerprint.clone()) {
                 continue;
             }
         }
         session_totals.add(usage);
-        collector.add(
-            usage,
-            &json!({
-                "timestamp": ts,
-                "providerData": { "model": model_name },
-            }),
-            project,
-        );
+        collector.add_record(usage, ts, model_name, project);
     }
 }
 
+#[cfg(test)]
 fn ide_source(
     root: PathBuf,
     name: &str,
     cutoff: Option<i64>,
     project_by_session: &HashMap<String, String>,
+) -> Value {
+    ide_source_cached(root, name, cutoff, project_by_session, &mut scan_cache::ScanCache::default())
+}
+
+fn ide_source_cached(
+    root: PathBuf,
+    name: &str,
+    cutoff: Option<i64>,
+    project_by_session: &HashMap<String, String>,
+    cache: &mut scan_cache::ScanCache,
 ) -> Value {
     let mut paths = Vec::new();
     ide_index_files(&root, &mut paths);
@@ -802,7 +804,7 @@ fn ide_source(
     // 追加的请求也都保留（只取「最长一份」会漏掉别的副本独有的请求）。会话标题、模型与
     // 项目归属取最完整的那份。
     let weights: Vec<Option<(String, usize, u64)>> =
-        paths.iter().map(|path| ide_file_weight(path)).collect();
+        paths.iter().map(|path| cache.read_ide(path).and_then(ide_file_weight)).collect();
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut lead: HashMap<&str, (usize, usize, u64)> = HashMap::new();
     for (index, weight) in weights.iter().enumerate() {
@@ -851,15 +853,12 @@ fn ide_source(
         let mut session_totals = Totals::default();
         let mut seen: HashSet<String> = HashSet::new();
         for member in members {
-            let Ok(text) = std::fs::read_to_string(&paths[*member]) else {
+            let Some(projection) = cache.read_ide(&paths[*member]) else {
                 collector.note_parse_error();
                 continue;
             };
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                collector.note_parse_error();
-                continue;
-            };
-            let Some(requests) = value.get("requests").and_then(Value::as_array) else {
+            collector.parse_errors = collector.parse_errors.saturating_add(projection.parse_errors);
+            let Some(requests) = &projection.ide_records else {
                 continue;
             };
             collect_ide_requests(
@@ -883,6 +882,11 @@ fn ide_source(
 /// CodeBuddy CLI, and CodeBuddy IDE aggregates.
 /// `days` is interpreted in Rust using the same millisecond clock for every source.
 pub fn get_statistics(days: Option<i64>) -> Value {
+    let (home, extension_data, ide_data) = activity_roots();
+    get_statistics_from_roots(&home, extension_data, ide_data, days)
+}
+
+fn activity_roots() -> (PathBuf, PathBuf, Option<PathBuf>) {
     let home = crate::modules::config::home_dir();
     let override_home = std::env::var("WB_SWITCH_HOME_OVERRIDE").is_ok_and(|value| !value.trim().is_empty());
     let (extension_data, ide_data) = if override_home {
@@ -902,7 +906,7 @@ pub fn get_statistics(days: Option<i64>) -> Value {
     } else {
         (codebuddy_extension_data_dir(), crate::modules::vscode_cn_inject::codebuddy_cn_data_dir())
     };
-    get_statistics_from_roots(&home, extension_data, ide_data, days)
+    (home, extension_data, ide_data)
 }
 
 fn get_statistics_from_roots(home: &Path, extension_data: PathBuf, ide_data: Option<PathBuf>, days: Option<i64>) -> Value {
@@ -918,31 +922,70 @@ fn get_statistics_from_roots(home: &Path, extension_data: PathBuf, ide_data: Opt
     };
     let cutoff = range_days.map(|value| generated_at - value * 86_400_000);
     let ide_projects = ide_project_by_session(ide_data);
-    json!({
+    // Concurrent ranges share one projection cache. Only changed session files
+    // are decoded, so both page switches and a new app process can reuse it.
+    let mut cache = scan_cache::shared().lock().unwrap_or_else(|error| error.into_inner());
+    cache.begin(home.join(".wb-switch/token-statistics-cache-v1.json"));
+    let result = json!({
         "generatedAt": generated_at,
         "generatedDate": generated.date_naive().to_string(),
         "utcOffsetMinutes": generated.offset().local_minus_utc() / 60,
         "rangeDays": range_days,
         "sources": [
-            source(home.join(".workbuddy/projects"), "workbuddy", cutoff),
+            source_cached(home.join(".workbuddy/projects"), "workbuddy", cutoff, &mut cache),
             // 国际版（WorkBuddyAI）与国内版并存：两者数据目录独立，
             // 日志格式一致，复用同一个 source() 解析器。
-            source(home.join(".workbuddy-ai/projects"), "workbuddy-ai", cutoff),
-            source(home.join(".codebuddy/projects"), "codebuddy-cli", cutoff),
-            ide_source(
+            source_cached(home.join(".workbuddy-ai/projects"), "workbuddy-ai", cutoff, &mut cache),
+            source_cached(home.join(".codebuddy/projects"), "codebuddy-cli", cutoff, &mut cache),
+            ide_source_cached(
                 extension_data,
                 "codebuddy-ide",
                 cutoff,
                 &ide_projects,
+                &mut cache,
             ),
         ],
-    })
+    });
+    cache.finish();
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cached_ranges_share_decoding_and_keep_all_time_totals() {
+        let root = std::env::temp_dir().join(format!("wb-stats-ranges-{}-{}", std::process::id(), crate::modules::config::now_ms()));
+        let project = root.join("projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let payload = "message payload ".repeat(1024);
+        let mut log = String::new();
+        for at in 0..16 {
+            log.push_str(&json!({ "timestamp": at * 1000, "message": {
+                "content": payload, "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }}).to_string());
+            log.push(char::from(10));
+        }
+        for id in 0..20 { fs::write(project.join(format!("{id}.jsonl")), &log).unwrap(); }
+        let mut cache = scan_cache::ScanCache::default();
+        cache.begin(root.join("cache.json"));
+        let cold_start = std::time::Instant::now();
+        let bounded = source_cached(root.join("projects"), "fixture", Some(8000), &mut cache);
+        let cold = cold_start.elapsed();
+        assert_eq!(bounded["summary"]["records"], 160);
+        assert_eq!(cache.reads, 20);
+        cache.finish();
+        let warm_start = std::time::Instant::now();
+        let all_time = source_cached(root.join("projects"), "fixture", None, &mut cache);
+        let warm = warm_start.elapsed();
+        assert_eq!(all_time["summary"]["records"], 320);
+        assert_eq!(all_time["summary"]["total"], 3840);
+        assert_eq!(cache.reads, 20, "changing range must not decode the files again");
+        eprintln!("usage projection fixture: {} bytes, cold {:?}, warm {:?}", log.len() * 20, cold, warm);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn usage_priority_aliases_and_raw_cache_write() {
@@ -1118,6 +1161,13 @@ mod tests {
         assert_eq!(result["summary"]["records"], 1);
         assert_eq!(result["summary"]["input"], 10);
         assert_eq!(result["projects"][0]["key"], "example-project");
+        assert_eq!(result["latestUsageAt"], now - 10_000);
+
+        let historical = source(root.clone(), "fixture", Some(now));
+        assert_eq!(historical["summary"]["records"], 0);
+        assert!(historical["daily"].as_array().unwrap().is_empty());
+        assert_eq!(historical["latestUsageAt"], now - 10_000);
+        assert_eq!(historical["undatedRecords"], 0);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 

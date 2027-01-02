@@ -30,8 +30,9 @@ export function createCreditStatsLoader(
     if (action === "open" && current && sameDay && startedAt - loadedAt < maxAgeMs) {
       return Promise.resolve(current);
     }
-    // 跨日只重读本地统计，保留同日超时和手动刷新时的官方采集策略。
-    if (action !== "retry") lastRefresh = action === "refresh" || sameDay;
+    // Opening/expiring a snapshot is always a local read. Only an explicit
+    // refresh (or retrying that failed refresh) synchronizes remote history.
+    if (action !== "retry") lastRefresh = action === "refresh";
     pending = request(lastRefresh)
       .then(async (next) => {
         // 采集本身可能跨过午夜。只补读一次，避免重复请求官方接口。

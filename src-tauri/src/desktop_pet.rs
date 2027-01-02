@@ -9,12 +9,12 @@ use tauri::{
 use tokio::sync::Mutex;
 
 const PET: &str = "desktop-pet";
-// The main renderer normally rechecks every 10 minutes. Fail closed if it is suspended.
-const TTL: Duration = Duration::from_secs(12 * 60);
+const TTL: Duration = crate::companion_star::STAR_TTL;
 
 #[derive(Default)]
 struct Lease {
     generation: u64,
+    revision: u64,
     verified: Option<SystemTime>,
     enabled: bool,
 }
@@ -28,14 +28,25 @@ impl Lease {
         if self.generation != generation {
             return false;
         }
+        self.revision += 1;
         self.verified = starred.then(SystemTime::now);
         self.enabled &= starred;
+        true
+    }
+    fn revoke(&mut self, revision: u64) -> bool {
+        if self.revision != revision {
+            return false;
+        }
+        self.revision += 1;
+        self.enabled = false;
+        self.verified = None;
         true
     }
 }
 
 static STATE: Mutex<Lease> = Mutex::const_new(Lease {
     generation: 0,
+    revision: 0,
     verified: None,
     enabled: false,
 });
@@ -43,6 +54,7 @@ static STATE: Mutex<Lease> = Mutex::const_new(Lease {
 pub async fn begin_check() -> u64 {
     let mut state = STATE.lock().await;
     state.generation += 1;
+    state.revision += 1;
     state.generation
 }
 
@@ -53,10 +65,26 @@ fn destroy<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+pub(crate) async fn require_access(app: &AppHandle) -> Result<(), ()> {
+    let revision = STATE.lock().await.revision;
+    if crate::companion_star::has_access().await {
+        return Ok(());
+    }
+    let mut state = STATE.lock().await;
+    // A newer check owns the lease. An old failed access check must not clear it.
+    if state.revoke(revision) {
+        destroy(app);
+    }
+    Err(())
+}
+
 pub async fn finish_check(window: WebviewWindow, generation: u64, starred: bool) -> bool {
     let mut state = STATE.lock().await;
     if !state.finish(generation, starred) {
         return false;
+    }
+    if starred {
+        state.verified = crate::companion_star::verified_at();
     }
     if !starred {
         destroy(window.app_handle());
@@ -64,7 +92,11 @@ pub async fn finish_check(window: WebviewWindow, generation: u64, starred: bool)
         let app = window.app_handle().clone();
         let verified = state.verified;
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(TTL).await;
+            let remaining = verified
+                .and_then(|at| at.elapsed().ok())
+                .and_then(|age| TTL.checked_sub(age))
+                .unwrap_or_default();
+            tokio::time::sleep(remaining).await;
             let mut state = STATE.lock().await;
             if state.verified == verified {
                 state.verified = None;
@@ -93,13 +125,20 @@ pub struct PetOptions {
     pinned: bool,
     position: Option<[i32; 2]>,
     reset: bool,
+    #[serde(default)]
+    panel: bool,
 }
 
 // Physical work areas can start at negative coordinates and exclude the taskbar.
+#[cfg(test)]
 fn place(area: [i32; 4], size: i32, saved: Option<[i32; 2]>) -> PhysicalPosition<i32> {
+    place_rect(area, [size, size], saved)
+}
+
+fn place_rect(area: [i32; 4], dimensions: [i32; 2], saved: Option<[i32; 2]>) -> PhysicalPosition<i32> {
     let [x, y, width, height] = area;
-    let right = x + (width - size).max(0);
-    let bottom = y + (height - size).max(0);
+    let right = x + (width - dimensions[0]).max(0);
+    let bottom = y + (height - dimensions[1]).max(0);
     let [left, top] = saved.unwrap_or([right - 24, bottom - 24]);
     PhysicalPosition::new(left.clamp(x, right), top.clamp(y, bottom))
 }
@@ -111,8 +150,9 @@ fn configure(
     new: bool,
 ) -> tauri::Result<()> {
     let size = f64::from(options.size.clamp(128, 224));
+    let (width, height) = if options.panel { (320.0, size + 224.0) } else { (size, size) };
     pet.set_always_on_top(options.pinned)?;
-    pet.set_size(LogicalSize::new(size, size))?;
+    pet.set_size(LogicalSize::new(width, height))?;
     let saved = if options.reset {
         None
     } else if new {
@@ -134,9 +174,9 @@ fn configure(
             work.size.width as i32,
             work.size.height as i32,
         ];
-        pet.set_position(place(
+        pet.set_position(place_rect(
             area,
-            (size * monitor.scale_factor()).ceil() as i32,
+            [(width * monitor.scale_factor()).ceil() as i32, (height * monitor.scale_factor()).ceil() as i32],
             saved,
         ))?;
     }
@@ -150,6 +190,9 @@ pub async fn sync_desktop_pet(
 ) -> Result<(), ()> {
     if window.label() != MAIN_WINDOW_LABEL || crate::is_screenshot_demo() {
         return Err(());
+    }
+    if options.is_some() {
+        require_access(window.app_handle()).await?;
     }
     let mut state = STATE.lock().await;
     let app = window.app_handle();
@@ -207,6 +250,7 @@ pub async fn desktop_pet_action(window: WebviewWindow, action: PetAction) -> Res
     if matches!(action, PetAction::Close) {
         return window.close().map_err(|_| ());
     }
+    require_access(app).await?;
     let state = STATE.lock().await;
     if !state.enabled || !state.valid() || app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
         destroy(app);
@@ -245,6 +289,31 @@ mod tests {
         assert!(!state.valid());
     }
     #[test]
+    fn an_old_failed_access_check_cannot_revoke_a_new_verification() {
+        let mut state = Lease::default();
+        let revision = state.revision;
+        assert!(state.finish(state.generation, true));
+        state.enabled = true;
+        assert!(!state.revoke(revision));
+        assert!(state.valid());
+        assert!(state.enabled);
+    }
+    #[test]
+    fn revocation_closes_the_pet_without_cancelling_a_pending_reverification() {
+        let mut state = Lease {
+            generation: 2,
+            verified: Some(SystemTime::now() - TTL),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(state.revoke(state.revision));
+        assert!(!state.valid());
+        assert!(!state.enabled);
+        assert!(state.finish(2, true));
+        assert!(state.valid());
+        assert!(!state.enabled);
+    }
+    #[test]
     fn saved_positions_stay_inside_the_chosen_work_area() {
         let area = [-1920, -20, 1920, 1000];
         assert_eq!(place(area, 180, None), PhysicalPosition::new(-204, 776));
@@ -260,5 +329,11 @@ mod tests {
             place([0, 0, 100, 100], 180, None),
             PhysicalPosition::new(0, 0)
         );
+    }
+
+    #[test]
+    fn expanded_panel_fits_negative_monitor_coordinates_and_small_work_areas() {
+        assert_eq!(place_rect([-1920, 0, 1920, 1080], [320, 344], Some([-10, 1000])), PhysicalPosition::new(-320, 736));
+        assert_eq!(place_rect([100, 100, 200, 200], [320, 344], None), PhysicalPosition::new(100, 100));
     }
 }

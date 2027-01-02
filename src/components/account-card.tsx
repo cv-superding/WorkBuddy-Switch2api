@@ -8,6 +8,8 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
+import { PrivacyText } from "@/components/privacy";
+import { useHiddenBalance, usePrivacyMode } from "@/stores/privacy";
 import {
   Dialog,
   DialogContent,
@@ -148,7 +150,7 @@ function travelTooltip(status: TravelStatus): string {
 }
 
 /** 按旅行状态渲染标签：无 Buddy / 未旅行 / 旅行中 / 已结束。 */
-function travelChip(status: TravelStatus | undefined) {
+function travelChip(status: TravelStatus | undefined, privacy: boolean) {
   if (!status) return null;
   // 该档位不支持成长中心（国际版）：不显示任何旅行标签，避免误导
   if (status.supported === false) return null;
@@ -156,9 +158,12 @@ function travelChip(status: TravelStatus | undefined) {
     case "no-buddy":
       return <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("无 Buddy")}</Badge>;
     case "traveling":
-      return travelIconChip({ label: travelTooltip(status), tooltip: travelTooltip(status), variant: "secondary" });
-    case "finished":
-      return travelIconChip({ label: travelTooltip(status), tooltip: travelTooltip(status), variant: "success" });
+    case "finished": {
+      const tooltip = privacy
+        ? status.label === "finished" ? t("已结束") : t("旅行中")
+        : travelTooltip(status);
+      return travelIconChip({ label: tooltip, tooltip, variant: status.label === "finished" ? "success" : "secondary" });
+    }
     case "untraveled":
     default:
       return <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("未旅行")}</Badge>;
@@ -258,10 +263,13 @@ function formatResetClock(resetAt: number): string {
 export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, rateLimits = [], compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
+  const privacy = usePrivacyMode();
+  const hiddenBalance = useHiddenBalance();
   const accountRateLimits = rateLimitsForAccount(rateLimits, account);
 
   // 完整号码只认自填的 phoneNote：官方下发的是脱敏号（151****8951），复制出去没有意义。
   async function copyPhone() {
+    if (privacy) return;
     const full = (account.phoneNote ?? "").trim();
     if (!full) {
       toast.warning(t("官方只提供脱敏手机号，请在「账号信息」里填写完整号码"));
@@ -282,7 +290,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
   const notice = accountAccessNotice(account);
   const creditError = credit && !credit.ok ? creditFailureMessage(credit.error, account) : notice?.message;
-  const avatarClass = avatarTone(name);
+  const avatarClass = privacy ? "bg-muted text-muted-foreground" : avatarTone(name);
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
@@ -312,7 +320,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
       {isInternational(account) && todayCheckinActive === false && todayCheckedIn !== true && (
         <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("签到活动未开放")}</Badge>
       )}
-      {travelChip(travelStatus)}
+      {travelChip(travelStatus, privacy)}
       {notice ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -357,7 +365,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
 
   return (
     <TooltipProvider>
-      <article className={cn(
+      <article inert={privacy || undefined} className={cn(
         "@container/card flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs focus-within:ring-2 focus-within:ring-ring/25",
         workbuddyActive ? "border-primary/45" : "hover:border-input",
       )}>
@@ -365,14 +373,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         <div className={cn("absolute z-20", compact ? "right-3 top-3.5" : "right-3.5 top-3.5")}>
           {demoModeEnabled ? (
             <DemoAction>
-              <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={t("管理账号 {p0}", { p0: (name) })} title={t("更多账号操作")}>
+              <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={t("管理账号 {p0}", { p0: privacy ? t("匿名用户") : name })} title={t("更多账号操作")}>
                 <Ellipsis />
               </Button>
             </DemoAction>
           ) : (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={t("管理账号 {p0}", { p0: (name) })} title={t("更多账号操作")}>
+                <Button variant="ghost" size="icon" className={cn("rounded-lg text-muted-foreground hover:text-foreground", compact ? "size-7" : "size-8")} aria-label={t("管理账号 {p0}", { p0: privacy ? t("匿名用户") : name })} title={t("更多账号操作")}>
                   <Ellipsis />
                 </Button>
               </DropdownMenuTrigger>
@@ -419,9 +427,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
 
         {compact ? (
           <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2 @max-[22rem]/card:gap-x-2">
-            <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</span>
+            <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{privacy ? "•" : Array.from(name)[0]?.toUpperCase()}</span>
             <div className="flex min-w-0 items-center gap-1.5 @max-[22rem]/card:col-span-2 @max-[22rem]/card:pr-8">
-              <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
+              <h3 className="truncate text-[15px] font-semibold" title={privacy ? undefined : name}><PrivacyText>{name}</PrivacyText></h3>
               {(account.phoneNote || account.phoneNumber) && (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -525,10 +533,10 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           </div>
         ) : (
           <div className="flex min-w-0 items-center gap-3 pr-8">
-            <div aria-hidden className={cn("flex size-11 shrink-0 items-center justify-center rounded-full text-base font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</div>
+            <div aria-hidden className={cn("flex size-11 shrink-0 items-center justify-center rounded-full text-base font-semibold", avatarClass)}>{privacy ? "•" : Array.from(name)[0]?.toUpperCase()}</div>
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
-                <h3 className="truncate text-[15px] font-semibold leading-5" title={name}>{name}</h3>
+                <h3 className="truncate text-[15px] font-semibold leading-5" title={privacy ? undefined : name}><PrivacyText>{name}</PrivacyText></h3>
                 {(account.phoneNote || account.phoneNumber) && (
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -553,7 +561,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                 )}
               </div>
               {/* 悬停提示必须用脱敏后的身份：直接放完整邮箱会把卡片上的打码泄漏出去。 */}
-              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={accountIdentity(account)}>{accountIdentity(account)}</p>
+              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground" title={privacy ? undefined : accountIdentity(account)}><PrivacyText>{accountIdentity(account)}</PrivacyText></p>
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">{statusChips}</div>
             </div>
           </div>
@@ -566,19 +574,19 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         ) : !credit && !notice ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
         ) : !credit?.ok || account.credentialsEncrypted ? (
-          <div className={cn("flex min-w-0 items-center gap-2 py-3 text-sm", notice?.kind === "encrypted" ? "text-muted-foreground" : "text-destructive")} title={creditError}>
+          <div className={cn("flex min-w-0 items-center gap-2 py-3 text-sm", notice?.kind === "encrypted" ? "text-muted-foreground" : "text-destructive")} title={privacy ? undefined : creditError}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{creditError}</span>
+            <span className="min-w-0 truncate"><PrivacyText>{creditError}</PrivacyText></span>
           </div>
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="flex min-w-0 items-center gap-2 @max-[22rem]/card:basis-full">
                 <Sparkles className="size-4 shrink-0 text-primary" aria-hidden />
-                <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{credit.unlimited ? t("不限量") : formatCredits(credit.totalRemaining ?? 0)}</strong>
+                <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}><PrivacyText balance>{credit.unlimited ? t("不限量") : formatCredits(credit.totalRemaining ?? 0)}</PrivacyText></strong>
               </span>
               <span className="text-xs text-muted-foreground">{t("accounts.packCount", { count: resources.length })}</span>
-              <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" title={expiringAmount > 0 ? t("{p0} 积分将在 7 天内到期", { p0: (formatCredits(expiringAmount)) }) : resources[0]?.expireAt ? t("最近到期 {p0}", { p0: (formatCreditExpiry(resources[0].expireAt).replace(t(" 到期"), "")) }) : t("当前积分长期有效")}>
+              <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" title={privacy ? undefined : expiringAmount > 0 ? t("{p0} 积分将在 7 天内到期", { p0: (formatCredits(expiringAmount)) }) : resources[0]?.expireAt ? t("最近到期 {p0}", { p0: (formatCreditExpiry(resources[0].expireAt).replace(t(" 到期"), "")) }) : t("当前积分长期有效")}>
                 <Clock3 className="size-3.5 shrink-0" />
                 <span className="whitespace-nowrap tabular-nums">{creditUpdatedAt ? t("{p0} 更新", { p0: (formatCreditUpdatedAt(creditUpdatedAt)) }) : "—"}</span>
               </div>
@@ -597,14 +605,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                 const resourceName = resource.packageName || resource.packageCode || t("积分包");
                 const ratio = resource.total > 0 ? Math.min(100, Math.max(0, (resource.remaining / resource.total) * 100)) : 0;
                 return (
-                  <div key={`${resource.packageCode ?? "resource"}-${resource.expireAt ?? "none"}-${index}`} className="min-w-0" title={t("{p0} · 剩余 {p1} / {p2} · {p3}", { p0: (resourceName), p1: (formatCredits(resource.remaining)), p2: (formatCredits(resource.total)), p3: (formatCreditExpiry(resource.expireAt)) })}>
+                  <div key={`${resource.packageCode ?? "resource"}-${resource.expireAt ?? "none"}-${index}`} className="min-w-0" title={privacy ? undefined : t("{p0} · 剩余 {p1} / {p2} · {p3}", { p0: (resourceName), p1: (formatCredits(resource.remaining)), p2: (formatCredits(resource.total)), p3: (formatCreditExpiry(resource.expireAt)) })}>
                     <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-xs">
-                      <span className="font-semibold">{t("accounts.points", { amount: formatCredits(resource.remaining) })}</span>
-                      <span className="truncate text-muted-foreground">{resourceName}</span>
+                      <span className="font-semibold"><PrivacyText balance>{t("accounts.points", { amount: formatCredits(resource.remaining) })}</PrivacyText></span>
+                      <span className="truncate text-muted-foreground"><PrivacyText>{resourceName}</PrivacyText></span>
                       <span className={cn("whitespace-nowrap", expiryClass(resource.expired, resource.expiringSoon))}>{formatCreditExpiry(resource.expireAt)}</span>
                     </div>
                     <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden>
-                      <div className={cn("h-full rounded-full", resource.expired ? "bg-destructive" : resource.expiringSoon ? "bg-orange-500 dark:bg-orange-400" : "bg-primary")} style={{ width: `${ratio}%` }} />
+                      <div className={cn("h-full rounded-full", resource.expired ? "bg-destructive" : resource.expiringSoon ? "bg-orange-500 dark:bg-orange-400" : "bg-primary")} style={{ width: `${ratio}%`, visibility: hiddenBalance ? "hidden" : undefined }} />
                     </div>
                   </div>
                 );

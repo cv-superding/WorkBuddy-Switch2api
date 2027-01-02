@@ -1,21 +1,25 @@
 import { useId, type Ref } from "react";
 import { SCARVES, SCENE_MILESTONES, type Companion } from "@/lib/companion";
+import type { CometMood } from "@/lib/comet-behavior";
 import "./comet-cat.css";
 
 type Props = Pick<Companion, "scarf" | "accessory"> & {
   sceneDays?: number;
-  mood?: "awake" | "sleep" | "alert" | "happy";
+  mood?: CometMood;
+  animated?: boolean;
+  reducedMotion?: boolean;
   className?: string;
   ref?: Ref<SVGSVGElement>;
 };
 
 /** The small launcher and the illustrated report use the same cat. Keep SVG refs local to each instance. */
-export function CometCat({ scarf, accessory, sceneDays, mood = "awake", className, ref }: Props) {
+export function CometCat({ scarf, accessory, sceneDays, mood = "awake", animated = false, reducedMotion = false, className, ref }: Props) {
   const id = useId();
   const scene = sceneDays !== undefined;
   const [trees, cabin, stars] = SCENE_MILESTONES;
   return (
-    <svg ref={ref} xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className={className}
+    <svg ref={ref} xmlns="http://www.w3.org/2000/svg" aria-hidden="true" data-mood={mood}
+      className={[className, animated ? "comet-character" : "", reducedMotion ? "comet-motion-reduced" : ""].filter(Boolean).join(" ")}
       viewBox={scene ? "0 0 288 210" : "46 0 193 201"}>
       <defs>
         <linearGradient id={`${id}-hill`}><stop stopColor="var(--peak)" stopOpacity="0"/><stop offset=".44" stopColor="var(--peak)"/></linearGradient>
@@ -47,8 +51,8 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
         )}
         <ellipse cx="150" cy="189" rx="89" ry="10" fill="#28644d" opacity=".21"/>
       </>}
-      <g stroke="#3c352e" strokeLinecap="round" strokeLinejoin="round" strokeWidth="3.1">
-        <g className={mood === "sleep" ? "comet-tail" : undefined}>
+      <g className="comet-actor" stroke="#3c352e" strokeLinecap="round" strokeLinejoin="round" strokeWidth="3.1">
+        <g className="comet-tail-motion">
           <path d="M157 166Q188 180 205 162C217 150 197 134 211 128C231 118 245 158 224 176C208 191 186 194 158 184Z" fill="#f5a65b"/>
           <path d="M211 144Q219 139 229 141C223 120 202 125 211 144Z" fill="#fff4d8" stroke="none"/>
           <path d="M209 155Q216 151 223 157M201 166Q209 166 211 175" fill="none" stroke="#c56b39" strokeWidth="4"/>
@@ -60,6 +64,7 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
         <path d="M174 112Q199 101 213 112L203 119L211 126Q191 129 176 120Z" fill={SCARVES[scarf]}/>
         <path d="M90 105Q73 124 98 131Q131 141 171 130Q193 125 181 107Z" fill={SCARVES[scarf]}/>
         <path d="M89 120Q130 135 178 119" stroke="white" strokeOpacity=".45" fill="none" strokeWidth="2"/>
+        <g className="comet-head-motion">
         <path d="M74 67Q69 49 79 30Q83 20 100 35L110 43Q133 37 151 43Q170 23 180 25Q188 28 189 65C210 97 189 121 134 122C82 124 51 104 74 67Z" fill="#fff4d8"/>
         <path d="M75 69Q71 51 81 30Q85 25 100 38L109 45Q122 42 130 43Q121 65 103 68Q86 70 75 81Z" fill="#f5a65b" stroke="none"/>
         <path d="M141 43Q145 44 152 45Q172 27 179 27Q187 34 187 68L190 76Q159 62 146 60Z" fill="#f5a65b" stroke="none"/>
@@ -67,10 +72,10 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
         <path d="M119 43L121 51M130 42L131 53M141 43L140 50" stroke="#cc7039" strokeWidth="3.5"/>
         <path d="M81 85L62 81M80 92L60 95M184 84L204 80M185 91L205 94" strokeWidth="2.2"/>
         <g stroke="none" fill="#fa9b7e" opacity=".7"><ellipse cx="94" cy="94" rx="9" ry="4.6"/><ellipse cx="168" cy="94" rx="9" ry="4.6"/></g>
-        {mood === "sleep" || mood === "happy" ? (
-          <path d={mood === "happy" ? "M98 82Q105 71 112 82M149 82Q156 71 163 82" : "M98 81Q105 89 112 81M149 81Q156 89 163 81"} fill="none" />
+        {mood === "sleep" || mood === "happy" || mood === "eat" || mood === "stretch" ? (
+          <path d={mood !== "sleep" ? "M98 82Q105 71 112 82M149 82Q156 71 163 82" : "M98 81Q105 89 112 81M149 81Q156 89 163 81"} fill="none" />
         ) : (
-          <g fill="#3c352e" stroke="none"><ellipse cx="105" cy="81" rx="5.2" ry="7.6"/><ellipse cx="156" cy="81" rx="5.2" ry="7.6"/><g fill="white"><circle cx="103.5" cy="78.5" r="1.8"/><circle cx="154.5" cy="78.5" r="1.8"/></g></g>
+          <g className="comet-gaze"><g className="comet-eyes" fill="#3c352e" stroke="none"><ellipse cx="105" cy="81" rx="5.2" ry="7.6"/><ellipse cx="156" cy="81" rx="5.2" ry="7.6"/><g fill="white"><circle cx="103.5" cy="78.5" r="1.8"/><circle cx="154.5" cy="78.5" r="1.8"/></g></g></g>
         )}
         <path d="M127 88Q131 87 135 88L131 92Z" fill="#e58067" strokeWidth="2"/><path d="M131 92C131 99 121 100 120 95M131 92C131 99 141 100 142 95" fill="none" strokeWidth="2.5"/>
         {accessory === "hat" && (
@@ -86,12 +91,13 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
             <path d="M120 80Q131 74 141 80M88 78L75 72M173 78L187 72" />
           </g>
         )}
+        </g>
         {mood === "alert" ? (
           <g stroke="#904f24">
             <rect x="95" y="124" width="73" height="54" rx="9" fill="#ffdc71" />
             <path d="M131 136V151M131 163V164" strokeWidth="6" />
           </g>
-        ) : accessory === "laptop" ? (
+        ) : accessory === "laptop" || mood === "working" ? (
           <g stroke="#364966">
             <path d="M81 127H181L173 179H89Z" fill="#b6cfee" />
             <path d="M75 177H187Q187 185 179 185H83Q75 185 75 177Z" fill="#e2ebfa" />
@@ -102,8 +108,15 @@ export function CometCat({ scarf, accessory, sceneDays, mood = "awake", classNam
           <path d="M124 121Q131 105 139 122L146 134L163 137Q175 140 165 151L153 162L155 179Q155 191 144 185L131 178L116 185Q104 191 106 177L108 162L96 150Q87 139 101 137L117 134Z" fill={`url(#${id}-gold)`} stroke="#a85e26" strokeWidth="2.8"/>
           <path d="M124 134L131 122M117 142L106 144" fill="none" stroke="#fffae3" strokeWidth="3.6"/>
         </>}
-        <path d="M87 137C100 130 112 138 111 148C109 160 94 163 83 152M173 137C161 130 149 138 150 148C152 160 167 163 179 152" fill="#fff4d8" strokeWidth="2.8"/>
-        <path d="M106 143L110 142M106 150L110 150M151 142L155 143M151 150L155 150" fill="none" strokeWidth="1.8"/>
+        <g className="comet-paws"><path d="M87 137C100 130 112 138 111 148C109 160 94 163 83 152M173 137C161 130 149 138 150 148C152 160 167 163 179 152" fill="#fff4d8" strokeWidth="2.8"/>
+        <path d="M106 143L110 142M106 150L110 150M151 142L155 143M151 150L155 150" fill="none" strokeWidth="1.8"/></g>
+      </g>
+      <g className="comet-props">
+        {mood === "sleep" && <g className="comet-sleep-sign" fill="#7896aa" fontFamily="system-ui" fontWeight="700"><text x="192" y="67" fontSize="16">z</text><text x="207" y="49" fontSize="23">Z</text></g>}
+        {mood === "happy" && <path className="comet-heart" d="M207 61C192 51 196 39 204 43Q207 45 210 42C219 39 225 51 207 61Z" fill="#ee8fa3"/>}
+        {mood === "eat" && <g className="comet-fish" fill="#81b9c4" stroke="#4d8d9e" strokeWidth="1.4"><path d="M73 144Q87 128 101 144Q87 160 73 144L64 134V154Z"/><circle cx="95" cy="142" r="1.5" fill="#fff" stroke="none"/></g>}
+        {mood === "play" && <g className="comet-ball"><circle cx="206" cy="174" r="12" fill="#efa36e"/><path d="M198 165Q211 175 199 184M215 168L198 178" fill="none" stroke="#ffe8bf" strokeWidth="2"/></g>}
+        {mood === "working" && <g className="comet-thinking" fill="#559b8a"><circle cx="195" cy="56" r="3"/><circle cx="206" cy="50" r="3"/><circle cx="217" cy="45" r="3"/></g>}
       </g>
       {scene && (
         <g fill="var(--sun)"><use href={`#${id}-twinkle`} transform="translate(50 187) scale(.68)"/><use href={`#${id}-twinkle`} transform="translate(239 183) scale(.84)"/><circle cx="248" cy="179" r="2"/><circle cx="201" cy="194" r="1.6"/></g>

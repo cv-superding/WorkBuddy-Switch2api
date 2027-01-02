@@ -7,6 +7,7 @@
 //! 1. 主端点：release 资产的 updater manifest（下载不计 API 配额）；
 //! 2. 兜底端点：`/releases/latest` 的 302 `Location` 头解析 tag；
 //! 3. 成功结果缓存 30 分钟，手动检查绕过缓存。
+//! manifest 与发布页重定向并发检查，下载域名不可达时不会阻塞兜底。
 //! manifest 缺少说明时，独立限时请求公开 Release API 补取正文。
 
 use serde_json::{json, Value};
@@ -26,6 +27,7 @@ pub const GITHUB_REPO: &str = "WorkBuddy-Switch2api";
 
 const CACHE_TTL_SECS: i64 = 30 * 60;
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
 const RELEASE_NOTES_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 进程级内存缓存，只缓存 ok=true 的结果；失败不写缓存。
@@ -233,7 +235,18 @@ async fn fetch_manifest_version(
     headers.insert("User-Agent".to_string(), "wb-switch".to_string());
     let mut last_err = "更新清单解析失败".to_string();
     for url in updater_manifest_urls(owner, repo, std::env::consts::OS, std::env::consts::ARCH) {
-        let resp = http_request_with_proxy(&url, "GET", None, Some(&headers), proxy).await;
+        let resp = match with_update_timeout(
+            UPDATE_SOURCE_TIMEOUT,
+            http_request_with_proxy(&url, "GET", None, Some(&headers), proxy),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                last_err = "更新清单请求超时".to_string();
+                continue;
+            }
+        };
         let version = resp.get("version").and_then(|v| v.as_str()).unwrap_or("");
         if !version.trim().is_empty() {
             return Ok(resp);
@@ -294,7 +307,7 @@ async fn fetch_latest_tag(
     Ok(tag)
 }
 
-async fn fetch_update_info(
+async fn fetch_manifest_info(
     owner: &str,
     repo: &str,
     proxy: Option<&str>,
@@ -302,38 +315,47 @@ async fn fetch_update_info(
     current: &str,
 ) -> Result<Value, (String, i64)> {
     // 主端点：updater manifest（release 资产下载，不计 GitHub API 配额）。
-    if let Ok(manifest) = fetch_manifest_version(owner, repo, proxy).await {
-        let version = manifest
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let latest = version.strip_prefix('v').unwrap_or(version).to_string();
-        let tag = format!("v{latest}");
-        let release_name = manifest
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&tag)
-            .to_string();
-        let published_at = manifest
-            .get("pub_date")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        return Ok(json!({
-            "ok": true,
-            "current": current,
-            "latest": latest,
-            "latestTag": tag,
-            "hasUpdate": compare_versions(&latest, current) > 0,
-            "releaseName": release_name,
-            "notes": manifest.get("notes").and_then(Value::as_str).unwrap_or(""),
-            "releaseUrl": release_url,
-            "publishedAt": published_at,
-            "checkedAt": now_secs(),
-        }));
-    }
+    let manifest = fetch_manifest_version(owner, repo, proxy)
+        .await
+        .map_err(|error| (error, -1))?;
+    let version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let latest = version.strip_prefix('v').unwrap_or(version).to_string();
+    let tag = format!("v{latest}");
+    let release_name = manifest
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&tag)
+        .to_string();
+    let published_at = manifest
+        .get("pub_date")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok(json!({
+        "ok": true,
+        "current": current,
+        "latest": latest,
+        "latestTag": tag,
+        "hasUpdate": compare_versions(&latest, current) > 0,
+        "releaseName": release_name,
+        "notes": manifest.get("notes").and_then(Value::as_str).unwrap_or(""),
+        "releaseUrl": release_url,
+        "publishedAt": published_at,
+        "checkedAt": now_secs(),
+    }))
+}
 
-    // 兜底端点：`/releases/latest` 的 302 Location 头解析 tag（仅 manifest 失败时）。
+async fn fetch_tag_info(
+    owner: &str,
+    repo: &str,
+    proxy: Option<&str>,
+    release_url: &str,
+    current: &str,
+) -> Result<Value, (String, i64)> {
+    // 发布页与下载域名独立访问，不必等所有 manifest 下载失败。
     let tag = fetch_latest_tag(owner, repo, proxy).await?;
     let latest = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     Ok(json!({
@@ -347,6 +369,41 @@ async fn fetch_update_info(
         "releaseUrl": release_url,
         "checkedAt": now_secs(),
     }))
+}
+
+async fn fetch_update_info(
+    owner: &str,
+    repo: &str,
+    proxy: Option<&str>,
+    release_url: &str,
+    current: &str,
+) -> Result<Value, (String, i64)> {
+    first_success(
+        fetch_manifest_info(owner, repo, proxy, release_url, current),
+        fetch_tag_info(owner, repo, proxy, release_url, current),
+    )
+    .await
+}
+
+// A failed or stalled source must not hide a successful alternate source.
+// Dropping the unfinished future cancels its outstanding network request.
+async fn first_success<T>(
+    primary: impl std::future::Future<Output = Result<T, (String, i64)>>,
+    fallback: impl std::future::Future<Output = Result<T, (String, i64)>>,
+) -> Result<T, (String, i64)> {
+    tokio::pin!(primary, fallback);
+    tokio::select! {
+        result = &mut primary => match result {
+            Ok(value) => Ok(value),
+            Err((primary_error, _)) => fallback.await
+                .map_err(|(error, code)| (format!("{primary_error}; {error}"), code)),
+        },
+        result = &mut fallback => match result {
+            Ok(value) => Ok(value),
+            Err((fallback_error, code)) => primary.await
+                .map_err(|(error, _)| (format!("{error}; {fallback_error}"), code)),
+        },
+    }
 }
 
 fn needs_release_notes(result: &Value) -> bool {
@@ -647,6 +704,65 @@ mod tests {
             Some("http://new-proxy.test:8080")
         );
         assert_eq!(effective_update_proxy(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_manifest_does_not_block_release_redirect() {
+        let result = with_update_timeout(
+            Duration::from_millis(100),
+            first_success(
+                std::future::pending::<Result<&str, (String, i64)>>(),
+                async { Ok("1.9.9") },
+            ),
+        )
+        .await;
+        assert_eq!(result, Ok(Ok("1.9.9")));
+    }
+
+    #[tokio::test]
+    async fn stalled_redirect_does_not_block_manifest() {
+        let result = with_update_timeout(
+            Duration::from_millis(100),
+            first_success(async { Ok("1.9.9") }, std::future::pending()),
+        )
+        .await;
+        assert_eq!(result, Ok(Ok("1.9.9")));
+    }
+
+    #[tokio::test]
+    async fn failed_source_still_waits_for_successful_alternative() {
+        let result = first_success(
+            async { Err(("asset unreachable".to_string(), -1)) },
+            async {
+                tokio::task::yield_now().await;
+                Ok("1.9.9")
+            },
+        )
+        .await;
+        assert_eq!(result, Ok("1.9.9"));
+
+        let result = first_success(
+            async {
+                tokio::task::yield_now().await;
+                Ok("1.9.9")
+            },
+            async { Err(("redirect unreachable".to_string(), -1)) },
+        )
+        .await;
+        assert_eq!(result, Ok("1.9.9"));
+    }
+
+    #[tokio::test]
+    async fn all_sources_failed_preserves_both_errors_and_fallback_status() {
+        let result = first_success::<()>(
+            async { Err(("asset unreachable".to_string(), -1)) },
+            async { Err(("release unavailable".to_string(), 503)) },
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(("asset unreachable; release unavailable".to_string(), 503))
+        );
     }
 
     #[tokio::test]

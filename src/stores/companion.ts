@@ -12,7 +12,7 @@ const STAR_RESULTS = ["starred", "unstarred", "missingCli", "loginRequired", "un
 type StarResult = typeof STAR_RESULTS[number];
 const AUTO_CHECK_KEY = "wb-switch:comet:check-on-start";
 const PAUSE_KEY = "wb-switch:comet:paused";
-const RECHECK_MS = 10 * 60_000;
+const RECHECK_MS = 15 * 24 * 60 * 60_000;
 
 interface State {
   companion: Companion;
@@ -38,9 +38,10 @@ export const useCompanion = create<State>(() => ({
   star: "locked", checking: false,
 }));
 
-let lastCheck = -Infinity;
+let recheckAt = 0;
 let verificationVersion = 0;
 let sessionCheck: boolean | undefined;
+let pendingCheck: { version: number; promise: Promise<void> } | null = null;
 
 function wantsCheck() {
   if (sessionCheck !== undefined) return sessionCheck;
@@ -56,21 +57,39 @@ function invalidateVerification() {
   return { star: "locked", checking: false } as const;
 }
 
-// Only a fresh response can unlock the pet. Storage remembers permission to recheck.
-export async function checkCompanionStar() {
-  const { companion, checking } = useCompanion.getState();
-  if (demoModeEnabled || !("__TAURI_INTERNALS__" in window) || !companion.enabled || checking) return;
+// Page access can be verified while growth recording is paused.
+export function checkCompanionStar(force = false, fromPage = false): Promise<void> {
+  const { companion } = useCompanion.getState();
+  if (demoModeEnabled || !("__TAURI_INTERNALS__" in window) || !window.__TAURI_INTERNALS__ || (!companion.enabled && !fromPage)) return Promise.resolve();
+  const version = verificationVersion;
+  if (pendingCheck?.version === version) return pendingCheck.promise;
+  const promise = verifyCompanionStar(force);
+  pendingCheck = { version, promise };
+  const clear = () => {
+    if (pendingCheck?.promise === promise) pendingCheck = null;
+  };
+  void promise.then(clear, clear);
+  return promise;
+}
+
+async function verifyCompanionStar(force: boolean) {
   const version = verificationVersion;
   useCompanion.setState({ checking: true });
   let star: StarResult;
+  let expiresAt: number | null = null;
   try {
-    const reply = await invoke<unknown>("check_companion_star");
+    const reply = await invoke<unknown>("check_companion_star", { force });
     star = STAR_RESULTS.find(value => value === reply) ?? "unavailable";
+    if (star === "starred" && version === verificationVersion) {
+      expiresAt = await invoke<number | null>("companion_star_expires_at").catch(() => null);
+    }
   } catch {
     star = "unavailable";
   }
   if (version !== verificationVersion) return;
-  lastCheck = Date.now();
+  recheckAt = star === "starred"
+    ? typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > Date.now() ? expiresAt : Date.now() + RECHECK_MS
+    : Date.now() + 60_000;
   if (star === "starred" || star === "unstarred") {
     sessionCheck = star === "starred";
     try {
@@ -163,13 +182,13 @@ export function watchCompanion() {
   window.addEventListener("storage", sync);
   function recheck() {
     const { companion } = useCompanion.getState();
-    if (!companion.enabled || (document.hidden && !useDesktopPet.getState().prefs.enabled) || Date.now() - lastCheck < 60_000) return;
+    if (!companion.enabled || (document.hidden && !useDesktopPet.getState().prefs.enabled) || Date.now() < recheckAt) return;
     if (wantsCheck()) void checkCompanionStar();
   }
-  if (!("__TAURI_INTERNALS__" in window)) return () => window.removeEventListener("storage", sync);
+  if (!("__TAURI_INTERNALS__" in window) || !window.__TAURI_INTERNALS__) return () => window.removeEventListener("storage", sync);
   const stopDesktopPet = watchDesktopPet(useCompanion);
   recheck();
-  const timer = window.setInterval(recheck, RECHECK_MS);
+  const timer = window.setInterval(recheck, 60_000);
   window.addEventListener("focus", recheck);
   document.addEventListener("visibilitychange", recheck);
   return () => {

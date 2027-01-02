@@ -6,6 +6,38 @@ const account = (id, nickname = id) => ({ id, uid: id, nickname, edition: "domes
 const snapshot = (id, nickname = id) => ({ accounts: [account(id, nickname)] });
 const credit = (used = 20) => ({ ok: true, total_quota: 100, total_used: used });
 
+test("a stalled client probe does not block the first account list or its completion", async (t) => {
+  const f = await setup(t);
+  const status = deferred();
+  f.mockApi("getStatus", () => status.promise);
+  let completed = false;
+  const load = f.store.getState().fetchAll().then(() => { completed = true; });
+  f.accounts[0].resolve(snapshot("local"));
+  await settle();
+  assert.equal(completed, true);
+  assert.equal(f.store.getState().loading, false);
+  assert.equal(f.store.getState().initialized, true);
+  assert.equal(f.store.getState().accounts[0].id, "local");
+  status.reject(new Error("process discovery failed"));
+  await load; await settle();
+  assert.equal(f.store.getState().error, null);
+});
+
+test("reopening a known account library keeps its snapshot visible, including an empty library", async (t) => {
+  const f = await setup(t);
+  const first = f.store.getState().fetchAll();
+  f.accounts[0].resolve(snapshot("cached")); await first;
+  const second = f.store.getState().fetchAll();
+  assert.equal(f.store.getState().loading, false);
+  assert.equal(f.store.getState().accounts[0].id, "cached");
+  f.accounts[1].resolve({ accounts: [] }); await second;
+  const third = f.store.getState().fetchAll();
+  assert.equal(f.store.getState().loading, false);
+  assert.deepEqual(f.store.getState().accounts, []);
+  f.accounts[2].resolve(snapshot("external")); await third;
+  assert.equal(f.store.getState().accounts[0].id, "external");
+});
+
 async function setup(t) {
   const fixture = await loadAccountDialogs(t);
   const accounts = []; const credits = [];

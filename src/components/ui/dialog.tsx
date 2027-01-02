@@ -3,9 +3,12 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { XIcon } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { usePrivacyOverlay, type PrivacyOverlayProps } from "@/lib/privacy-overlay";
 
-function Dialog({ ...props }: React.ComponentProps<typeof DialogPrimitive.Root>) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />;
+function Dialog({ open, defaultOpen, onOpenChange, privacySafe, ...props
+}: React.ComponentProps<typeof DialogPrimitive.Root> & Pick<PrivacyOverlayProps, "privacySafe">) {
+  const visibility = usePrivacyOverlay({ open, defaultOpen, onOpenChange, privacySafe });
+  return <DialogPrimitive.Root data-slot="dialog" {...props} {...visibility} />;
 }
 
 function DialogTrigger({ ...props }: React.ComponentProps<typeof DialogPrimitive.Trigger>) {

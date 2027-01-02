@@ -93,9 +93,10 @@ test("overlapping account loads still share the in-flight status request", async
   requests[1].resolve(snapshot("second"));
   await settle();
   assert.equal(calls.filter(({ name }) => name === "getStatus").length, 1);
-  assert.equal(store.getState().loading, true);
+  assert.equal(store.getState().loading, false, "the local list renders without waiting for process discovery");
   status.resolve({ running: true });
   await Promise.all([first, second]);
+  await settle();
   assert.equal(store.getState().status.running, true);
   assert.equal(store.getState().accounts[0].id, "second");
 });

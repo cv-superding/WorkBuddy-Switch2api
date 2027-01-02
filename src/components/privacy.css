@@ -1,0 +1,92 @@
+.privacy-workspace {
+  position: relative;
+  min-width: 0;
+}
+
+.privacy-workspace[data-privacy-blocked] > .privacy-workspace-content {
+  visibility: hidden;
+}
+
+.privacy-workspace[data-privacy-blocked] .privacy-workspace-content [data-slot="card"],
+.privacy-region[data-private] .privacy-region-content [data-slot="card"] {
+  position: relative;
+}
+
+/* Show only an empty card silhouette. Making the Card itself visible would
+   also reveal any direct text node, so only its empty pseudo-element is shown. */
+.privacy-workspace[data-privacy-blocked] .privacy-workspace-content [data-slot="card"]::after,
+.privacy-region[data-private] .privacy-region-content [data-slot="card"]::after {
+  position: absolute;
+  inset: 0;
+  visibility: visible;
+  border: 1px solid var(--border);
+  border-radius: inherit;
+  background: var(--card);
+  content: "";
+  pointer-events: none;
+}
+
+.privacy-workspace-cover {
+  position: absolute;
+  inset: 0;
+  padding: 2rem 1rem;
+}
+
+.privacy-workspace-message {
+  position: sticky;
+  top: 7rem;
+  display: flex;
+  min-height: min(50vh, 24rem);
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  text-align: center;
+}
+
+.privacy-text {
+  position: relative;
+  display: inline-grid;
+  min-width: 0;
+  vertical-align: baseline;
+}
+
+.privacy-text-content {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.privacy-text[data-private] > .privacy-text-content {
+  visibility: hidden;
+}
+
+.privacy-text-mask {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  letter-spacing: .08em;
+}
+
+.privacy-region {
+  position: relative;
+  min-width: 0;
+}
+
+.privacy-region[data-private] > .privacy-region-content {
+  visibility: hidden;
+}
+
+.privacy-region-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  color: var(--muted-foreground);
+  font-size: .75rem;
+  pointer-events: none;
+}

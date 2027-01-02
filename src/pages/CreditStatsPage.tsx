@@ -4,6 +4,7 @@ import { createCreditStatsLoader, isCreditScanCurrent, officialUsageForScan, typ
 import { rangeBounds, scanDateKey, type RangeKey } from "@/lib/stats-range";
 import { StatsDateRange, StatsRangePicker } from "@/components/stats-range";
 import { StatMetric, StatMetrics } from "@/components/stats-metrics";
+import { useCachedCreditStatistics } from "@/lib/use-statistics-cache";
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
 import { Bar, BarChart, CartesianGrid, Rectangle, XAxis, YAxis } from "recharts";
 import {
@@ -24,6 +25,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
+import { PrivacyRegion, PrivacyText } from "@/components/privacy";
 import {
   Card,
   CardContent,
@@ -972,7 +974,9 @@ function UnselectedRecentEvents({ events }: { events: CreditStatsEvent[] }) {
 
 /** 打开页面时复用 30 分钟内的统计。演示模式不触发自动刷新。 */
 const statistics = createCreditStatsLoader(async (refresh) => {
-  await useAccountsStore.getState().fetchAll();
+  // Local statistics do not depend on client discovery or per-account requests.
+  if (!refresh) return api.getCreditStatistics(false, true);
+  await useAccountsStore.getState().fetchAll(true);
   const { error, accounts, refreshCredits } = useAccountsStore.getState();
   if (error) throw new Error(error);
   if (refresh && accounts.length > 0) {
@@ -983,9 +987,11 @@ const statistics = createCreditStatsLoader(async (refresh) => {
 
 export default function CreditStatsPage() {
   useLang();
-  const { accounts, creditMap, creditLoadingMap } = useAccountsStore();
-  const [stats, setStats] = useState(statistics.current);
-  const [loading, setLoading] = useState(!statistics.current);
+  const { accounts, creditMap, creditLoadingMap, fetchAll } = useAccountsStore();
+  const cachedStats = useCachedCreditStatistics();
+  const [loadedStats, setStats] = useState(() => api.getCachedCreditStatistics() ?? statistics.current);
+  const stats = cachedStats ?? loadedStats;
+  const [loading, setLoading] = useState(() => !statistics.current && !api.getCachedCreditStatistics());
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async (action: CreditStatsAction) => {
@@ -1001,8 +1007,9 @@ export default function CreditStatsPage() {
   }, []);
 
   useEffect(() => {
+    void fetchAll();
     void load("open");
-  }, [load]);
+  }, [load, fetchAll]);
 
   useEffect(() => {
     if (!stats || loading) return;
@@ -1050,13 +1057,19 @@ export default function CreditStatsPage() {
           <CircleAlert />
           <AlertTitle>{t("统计加载失败")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
-            <span>{error}</span>
+            <PrivacyText>{error}</PrivacyText>
             <Button size="sm" variant="outline" onClick={() => void load("retry")} disabled={loading}>
               {t("重试")}
             </Button>
           </AlertDescription>
         </Alert>
       )}
+
+      {stats && !stats.officialUsage && <Alert className="mb-5">
+        <CircleAlert />
+        <AlertTitle>{t("官方用量尚未同步")}</AlertTitle>
+        <AlertDescription>{t("当前显示本地观察数据。点击“刷新统计”可同步官方用量。")}</AlertDescription>
+      </Alert>}
 
       {loading && !stats ? (
         <div className="flex items-center gap-2 py-20 text-sm text-muted-foreground">
@@ -1093,7 +1106,7 @@ export default function CreditStatsPage() {
                   : t("今日、近 7 天和本月消耗将使用本地观察口径；官方接口恢复后刷新即可重新同步。")}
                 {officialUsage.errors.length > 0 && (
                   <span className="text-xs text-amber-900/75">
-                    {officialUsage.errors.map((item) => `${item.accountName}: ${item.error}`).join("；")}
+                    <PrivacyText>{officialUsage.errors.map((item) => `${item.accountName}: ${item.error}`).join("；")}</PrivacyText>
                   </span>
                 )}
               </AlertDescription>
@@ -1105,22 +1118,22 @@ export default function CreditStatsPage() {
               <StatMetric
                 icon={Sparkles}
                 label={t("剩余积分")}
-                value={formatCredits(stats.summary.currentRemaining)}
+                value={<PrivacyText balance>{formatCredits(stats.summary.currentRemaining)}</PrivacyText>}
               />
               <StatMetric
                 icon={TrendingDown}
                 label={t("今日消耗")}
-                value={formatCredits(official ? official.summary.usageToday : stats.summary.usageToday)}
+                value={<PrivacyText balance>{formatCredits(official ? official.summary.usageToday : stats.summary.usageToday)}</PrivacyText>}
               />
               <StatMetric
                 icon={CalendarDays}
                 label={t("近 7 天消耗")}
-                value={formatCredits(official ? official.summary.usage7Days : stats.summary.usage7Days)}
+                value={<PrivacyText balance>{formatCredits(official ? official.summary.usage7Days : stats.summary.usage7Days)}</PrivacyText>}
               />
               <StatMetric
                 icon={CalendarRange}
                 label={t("本月消耗")}
-                value={formatCredits(official ? official.summary.usageThisMonth : stats.summary.usageThisMonth)}
+                value={<PrivacyText balance>{formatCredits(official ? official.summary.usageThisMonth : stats.summary.usageThisMonth)}</PrivacyText>}
               />
             </StatMetrics>
           </Card>
@@ -1133,27 +1146,27 @@ export default function CreditStatsPage() {
             </Alert>
           )}
 
-          <TrendChart
+          <PrivacyRegion><TrendChart
             stats={stats}
             officialUsage={officialUsage}
-          />
+          /></PrivacyRegion>
 
           {official && (
-            <ModelBreakdown
+            <PrivacyRegion><ModelBreakdown
               officialUsage={official}
-            />
+            /></PrivacyRegion>
           )}
 
           {/* 与下方「积分明细」重复，先隐藏。
           <AccountTable stats={stats} officialUsage={officialUsage} selectedId={selectedId} onSelect={setSelectedId} />
           */}
 
-          <SelectedAccountDetails
+          <PrivacyRegion><SelectedAccountDetails
             stats={stats}
             officialUsage={officialUsage}
             creditMap={creditMap}
             creditLoadingMap={creditLoadingMap}
-          />
+          /></PrivacyRegion>
         </div>
       ) : (
         <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">

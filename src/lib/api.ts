@@ -352,6 +352,24 @@ const LIVE_READS = new Set([
 
 type ReadCacheEntry = { at: number; value: unknown };
 const readCache = new Map<string, ReadCacheEntry>();
+const statisticsListeners = new Set<() => void>();
+
+/** Publish background revalidation to mounted statistics views. */
+export function subscribeStatistics(listener: () => void) {
+  statisticsListeners.add(listener);
+  return () => { statisticsListeners.delete(listener); };
+}
+
+function publishRead(key: string, value: unknown) {
+  readCache.set(key, { at: Date.now(), value });
+  if (key.startsWith("get_token_statistics") || key === "get_credit_statistics") {
+    for (const listener of statisticsListeners) listener();
+  }
+}
+// StrictMode mounts and separate views can request the same expensive scan
+// before its first response. Share that work, including stale revalidation.
+const pendingReads = new Map<string, Promise<unknown>>();
+const remoteCreditReads = new WeakSet<Promise<unknown>>();
 // 刷新与旧请求可能乱序完成。只让最后发出的同键请求更新缓存。
 const latestRead = new Map<string, symbol>();
 // In-flight reads may outlive writes. Only the generation that started a read may publish it.
@@ -367,6 +385,7 @@ export function invalidateApiCache(): void {
   readGeneration += 1;
   latestRead.clear();
   readCache.clear();
+  pendingReads.clear();
 }
 
 function dispatch<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -379,7 +398,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
       throw new Error(DEMO_UNAVAILABLE_MESSAGE);
     }
     if (!DEMO_READ_COMMANDS.has(cmd)) throw new Error(DEMO_UNAVAILABLE_MESSAGE);
-    return screenshotDemoResponse(cmd, args) as T;
+    const value = screenshotDemoResponse(cmd, args) as T;
+    if (CACHEABLE_READS.has(cmd)) publishRead(readCacheKey(cmd, args), value);
+    return value;
   }
 
   // 不在两个名单里的命令一律当成**写操作** → 清空缓存。
@@ -402,17 +423,31 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
   const forceFresh = fresh || args?.refresh === true;
 
   if (!forceFresh && hit && age <= FRESH_MS) return hit.value as T;
+  const existing = pendingReads.get(key);
+  if (existing && remoteCreditReads.has(existing) && args?.refresh !== true) {
+    // A local overview read must not join an account-by-account remote sync.
+    // Leave that sync's publication token intact so its newer official data
+    // still becomes the shared snapshot when it finishes.
+    return dispatch<T>(cmd, args);
+  }
+  if (!forceFresh && existing) {
+    if (hit && age <= STALE_MS) return hit.value as T;
+    return existing as Promise<T>;
+  }
 
   const request = Symbol();
   latestRead.set(key, request);
   const pending = dispatch<T>(cmd, args).then(value => {
-    if (latestRead.get(key) === request) readCache.set(key, { at: Date.now(), value });
+    if (latestRead.get(key) === request) publishRead(key, value);
     return value;
   }).finally(() => {
     if (latestRead.get(key) === request) latestRead.delete(key);
+    if (pendingReads.get(key) === pending) pendingReads.delete(key);
   });
+  pendingReads.set(key, pending);
+  if (cmd === "get_credit_statistics" && args?.refresh === true) remoteCreditReads.add(pending);
   if (!forceFresh && hit && age <= STALE_MS) {
-    // 先给页面旧数据（立刻渲染），后台刷新留给下一次。
+    // 先给页面旧数据；后台完成后通知已挂载的统计页面更新。
     void pending.catch(() => {});
     return hit.value as T;
   }
@@ -690,6 +725,15 @@ export function getCreditExpiry(accountId: string): Promise<CreditExpiry> {
 
 export function getCreditStatistics(refresh = false, fresh = false): Promise<CreditStatistics> {
   return call("get_credit_statistics", refresh ? { refresh: true } : undefined, fresh);
+}
+
+/** Last successful snapshot for the first render, including stale data while revalidating. */
+export function getCachedTokenStatistics(days?: number): TokenStatistics | undefined {
+  return readCache.get(readCacheKey("get_token_statistics", days ? { days } : undefined))?.value as TokenStatistics | undefined;
+}
+
+export function getCachedCreditStatistics(): CreditStatistics | undefined {
+  return readCache.get(readCacheKey("get_credit_statistics"))?.value as CreditStatistics | undefined;
 }
 
 export function getTokenStatistics(days?: number, fresh = false): Promise<TokenStatistics> {

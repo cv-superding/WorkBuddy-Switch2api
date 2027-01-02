@@ -3,9 +3,12 @@ import * as SelectPrimitive from "@radix-ui/react-select";
 import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { usePrivacyOverlay, type PrivacyOverlayProps } from "@/lib/privacy-overlay";
 
-function Select({ ...props }: React.ComponentProps<typeof SelectPrimitive.Root>) {
-  return <SelectPrimitive.Root data-slot="select" {...props} />;
+function Select({ open, defaultOpen, onOpenChange, privacySafe, ...props
+}: React.ComponentProps<typeof SelectPrimitive.Root> & Pick<PrivacyOverlayProps, "privacySafe">) {
+  const visibility = usePrivacyOverlay({ open, defaultOpen, onOpenChange, privacySafe });
+  return <SelectPrimitive.Root data-slot="select" {...props} {...visibility} />;
 }
 
 function SelectGroup({ ...props }: React.ComponentProps<typeof SelectPrimitive.Group>) {

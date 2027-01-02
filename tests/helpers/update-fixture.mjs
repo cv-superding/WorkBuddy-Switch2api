@@ -20,10 +20,11 @@ export async function loadUpdateUi(t) {
   const drivers = [];
   t.after(() => { for (const driver of drivers) driver.unmount(); });
   const storage = new Map([["wb-switch:language", "zh-CN"]]);
+  storage.set("wb-switch:update-schedule", "daily");
   const globals = {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) },
     document: { documentElement: {} },
-    window: {},
+    window: new EventTarget(),
   };
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -39,6 +40,7 @@ export async function loadUpdateUi(t) {
       export { ApplicationUpdateHost, UpdateStatus, UpdateSettings } from ${JSON.stringify(`${source}/components/update-center.tsx`)};
       export { UpdateInstallDialog, UpdateReleaseNotes, UpdateDownloadProgress, formatUpdateBytes } from ${JSON.stringify(`${source}/components/update-install-dialog.tsx`)};
       export { updateStore as store } from "update-ui:store";
+      export { setPrivacyMode } from ${JSON.stringify(`${source}/stores/privacy.ts`)};
       export { calls, mockApi, setDesktop } from "update-ui:api";
       export { foreground, background, refresh, subscribers } from "update-ui:refresh";
       export { setLang, t } from ${JSON.stringify(`${source}/lib/i18n.ts`)};
@@ -112,7 +114,8 @@ export async function loadUpdateUi(t) {
       load(id) { return modules.get(id.slice(1)); },
       transform(code, id) {
         const filename = id.replaceAll("\\", "/");
-        if (!["update-center", "update-install-dialog"].some(name => filename === `${source}/components/${name}.tsx`)) return;
+        if (filename !== `${source}/stores/privacy.ts` &&
+            !["update-center", "update-install-dialog"].some(name => filename === `${source}/components/${name}.tsx`)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
         for (const node of parsed.statements) {

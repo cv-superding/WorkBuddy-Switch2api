@@ -1,6 +1,7 @@
 //! Desktop-only model export. Always resolve paths and proxy credentials locally.
 mod files;
 mod custom_models;
+pub mod free_tokens;
 #[cfg(test)]
 mod tests;
 

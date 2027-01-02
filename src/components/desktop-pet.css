@@ -2,6 +2,19 @@ html[data-desktop-pet], html[data-desktop-pet] body {
   background: transparent;
   min-width: 0;
 }
+html[data-desktop-pet] { overflow: hidden; }
+.comet-dashboard { border: 1px solid var(--border); border-radius: 22px; background: var(--card); color: var(--card-foreground); overflow: hidden; }
+.comet-pet-heading { position: absolute; z-index: 2; top: 10px; left: 14px; right: 10px; display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; pointer-events: none; }
+.comet-pet-heading small { margin-left: 4px; color: var(--muted-foreground); font-size: 10px; font-weight: 400; }
+.comet-pet-heading button { pointer-events: auto; padding: 5px; border-radius: 8px; background: var(--muted); cursor: pointer; }
+.comet-usage { height: 224px; border-top: 1px solid var(--border); padding: 10px 14px; }
+.comet-agent-notice { position: absolute; z-index: 3; bottom: 4px; left: 6px; right: 6px; display: flex; align-items: start; justify-content: space-between; gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--popover); color: var(--popover-foreground); box-shadow: 0 3px 12px #0001; font-size: 10px; line-height: 1.5; }
+.comet-agent-notice strong { font-weight: 600; overflow-wrap: anywhere; }
+.comet-agent-notice p { color: var(--muted-foreground); }
+.comet-agent-notice button { cursor: pointer; padding: 3px; }
+.comet-agent-error { border-color: var(--destructive); }
+.comet-dashboard button:focus-visible, .comet-agent-notice button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { html[data-desktop-pet] :is(.comet-love, .comet-hop, .comet-tail) { animation: none; } }
 
 .pet-actions button {
   display: flex;
@@ -14,6 +27,12 @@ html[data-desktop-pet], html[data-desktop-pet] body {
 }
 .pet-actions button svg { width: 14px; height: 14px; flex-shrink: 0; }
 .pet-actions button:focus-visible { outline: 2px solid var(--ring); }
+.comet-menu-compact { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
+.comet-menu-compact > p { grid-column: 1 / -1; padding: 2px; font-size: 10px; }
+.comet-menu-compact > p > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comet-menu-compact button { justify-content: center; min-height: 26px; padding: 5px; }
+.pet-actions .comet-menu-sleep { width: 24px; min-height: 22px; padding: 3px; justify-content: center; flex-shrink: 0; }
+[data-reduced-motion] :is(.comet-love, .comet-agent-notice) { animation: none; }
 @media (hover: hover) and (pointer: fine) {
   .pet-actions button:hover { background: var(--accent); }
 }

@@ -14,6 +14,44 @@
   background: linear-gradient(118deg, #192f2c, #295850);
 }
 
+.comet-character .comet-actor { transform-origin: 132px 176px; }
+.comet-character .comet-head-motion { transform-origin: 132px 100px; }
+.comet-character .comet-tail-motion { transform-origin: 180px 160px; }
+.comet-character .comet-gaze { transition: transform 140ms var(--ease-out); }
+.comet-character .comet-eyes { transform-origin: 129px 81px; }
+.comet-character .comet-paws { transform-origin: 132px 140px; }
+.comet-character .comet-ball { transform-origin: 206px 174px; }
+.comet-character .comet-heart { transform-origin: 207px 55px; }
+
+@keyframes comet-breathe { 50% { transform: scaleY(1.018); } }
+@keyframes comet-blink { 0%, 44%, 48%, 100% { transform: scaleY(1); } 46% { transform: scaleY(.08); } }
+@keyframes comet-tail-idle { 50% { transform: rotate(8deg); } }
+@keyframes comet-nuzzle { 30% { transform: rotate(-5deg) translateY(-2px); } 70% { transform: rotate(4deg); } }
+@keyframes comet-munch { 50% { transform: translateY(3px) rotate(2deg); } }
+@keyframes comet-paw-tap { 50% { transform: rotate(-5deg) translateY(-3px); } }
+@keyframes comet-carry { 50% { transform: rotate(-4deg) translateY(3px); } }
+@keyframes comet-stretch { 40%, 65% { transform: scaleX(1.06) scaleY(.92); } }
+@keyframes comet-toy-roll { 50% { transform: translateX(-17px) rotate(-75deg); } }
+@keyframes comet-heart-float { 0% { opacity: 0; transform: translateY(5px) scale(.8); } 25%, 70% { opacity: 1; } 100% { opacity: 0; transform: translateY(-9px) scale(1.04); } }
+@keyframes comet-sleep-drift { 50% { opacity: .55; transform: translateY(-3px); } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .comet-character:not(.comet-motion-reduced):is([data-mood="awake"], [data-mood="sleep"]) .comet-actor { animation: comet-breathe 4s var(--ease-in-out) infinite; }
+  .comet-character:not(.comet-motion-reduced):is([data-mood="awake"], [data-mood="working"]) .comet-eyes { animation: comet-blink 6s var(--ease-in-out) infinite; }
+  .comet-character:not(.comet-motion-reduced):is([data-mood="awake"], [data-mood="working"]) .comet-tail-motion { animation: comet-tail-idle 3.6s var(--ease-in-out) infinite; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="happy"] .comet-head-motion { animation: comet-nuzzle 650ms var(--ease-in-out) 2; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="happy"] .comet-heart { animation: comet-heart-float 1.8s var(--ease-out) both; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="eat"] .comet-head-motion { animation: comet-munch 360ms var(--ease-in-out) 4; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="play"] .comet-ball { animation: comet-toy-roll 700ms var(--ease-in-out) 2; }
+  .comet-character:not(.comet-motion-reduced):is([data-mood="play"], [data-mood="working"]) .comet-paws { animation: comet-paw-tap 800ms var(--ease-in-out) infinite; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="carried"] .comet-actor { animation: comet-carry 700ms var(--ease-in-out) infinite; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="stretch"] .comet-actor { animation: comet-stretch 1.8s var(--ease-in-out) both; }
+  .comet-character:not(.comet-motion-reduced)[data-mood="sleep"] .comet-sleep-sign { animation: comet-sleep-drift 3s var(--ease-in-out) infinite; }
+}
+
+.comet-motion-reduced .comet-gaze { transform: none !important; transition: none; }
+@media (prefers-reduced-motion: reduce) { .comet-character .comet-gaze { transform: none !important; transition: none; } }
+
 @keyframes comet-hop {
   45% { transform: translateY(-12%) rotate(-4deg); }
 }

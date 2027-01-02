@@ -7,6 +7,7 @@ import { t } from "@/lib/i18n";
 import { GITHUB_RELEASE_URL, openReleaseUrl } from "@/lib/update";
 import { downloadPercent } from "@/lib/update-manager";
 import { updateStore, useUpdate } from "@/stores/update";
+import { usePrivacyMode } from "@/stores/privacy";
 
 export function formatUpdateBytes(bytes: number) {
   const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
@@ -45,6 +46,7 @@ export function UpdateReleaseNotes({ notes }: { notes?: string }) {
 
 export function UpdateInstallDialog({ onClose }: { onClose: () => void }) {
   const state = useUpdate();
+  const privacy = usePrivacyMode();
   const { info, phase, open, error, checkError, checking } = state;
   const [linkError, setLinkError] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
@@ -102,7 +104,7 @@ export function UpdateInstallDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={next => { if (!next) close(); }}>
+    <Dialog privacySafe open={open} onOpenChange={next => { if (!next) close(); }}>
       <DialogContent className="max-h-[90dvh] min-w-0 overflow-y-auto p-4 sm:max-w-lg sm:p-6" showCloseButton={!locked}>
         <DialogHeader>
           <div className="mb-2 grid size-10 place-items-center rounded-xl bg-primary/10 text-primary">
@@ -124,7 +126,7 @@ export function UpdateInstallDialog({ onClose }: { onClose: () => void }) {
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 motion-safe:animate-spin" aria-hidden />
             {phase === "installing" ? t("正在启动安装程序…") : t("正在连接公开 Release 更新源…")}</p>
         )}
-        {[...new Set([error, checkError, linkError].filter(Boolean))].map(message => <p key={message} role="alert" className="break-words [overflow-wrap:anywhere] rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{message}</p>)}
+        {[...new Set([error, checkError, linkError].filter(Boolean).map(message => privacy ? t("更新失败，点击重试") : message))].map(message => <p key={message} role="alert" className="break-words [overflow-wrap:anywhere] rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{message}</p>)}
         {!checking && !checkError && info?.ok && !info.hasUpdate && <p role="status" className="text-sm text-muted-foreground">{t("当前已是最新版本")}</p>}
         <UpdateReleaseNotes notes={info?.notes} />
         {(downloading || ready || phase === "checking") && <p className="text-xs leading-5 text-muted-foreground">{t("可收起窗口继续使用。完全退出、重载界面或进入轻量模式后，需要重新下载。")}</p>}

@@ -59,6 +59,7 @@ export interface ClientStatusState {
 
 interface AccountsState {
   accounts: AccountMeta[];
+  initialized: boolean;
   status: AppStatus | null;
   loading: boolean;
   error: string | null;
@@ -124,11 +125,12 @@ function accountSnapshot(state: AccountsState, accounts: AccountMeta[]) {
     if (!after) removedAccountIds.add(before.id);
     if (!after || creditContextChanged(before, after)) invalidated.push(before.id);
   }
-  return { accounts, loading: false, error: null, ...invalidateCredits(state, invalidated) };
+  return { accounts, initialized: true, loading: false, error: null, ...invalidateCredits(state, invalidated) };
 }
 
 export const useAccountsStore = create<AccountsState>((set, get) => ({
   accounts: [],
+  initialized: false,
   status: null,
   loading: false,
   error: null,
@@ -145,14 +147,16 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
 
   async fetchAll(fresh = false) {
     const version = ++accountsLoadVersion;
-    set({ loading: true, error: null });
+    set({ loading: !get().initialized && get().accounts.length === 0, error: null });
     const previousStatus = get().status;
+    // Client discovery can be slow; it must not delay the local account library.
+    void fetchStatus().then((status) => {
+      if (version === accountsLoadVersion && get().status === previousStatus) set({ status });
+    }).catch(() => { /* Keep the last status when a background probe fails. */ });
     try {
-      const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts(fresh)]);
+      const { accounts } = await api.getAccounts(fresh);
       if (version !== accountsLoadVersion) return;
-      // 等列表期间，独立的状态轮询可能已提交更新的当前账号。
-      const state = get();
-      set({ ...accountSnapshot(state, accounts), status: state.status === previousStatus ? status : state.status });
+      set((state) => accountSnapshot(state, accounts));
     } catch (e) {
       if (version !== accountsLoadVersion) return;
       set({ error: errorMessage(e), loading: false });

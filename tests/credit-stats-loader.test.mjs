@@ -21,7 +21,7 @@ test("retry after a failed refresh requests new data and keeps the previous resu
   assert.deepEqual(requests, [false, true, true]);
 });
 
-test("opening the page reuses fresh data and refreshes at the cache boundary", async (t) => {
+test("opening the page reuses fresh data and rereads local data at the cache boundary", async (t) => {
   let now = new Date(2026, 0, 1, 12).getTime();
   t.mock.method(Date, "now", () => now);
   const requests = [];
@@ -37,7 +37,7 @@ test("opening the page reuses fresh data and refreshes at the cache boundary", a
   const refreshed = await loader.load("open");
   assert.equal(refreshed.generatedAt, now);
   assert.equal(await loader.load("open"), refreshed);
-  assert.deepEqual(requests, [false, true]);
+  assert.deepEqual(requests, [false, false]);
 });
 
 test("cached official totals are only valid on the statistics server's scan date", () => {

@@ -1,7 +1,7 @@
 {
   "name": "workbuddy-switch2api",
   "private": true,
-  "version": "1.9.9",
+  "version": "1.10.0",
   "author": "cv-superding",
   "license": "MIT",
   "homepage": "https://github.com/cv-superding/WorkBuddy-Switch2api",
@@ -15,7 +15,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test",
+    "test": "node scripts/test.mjs",
     "dev:demo": "vite --mode demo",
     "dev:screenshot": "vite --mode demo",
     "tauri:dev:screenshot": "cross-env WB_SWITCH_SCREENSHOT_DEMO=1 VITE_DEMO_MODE=1 tauri dev",

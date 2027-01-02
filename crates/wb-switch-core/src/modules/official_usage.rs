@@ -5,6 +5,7 @@
 //! 都打官方用量接口；上游可能携带的 prompt/input 等字段永远不会被复制。
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
+use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -212,19 +213,18 @@ fn remember_official_usage(payload: &Value) {
 /// 统计页默认读缓存；`refresh = true` 时才重新请求官方用量接口。
 pub async fn official_usage_for_statistics(accounts: &[Value], at_ms: i64, refresh: bool) -> Value {
     if !refresh {
-        if let Some(cached) = remembered_official_usage() {
-            return cached;
-        }
+        // A missing snapshot must not block the dashboard on every account's
+        // remote history, or pretend that official usage is known to be zero.
+        return local_statistics_snapshot(remembered_official_usage());
     }
     let _guard = official_usage_fetch_lock().lock().await;
-    if !refresh {
-        if let Some(cached) = remembered_official_usage() {
-            return cached;
-        }
-    }
     let usage = collect_official_usage(accounts, at_ms).await;
     remember_official_usage(&usage);
     usage
+}
+
+fn local_statistics_snapshot(cached: Option<Value>) -> Value {
+    cached.unwrap_or(Value::Null)
 }
 
 #[derive(Clone, Debug)]
@@ -619,10 +619,15 @@ pub async fn collect_official_usage(accounts: &[Value], at_ms: i64) -> Value {
     let mut recent_requests: Vec<(i64, Value)> = Vec::new();
     let mut model_totals: HashMap<String, (usize, f64)> = HashMap::new();
 
-    for (index, account) in accounts.iter().enumerate() {
-        let account_id = get_str(account, "id").unwrap_or_else(|| format!("unknown-{index}"));
-        let account_name = account_display_name(account);
-        match fetch_account_usage(account, range_start, range_end).await {
+    // Bound remote requests while retaining account order in the response.
+    let mut results = stream::iter(accounts.iter().cloned().enumerate().map(|(index, account)| async move {
+        let result = fetch_account_usage(&account, range_start, range_end).await;
+        (index, account, result)
+    })).buffered(3);
+    while let Some((index, account, result)) = results.next().await {
+        let account_id = get_str(&account, "id").unwrap_or_else(|| format!("unknown-{index}"));
+        let account_name = account_display_name(&account);
+        match result {
             Ok(result) => {
                 successful_accounts += 1;
                 let (usage_today, usage_week, usage_month, daily) =
@@ -751,6 +756,32 @@ pub async fn collect_official_usage(accounts: &[Value], at_ms: i64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_statistics_distinguishes_a_missing_snapshot_from_official_zero_usage() {
+        assert_eq!(local_statistics_snapshot(None), Value::Null);
+        let zero_usage = json!({
+            "status": "complete", "collectedAt": 123,
+            "rangeStart": "2026-10-01", "rangeEnd": "2026-10-31",
+            "summary": { "usageToday": 0.0 }, "accounts": [], "daily": [],
+        });
+        assert_eq!(local_statistics_snapshot(Some(zero_usage.clone())), zero_usage);
+    }
+
+    #[test]
+    fn statistics_future_is_send_for_the_desktop_command() {
+        fn assert_send(_: impl Send) {}
+        assert_send(official_usage_for_statistics(&[], 0, false));
+    }
+
+    #[tokio::test]
+    async fn opening_statistics_does_not_wait_for_the_official_sync_lock() {
+        let _active_sync = official_usage_fetch_lock().lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            official_usage_for_statistics(&[], 0, false),
+        ).await.expect("a local read must not wait for the remote history sync");
+    }
 
     fn local_date(days_ago: i64, hour: u32) -> (NaiveDate, i64) {
         let date = Local::now().date_naive() - Duration::days(days_ago);

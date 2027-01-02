@@ -81,6 +81,46 @@ test("only a fresh star unlocks recording, including after a restart or a failed
   assert.deepEqual(saved(), recorded);
 });
 
+test("the page can verify Star while growth is paused without resuming recording", async t => {
+  const { saved } = mockBrowser(t, { ...initialCompanion(), enabled: false });
+  const store = await loadStore();
+  let reply;
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { invoke: () => {
+    checks++;
+    return new Promise(resolve => { reply = resolve; });
+  } };
+  const skipped = store.checkCompanionStar();
+  const pageCheck = store.checkCompanionStar(false, true);
+  assert.equal(checks, 1);
+  assert.equal(store.useCompanion.getState().checking, true);
+  assert.equal(store.useCompanion.getState().star, "locked");
+  assert.equal(store.checkCompanionStar(false, true), pageCheck);
+  reply("starred");
+  await Promise.all([skipped, pageCheck]);
+  assert.equal(store.useCompanion.getState().star, "starred");
+  assert.equal(store.useCompanion.getState().checking, false);
+  await store.recordSwitch(switched);
+  assert.deepEqual(saved(), { ...initialCompanion(), enabled: false });
+});
+
+test("a failed page recheck locks a paused companion and a retry can recover", async t => {
+  mockBrowser(t, { ...initialCompanion(), enabled: false });
+  const store = await loadStore();
+  let result = "starred";
+  window.__TAURI_INTERNALS__ = { invoke: async () => {
+    if (result instanceof Error) throw result;
+    return result;
+  } };
+  for (const reply of ["starred", "unstarred", "loginRequired", new Error("offline"), "starred"]) {
+    result = reply;
+    await store.checkCompanionStar(false, true);
+    assert.equal(store.useCompanion.getState().star, reply instanceof Error ? "unavailable" : reply);
+    assert.equal(store.useCompanion.getState().companion.enabled, false);
+    assert.equal(store.useCompanion.getState().checking, false);
+  }
+});
+
 test("reminders prioritize spendable credits due today, counting each account once", () => {
   const now = new Date(2026, 11, 31, 23, 30);
   const due = (minute, remaining = 1) => ({ expireAt: new Date(2026, 11, 31, 23, minute).getTime(), remaining });
@@ -119,6 +159,14 @@ function mockBrowser(t, initial = initialCompanion()) {
     removeItem: key => values.delete(key),
   };
   const browser = { localStorage: storage, navigator: {}, window: new EventTarget(), document: new EventTarget() };
+  let internals;
+  Object.defineProperty(browser.window, "__TAURI_INTERNALS__", { configurable: true,
+    get: () => internals,
+    set: value => {
+      internals = { ...value, invoke: (command, args) => command === "companion_star_expires_at"
+        ? Promise.resolve(value.expiresAt ?? null) : value.invoke(command, args) };
+    },
+  });
   browser.window.setInterval = () => 1;
   browser.window.clearInterval = () => {};
   for (const [name, value] of Object.entries(browser)) {
@@ -166,7 +214,7 @@ test("recheck on startup and focus locks the cat after unstarring and stops poll
   assert.equal(store.useCompanion.getState().star, "starred");
   window.dispatchEvent(new Event("focus"));
   assert.equal(checks, 1);
-  now += 120_000;
+  now += 15 * 24 * 60 * 60_000;
   document.hidden = true;
   tick();
   assert.equal(checks, 1);
@@ -216,6 +264,29 @@ test("re-enabling after a restart immediately rechecks a previous star and waits
   await store.changeCompanion({ enabled: false });
   await store.changeCompanion({ enabled: true });
   assert.equal(pending.length, 2);
+  stop();
+});
+
+test("a restored Star rechecks at its native expiry rather than fifteen days after reopening", async t => {
+  const { values } = mockBrowser(t);
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let checks = 0;
+  window.__TAURI_INTERNALS__ = { expiresAt: now + 60_000, invoke: async command => {
+    if (command === "check_companion_star") { checks++; return "starred"; }
+  } };
+  values.set(AUTO_CHECK_KEY, "1");
+  const store = await loadStore();
+  const stop = store.watchCompanion();
+  await settle();
+  assert.equal(checks, 1);
+  now += 59_999;
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(checks, 1);
+  now += 1;
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  assert.equal(checks, 2);
   stop();
 });
 
@@ -451,7 +522,7 @@ async function desktopFixture(t) {
   const store = await loadStore();
   return {
     store, values, commands, listeners, checks: () => checks,
-    next: async result => { now += 600_000; status = result; timer(); await settle(); },
+    next: async result => { now += 15 * 24 * 60 * 60_000; status = result; timer(); await settle(); },
     start: async (result = "starred") => {
       status = result;
       stop = store.watchCompanion();
@@ -467,7 +538,7 @@ test("the tray pet needs a fresh Star and hides on errors and unstarring", async
   assert.deepEqual(f.commands, []);
   reply("starred");
   await settle();
-  const options = { size: 224, pinned: false, reset: false, position: null };
+  const options = { size: 224, pinned: false, panel: true, reset: false, position: null };
   assert.deepEqual(f.commands, [options]);
   await f.next("unavailable");
   assert.deepEqual(f.commands, [options, null]);

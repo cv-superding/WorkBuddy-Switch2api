@@ -21,7 +21,7 @@ import type {
 } from "@/lib/types";
 import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import { cn } from "@/lib/utils";
-import { UpdateSettings } from "@/components/update-center";
+import { UpdateScheduleSettings, UpdateSettings } from "@/components/update-center";
 import { CompanionSettings } from "@/components/companion-settings";
 import { DemoAction } from "@/components/demo-action";
 import { useAccountsStore } from "@/stores/accounts";
@@ -854,6 +854,7 @@ function UpdateCard() {
           </Button></DemoAction>
         </div>
 
+        <UpdateScheduleSettings />
         <UpdateSettings proxy={proxyUrl} />
         {msg && (
           <Alert

@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 
 import { AccountCard } from "@/components/account-card";
+import { PrivacyText } from "@/components/privacy";
+import { usePrivacyMode } from "@/stores/privacy";
 import { CompanionDialog } from "@/components/companion-dialog";
 import { AccountInfoDialog } from "@/components/account-info-dialog";
 import { CreditExpiryDialog } from "@/components/credit-expiry-dialog";
@@ -122,6 +124,7 @@ async function fetchTravelMap(
 }
 
 export default function AccountsPage() {
+  const privacy = usePrivacyMode();
   const {
     accounts,
     status,
@@ -685,7 +688,7 @@ export default function AccountsPage() {
     },
   ];
   return (
-    <div className="@container mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8">
+    <div className="@container mx-auto w-full max-w-[1180px] px-4 py-4 md:px-6 md:py-7 lg:px-8 lg:py-8" inert={privacy || undefined}>
       <header className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-3 @2xl:mb-5">
         <div className="mr-auto flex min-w-0 flex-wrap items-center gap-2.5">
           <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">{t("nav.accounts")}</h1>
@@ -734,7 +737,7 @@ export default function AccountsPage() {
             </dt>
             <dd className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground @max-xl:max-w-[48%]">
               <span className={cn("inline-flex shrink-0 items-center gap-1.5", active && "text-primary")}><StatusDot on={Boolean(active)} />{state}</span>
-              <span className="truncate border-l pl-2" title={account}>{account}</span>
+              <span className="truncate border-l pl-2" title={privacy ? undefined : account}><PrivacyText>{account}</PrivacyText></span>
             </dd>
           </div>
         ))}
@@ -743,7 +746,7 @@ export default function AccountsPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertTitle>{t("加载失败")}</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription><PrivacyText>{error}</PrivacyText></AlertDescription>
         </Alert>
       )}
 

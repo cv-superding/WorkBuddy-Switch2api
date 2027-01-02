@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import "@fontsource-variable/bricolage-grotesque";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./index.css";
+import "./components/privacy.css";
 import { demoModeEnabled, pagesAccountUrl, pagesDemoHostingEnabled } from "./lib/demo-mode";
 import { applyTheme, getThemePreference, watchSystemTheme } from "./lib/theme";
 
